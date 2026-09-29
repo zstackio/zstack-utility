@@ -42,11 +42,6 @@ def _call_vgs_info(plugin):
     return jsonobject.loads(rsp_str)
 
 
-def _call_managed_vgs_info(plugin):
-    rsp_str = plugin.vgs_managed_info(misc.make_a_request({}))
-    return jsonobject.loads(rsp_str)
-
-
 class TestSharedBlockPlugin(TestCase, SharedBlockPluginTestStub):
     @classmethod
     def setUpClass(cls):
@@ -74,7 +69,7 @@ class TestSharedBlockPlugin(TestCase, SharedBlockPluginTestStub):
         self.assertEqual(1, len(matches),
                          "physical VG/LUN record not found in vgs/all: %s" % rsp.vgDiskInfos)
 
-        rsp = _call_managed_vgs_info(plugin)
+        rsp = jsonobject.loads(plugin.vgs_managed_info(misc.make_a_request({})))
         self.assertEqual(True, rsp.success, rsp.error)
         self.assertTrue(rsp.groupDiskInfos.hasattr(vgUuid),
                         "vgUuid %s not found in vgs/managed: %s" % (vgUuid, rsp.groupDiskInfos))
