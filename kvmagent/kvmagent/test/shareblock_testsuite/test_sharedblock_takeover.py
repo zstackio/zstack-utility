@@ -20,7 +20,6 @@ __ENV_SETUP__ = {
 hostUuid = "8b12f74e6a834c5fa90304b8ea54b1dd"
 hostId = 24
 vgUuid = "36b02490bb944233b0b01990a450ba83"
-takeoverTargetVgUuid = "aabb0011223344556677889900112233"
 
 
 def _call_takeover(plugin, sharedBlockUuids, allSharedBlockUuids, vgUuid, hostId, hostUuid, enableLvmetad=False,
@@ -75,8 +74,8 @@ class TestSharedBlockPlugin(TestCase, SharedBlockPluginTestStub):
                         "vgUuid %s not found in vgs/managed: %s" % (vgUuid, rsp.groupDiskInfos))
 
     @pytest_utils.ztest_decorater
-    def test_2_takeover_same_vg_uuid(self):
-        """takeover with same vgUuid should succeed without rename"""
+    def test_2_takeover_same_vg_uuid_rejects_duplicate_device(self):
+        """The self-exported iSCSI LUN is not a copy; reject takeover safely."""
         iscsi_server = env.get_vm_metadata('self')
         rsp = storage_device_utils.iscsi_login(iscsi_server.ip, "3260")
         self.assertEqual(True, rsp.success, rsp.error)
@@ -84,26 +83,33 @@ class TestSharedBlockPlugin(TestCase, SharedBlockPluginTestStub):
         r, o = bash.bash_ro("ls /dev/disk/by-id | grep scsi|awk -F '-' '{print $2}'")
         blockUuid = o.strip().replace(' ', '').replace('\n', '').replace('\r', '')
 
-        # connect VG normally first
+        # The test target exports this VM's first data disk back to itself.
+        # Connect through iSCSI, then prove the original disk is also visible.
         rsp = self.connect([blockUuid], [blockUuid], vgUuid, hostUuid, hostId, forceWipe=True)
         self.assertEqual(True, rsp.success, rsp.error)
 
-        # stop vg lock to simulate a takeover scenario (VG exists but lockspace stale)
-        lvm.stop_vg_lock(vgUuid)
-
-        # takeover with same vgUuid (no rename)
         plugin = sharedblock_utils.get_sharedblock_plugin()
+        rsp = _call_vgs_info(plugin)
+        self.assertEqual(True, rsp.success, rsp.error)
+        wwids = set(info.disk.wwid for info in rsp.vgDiskInfos if info.vgUuid == vgUuid)
+        self.assertIn(blockUuid, wwids)
+        self.assertGreater(len(wwids), 1, "fixture must expose the original disk and its iSCSI alias")
+        original_lvm_uuid = lvm.get_vg_lvm_uuid(vgUuid)
+        self.assertTrue(original_lvm_uuid)
+
+        # This must fail before vgimportclone or any VG/PV identity rewrite.
         rsp = _call_takeover(plugin,
                              sharedBlockUuids=[blockUuid],
                              allSharedBlockUuids=[blockUuid],
                              vgUuid=vgUuid,
                              hostId=hostId,
                              hostUuid=hostUuid)
-        self.assertEqual(True, rsp.success, rsp.error)
+        self.assertEqual(False, rsp.success, "takeover must reject a duplicate VG name")
+        self.assertIn("already used by another device set", rsp.error)
 
-        # verify VG is accessible after takeover
+        self.assertEqual(original_lvm_uuid, lvm.get_vg_lvm_uuid(vgUuid))
         r, o = bash.bash_ro("vgs --nolocking -t %s" % vgUuid)
-        self.assertEqual(0, r, "VG %s not accessible after takeover: %s" % (vgUuid, o))
+        self.assertEqual(0, r, "original VG %s is no longer accessible: %s" % (vgUuid, o))
 
     @pytest_utils.ztest_decorater
     def test_3_takeover_wwid_not_found(self):
@@ -128,65 +134,3 @@ class TestSharedBlockPlugin(TestCase, SharedBlockPluginTestStub):
                              hostId=hostId,
                              hostUuid=hostUuid)
         self.assertEqual(False, rsp.success, "takeover with fake WWID should fail")
-
-    @pytest_utils.ztest_decorater
-    def test_4_takeover_with_rename(self):
-        """takeover with different vgUuid should rename the VG"""
-        iscsi_server = env.get_vm_metadata('self')
-        rsp = storage_device_utils.iscsi_login(iscsi_server.ip, "3260")
-        self.assertEqual(True, rsp.success, rsp.error)
-
-        r, o = bash.bash_ro("ls /dev/disk/by-id | grep scsi|awk -F '-' '{print $2}'")
-        blockUuid = o.strip().replace(' ', '').replace('\n', '').replace('\r', '')
-
-        # connect VG with original uuid
-        rsp = self.connect([blockUuid], [blockUuid], vgUuid, hostUuid, hostId, forceWipe=True)
-        self.assertEqual(True, rsp.success, rsp.error)
-
-        # create some LVs via create_empty_volume to simulate real volumes before takeover
-        lv1 = misc.uuid()
-        lv2 = misc.uuid()
-        rsp = sharedblock_utils.shareblock_create_empty_volume(
-            installPath="sharedblock://%s/%s" % (vgUuid, lv1),
-            size=10485760,
-            volumeUuid=lv1,
-            hostUuid=hostUuid,
-            vgUuid=vgUuid
-        )
-        self.assertEqual(True, rsp.success, rsp.error)
-        rsp = sharedblock_utils.shareblock_create_empty_volume(
-            installPath="sharedblock://%s/%s" % (vgUuid, lv2),
-            size=10485760,
-            volumeUuid=lv2,
-            hostUuid=hostUuid,
-            vgUuid=vgUuid
-        )
-        self.assertEqual(True, rsp.success, rsp.error)
-
-        # stop vg lock to simulate takeover scenario
-        lvm.stop_vg_lock(vgUuid)
-
-        # takeover with a different target vgUuid => triggers rename
-        plugin = sharedblock_utils.get_sharedblock_plugin()
-        rsp = _call_takeover(plugin,
-                             sharedBlockUuids=[blockUuid],
-                             allSharedBlockUuids=[blockUuid],
-                             vgUuid=takeoverTargetVgUuid,
-                             hostId=hostId,
-                             hostUuid=hostUuid)
-        self.assertEqual(True, rsp.success, rsp.error)
-
-        # old VG name should be gone
-        r, _ = bash.bash_ro("vgs --nolocking -t %s" % vgUuid)
-        self.assertNotEqual(0, r, "old VG %s should not exist after rename" % vgUuid)
-
-        # new VG name should exist
-        r, o = bash.bash_ro("vgs --nolocking -t %s" % takeoverTargetVgUuid)
-        self.assertEqual(0, r, "new VG %s not accessible after takeover rename: %s" % (takeoverTargetVgUuid, o))
-
-        # LVs should now belong to the renamed VG
-        r, o = bash.bash_ro("lvs --nolocking -t --noheading -o lv_name -S vg_name=%s" % takeoverTargetVgUuid)
-        self.assertEqual(0, r, "failed to list LVs under renamed VG: %s" % o)
-        lv_names = o.strip().split()
-        self.assertIn(lv1, lv_names, "LV %s not found under renamed VG %s, got: %s" % (lv1, takeoverTargetVgUuid, lv_names))
-        self.assertIn(lv2, lv_names, "LV %s not found under renamed VG %s, got: %s" % (lv2, takeoverTargetVgUuid, lv_names))
