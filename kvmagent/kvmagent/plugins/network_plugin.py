@@ -14,6 +14,7 @@ from zstacklib.utils import iproute
 from zstacklib.utils.bash import *
 from zstacklib.utils import ovs
 import os
+import time
 import traceback
 import netaddr
 from zstacklib.utils.compat import subprocess
@@ -390,6 +391,21 @@ class NetworkPlugin(kvmagent.KvmAgent):
         shell.call("bridge link set dev %s learning %s" % (interf, learning), False)
 
     def _enable_bridge_igmp_snooping(self, bridgeName):
+        if any(line.split('=', 1)[1].strip().strip("\"'").lower() == 'kylin'
+               for line in linux.read_file_lines('/etc/os-release') if line.startswith('ID=')):
+            # An undersized MDB can disable snooping and block host reconnect.
+            for attr, value in [('hash_max', '4096')]:
+                path = "/sys/class/net/%s/bridge/%s" % (bridgeName, attr)
+                try:
+                    if os.path.exists(path) and int(linux.read_file_strip(path)) >= int(value):
+                        continue
+                    if not linux.write_file(path, value):
+                        raise IOError('sysfs path does not exist')
+                    time.sleep(1)
+                except Exception as e:
+                    raise Exception('failed to set bridge[%s] %s to %s: %s' %
+                                    (bridgeName, attr, value, str(e)))
+
         for attr in ('multicast_querier', 'multicast_snooping'):
             path = "/sys/class/net/%s/bridge/%s" % (bridgeName, attr)
             if os.path.exists(path):

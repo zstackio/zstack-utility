@@ -129,6 +129,7 @@ def _load_network_plugin():
 
     ns = {
         'os': os,
+        'time': SimpleNamespace(sleep=MagicMock()),
         'traceback': SimpleNamespace(format_exc=lambda: 'tb'),
         'logger': MagicMock(),
         'http': SimpleNamespace(REQUEST_BODY='body'),
@@ -138,6 +139,7 @@ def _load_network_plugin():
             create_vlan_bridge=MagicMock(),
             set_device_uuid_alias=MagicMock(),
             set_bridge_alias_using_phy_nic_name=MagicMock(),
+            read_file_lines=MagicMock(return_value=[]),
             read_file_strip=MagicMock(return_value=None),
             write_file=MagicMock(return_value=True),
             get_devices_with_ip=MagicMock(return_value=set()),
@@ -184,6 +186,59 @@ def _load_network_plugin():
         cls_dict[mname] = local_ns[mname]
     plugin_cls = type('NetworkPluginUnderTest', (object,), cls_dict)
     return plugin_cls(), SimpleNamespace(**ns)
+
+
+@pytest.fixture
+def multicast_io():
+    plugin, env = _load_network_plugin()
+    io = MagicMock()
+    io.attach_mock(env.linux.write_file, 'write')
+    io.attach_mock(env.time.sleep, 'sleep')
+    return plugin, env, io
+
+
+@pytest.mark.parametrize('os_id, capacity, snooping, grow', [
+    ('ID="kylin"', '512', '0', True),
+    ('ID=kylin', '512', '1', True),
+    ('ID=kylin', '4096', '0', False),
+    ('ID=kylin', '8192', '0', False),
+    ('ID=openeuler', '512', '0', False),
+])
+def test_igmp_snooping_kylin_capacity(multicast_io, os_id, capacity, snooping, grow):
+    plugin, env, io = multicast_io
+    bridge_path = '/sys/class/net/br0/bridge/'
+    state = {bridge_path + attr: value for attr, value in (
+        ('hash_max', capacity), ('multicast_snooping', snooping), ('multicast_querier', '0'))}
+
+    def write_file(path, value):
+        state[path] = value
+        return path
+
+    env.linux.read_file_lines.return_value = [os_id + '\n']
+    env.linux.read_file_strip.side_effect = state.__getitem__
+    env.linux.write_file.side_effect = write_file
+
+    with patch.object(os.path, 'exists', side_effect=state.__contains__):
+        plugin._enable_bridge_igmp_snooping('br0')
+        # Repeat the enable call as a reconnect would after the settings are ready.
+        plugin._enable_bridge_igmp_snooping('br0')
+
+    expected = [call.write(bridge_path + 'hash_max', '4096'), call.sleep(1)] if grow else []
+    expected.append(call.write(bridge_path + 'multicast_querier', '1'))
+    if snooping == '0':
+        expected.append(call.write(bridge_path + 'multicast_snooping', '1'))
+    assert io.mock_calls == expected
+
+
+def test_igmp_snooping_kylin_stops_on_hash_write_failure(multicast_io):
+    plugin, env, io = multicast_io
+    env.linux.read_file_lines.return_value = ['ID=kylin\n']
+    env.linux.read_file_strip.return_value = '512'
+    env.linux.write_file.return_value = None
+
+    with patch.object(os.path, 'exists', return_value=True), pytest.raises(Exception, match=r'bridge\[br0\] hash_max to 4096'):
+        plugin._enable_bridge_igmp_snooping('br0')
+    assert io.mock_calls == [call.write('/sys/class/net/br0/bridge/hash_max', '4096')]
 
 
 def test_python2_syntax_compatibility_of_modified_functions():
