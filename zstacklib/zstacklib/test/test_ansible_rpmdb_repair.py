@@ -273,6 +273,19 @@ class TestAnsibleRpmdbRepair(unittest.TestCase):
             'ansible.yum.enable.repo.fail',
             self.host_post_info.post_label)
 
+    def test_yum_remove_disables_sources_for_lookup_and_removal(self):
+        for installed in (True, False):
+            with mock.patch.object(
+                    zstacklib, 'run_remote_rpmdb_transaction_command',
+                    side_effect=[installed, (True, {})]) as run_locked, \
+                    mock.patch.object(zstacklib, 'handle_ansible_info'):
+                self.assertTrue(zstacklib.yum_remove_package(
+                    'foo', self.host_post_info))
+            expected = ["yum --disablerepo='*' list installed foo"]
+            if installed:
+                expected.append("yum --disablerepo='*' remove -y foo")
+            self.assertEqual(expected, [call[0][0] for call in run_locked.call_args_list])
+
     def test_yum_remove_failure_keeps_structured_ansible_result(self):
         result = {'contacted': {
             self.host_post_info.host: {

@@ -836,12 +836,12 @@ def yum_remove_package(name, host_post_info):
     handle_ansible_info("INFO: yum start removing package %s ... " %
                         name, host_post_info, "INFO")
     status = run_remote_rpmdb_transaction_command(
-        'yum list installed ' + name, host_post_info, return_status=True)
+        "yum --disablerepo='*' list installed " + name, host_post_info, return_status=True)
     if status:
         details = "INFO: yum removing %s ... " % name
         host_post_info.post_label = "ansible.yum.remove.pkg"
         handle_ansible_info(details, host_post_info, "INFO")
-        command = 'yum remove -y ' + name
+        command = "yum --disablerepo='*' remove -y " + name
         status, result = run_remote_rpmdb_transaction_command(
             command, host_post_info, return_status=True, return_result=True)
         if status:
