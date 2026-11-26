@@ -394,14 +394,15 @@ class NetworkPlugin(kvmagent.KvmAgent):
         if any(line.split('=', 1)[1].strip().strip("\"'").lower() == 'kylin'
                for line in linux.read_file_lines('/etc/os-release') if line.startswith('ID=')):
             # An undersized MDB can disable snooping and block host reconnect.
-            for attr, value in [('hash_max', '4096')]:
+            for attr, value in [('hash_elasticity', '16'), ('hash_max', '4096')]:
                 path = "/sys/class/net/%s/bridge/%s" % (bridgeName, attr)
                 try:
                     if os.path.exists(path) and int(linux.read_file_strip(path)) >= int(value):
                         continue
                     if not linux.write_file(path, value):
                         raise IOError('sysfs path does not exist')
-                    time.sleep(1)
+                    if attr == 'hash_max':
+                        time.sleep(1)
                 except Exception as e:
                     raise Exception('failed to set bridge[%s] %s to %s: %s' %
                                     (bridgeName, attr, value, str(e)))

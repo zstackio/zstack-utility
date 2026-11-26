@@ -197,18 +197,21 @@ def multicast_io():
     return plugin, env, io
 
 
-@pytest.mark.parametrize('os_id, capacity, snooping, grow', [
-    ('ID="kylin"', '512', '0', True),
-    ('ID=kylin', '512', '1', True),
-    ('ID=kylin', '4096', '0', False),
-    ('ID=kylin', '8192', '0', False),
-    ('ID=openeuler', '512', '0', False),
+@pytest.mark.parametrize('os_id, capacity, elasticity, snooping, grow, raise_chain_limit', [
+    ('ID="kylin"', '512', '4', '0', True, True),
+    ('ID=kylin', '512', '4', '1', True, True),
+    ('ID=kylin', '4096', '4', '0', False, True),
+    ('ID=kylin', '8192', '4', '0', False, True),
+    ('ID=kylin', '4096', '16', '0', False, False),
+    ('ID=kylin', '8192', '32', '0', False, False),
+    ('ID=openeuler', '512', '4', '0', False, False),
 ])
-def test_igmp_snooping_kylin_capacity(multicast_io, os_id, capacity, snooping, grow):
+def test_igmp_snooping_kylin_capacity(multicast_io, os_id, capacity, elasticity, snooping, grow, raise_chain_limit):
     plugin, env, io = multicast_io
     bridge_path = '/sys/class/net/br0/bridge/'
     state = {bridge_path + attr: value for attr, value in (
-        ('hash_max', capacity), ('multicast_snooping', snooping), ('multicast_querier', '0'))}
+        ('hash_max', capacity), ('hash_elasticity', elasticity),
+        ('multicast_snooping', snooping), ('multicast_querier', '0'))}
 
     def write_file(path, value):
         state[path] = value
@@ -223,22 +226,27 @@ def test_igmp_snooping_kylin_capacity(multicast_io, os_id, capacity, snooping, g
         # Repeat the enable call as a reconnect would after the settings are ready.
         plugin._enable_bridge_igmp_snooping('br0')
 
-    expected = [call.write(bridge_path + 'hash_max', '4096'), call.sleep(1)] if grow else []
+    expected = [call.write(bridge_path + 'hash_elasticity', '16')] if raise_chain_limit else []
+    if grow:
+        expected.extend([call.write(bridge_path + 'hash_max', '4096'), call.sleep(1)])
     expected.append(call.write(bridge_path + 'multicast_querier', '1'))
     if snooping == '0':
         expected.append(call.write(bridge_path + 'multicast_snooping', '1'))
     assert io.mock_calls == expected
 
 
-def test_igmp_snooping_kylin_stops_on_hash_write_failure(multicast_io):
+@pytest.mark.parametrize('attr, target', [('hash_elasticity', '16'), ('hash_max', '4096')])
+def test_igmp_snooping_kylin_stops_on_hash_write_failure(multicast_io, attr, target):
     plugin, env, io = multicast_io
     env.linux.read_file_lines.return_value = ['ID=kylin\n']
-    env.linux.read_file_strip.return_value = '512'
+    bridge_path = '/sys/class/net/br0/bridge/'
+    values = {bridge_path + 'hash_elasticity': '16' if attr == 'hash_max' else '4', bridge_path + 'hash_max': '512'}
+    env.linux.read_file_strip.side_effect = values.__getitem__
     env.linux.write_file.return_value = None
 
-    with patch.object(os.path, 'exists', return_value=True), pytest.raises(Exception, match=r'bridge\[br0\] hash_max to 4096'):
+    with patch.object(os.path, 'exists', return_value=True), pytest.raises(Exception, match=r'bridge\[br0\] %s to %s' % (attr, target)):
         plugin._enable_bridge_igmp_snooping('br0')
-    assert io.mock_calls == [call.write('/sys/class/net/br0/bridge/hash_max', '4096')]
+    assert io.mock_calls == [call.write(bridge_path + attr, target)]
 
 
 def test_python2_syntax_compatibility_of_modified_functions():
