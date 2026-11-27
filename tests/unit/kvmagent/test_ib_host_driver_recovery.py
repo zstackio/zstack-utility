@@ -18,9 +18,11 @@ pci = importlib.util.module_from_spec(_pci_spec)
 _pci_spec.loader.exec_module(pci)
 
 
-def make_pci_request(address='0000:18:00.0', device_type='IB_Controller'):
+def make_pci_request(address='0000:18:00.0', device_type='IB_Controller', check_occupancy=None):
     """Return an Agent request without sending it; let JSON encoding errors propagate."""
     body = {'pciDeviceAddress': address, 'type': device_type}
+    if check_occupancy is not None:
+        body['checkOccupancy'] = check_occupancy
     return {http.REQUEST_BODY: json.dumps(body), http.REQUEST_HEADER: {}}
 
 
@@ -92,29 +94,33 @@ def test_query_reports_invalid_address_without_reading_sysfs():
     plugin = vm_plugin.VmPlugin.__new__(vm_plugin.VmPlugin)
     with patch.object(vm_plugin.pci, 'get_bound_driver', side_effect=pci.get_bound_driver), \
             patch.object(pci.os.path, 'isdir') as isdir:
-        response = json.loads(plugin.get_ib_device_driver(make_pci_request('0000:18:00.0/driver')))
+        response = json.loads(plugin.get_pci_device_driver(make_pci_request('0000:18:00.0/driver')))
         assert response['success'] is False
         assert 'invalid PCI address' in response['error']
         isdir.assert_not_called()
 
 
 @pytest.mark.parametrize('driver', ['mlx5_core', 'vfio-pci', None])
-def test_query_returns_current_driver_without_changing_it(driver):
+@pytest.mark.parametrize('check_occupancy', [None, False])
+def test_query_returns_current_driver_without_changing_it(driver, check_occupancy):
     """Expect driver JSON and no shell command; return None or fail an assertion."""
     plugin = vm_plugin.VmPlugin.__new__(vm_plugin.VmPlugin)
     with patch.object(vm_plugin.pci, 'get_bound_driver', return_value=driver), \
+            patch.object(vm_plugin.pci, 'collect_ib_occupancy', create=True) as occupancy, \
             patch.object(vm_plugin.bash, 'bash_roe') as command:
-        response = json.loads(plugin.get_ib_device_driver(make_pci_request()))
+        response = json.loads(plugin.get_pci_device_driver(make_pci_request(check_occupancy=check_occupancy)))
         assert response['success'] is True
+        assert 'occupancyConfirmed' not in response
         assert response.get('driver') == driver
         command.assert_not_called()
+        occupancy.assert_not_called()
 
 
 def test_query_reports_read_failure():
     """Expect a failed response with read details; return None or fail an assertion."""
     plugin = vm_plugin.VmPlugin.__new__(vm_plugin.VmPlugin)
     with patch.object(vm_plugin.pci, 'get_bound_driver', side_effect=IOError('device missing')):
-        response = json.loads(plugin.get_ib_device_driver(make_pci_request()))
+        response = json.loads(plugin.get_pci_device_driver(make_pci_request()))
         assert response['success'] is False
         assert 'device missing' in response['error']
 
@@ -131,3 +137,45 @@ def test_original_detach_protocol_is_unchanged(device_type):
         assert response['success'] is True
         assert 'hostDriver' not in response
         read.assert_not_called()
+
+
+def test_ib_occupancy_uses_live_host_address_and_domain_uuid():
+    from unittest.mock import Mock
+    xml = """<domain><devices><hostdev type="pci"><source>
+        <address domain="0x0000" bus="0x17" slot="0x00" function="0x0"/>
+        </source><address bus="0x09"/></hostdev></devices></domain>"""
+    domain = Mock()
+    domain.XMLDesc.return_value = xml
+    domain.UUIDString.return_value = '19f0fdb5-f1c1-4b4d-aed0-e7150b6d7f60'
+    conn = Mock()
+    conn.listDomainsID.return_value = [3, 4]
+    conn.lookupByID.side_effect = [domain, RuntimeError('domain unavailable')]
+    addresses = ['0000:17:00.0', '0000:18:00.0']
+    with patch('zstacklib.utils.libvirt_singleton.LibvirtSingleton') as singleton:
+        singleton.return_value.conn = conn
+        result = pci.collect_ib_occupancy(addresses)
+        assert result[addresses[0]]['domainUuids'] == ['19f0fdb5f1c14b4daed0e7150b6d7f60']
+        assert not result[addresses[1]]['occupancyConfirmed']
+        conn.listDomainsID.return_value = []
+        with patch.object(pci, 'get_bound_driver', side_effect=['mlx5_core', 'vfio-pci']):
+            result = pci.collect_ib_occupancy(addresses)
+            assert result[addresses[0]] == {'occupancyConfirmed': True, 'domainUuids': [], 'nativeDriver': 'mlx5_core'}
+            assert result[addresses[1]] == {'occupancyConfirmed': False, 'domainUuids': []}
+
+
+@pytest.mark.parametrize('owners, confirmed, allowed', [(['external'], True, False), ([], False, False), ([], True, True)])
+def test_ib_preallocation_reads_current_occupancy(owners, confirmed, allowed):
+    plugin = vm_plugin.VmPlugin.__new__(vm_plugin.VmPlugin)
+    req = make_pci_request(check_occupancy=True)
+    address = json.loads(req[http.REQUEST_BODY])['pciDeviceAddress']
+    evidence = {'domainUuids': owners, 'occupancyConfirmed': confirmed}
+    if allowed:
+        evidence['nativeDriver'] = 'mlx5_core'
+    with patch.object(vm_plugin.pci, 'collect_ib_occupancy', create=True, return_value={address: evidence}):
+        result = json.loads(plugin.get_pci_device_driver(req))
+        assert result['success'] is allowed
+        if allowed:
+            assert result['occupancyConfirmed'] is True
+            assert result['driver'] == 'mlx5_core'
+        else:
+            assert ('in use' if owners else 'cannot confirm') in result['error']

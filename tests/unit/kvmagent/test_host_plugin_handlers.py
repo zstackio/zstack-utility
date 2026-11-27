@@ -2137,3 +2137,28 @@ class TestHostPluginNumaTopologyDeep:
         assert rsp['topology']['0']['cpus'] == ['0', '1', '3']
         assert rsp['topology']['0']['size'] == 2048 * 1024
         assert rsp['topology']['0']['free'] == 1024 * 1024
+
+
+def test_pci_collection_reports_occupancy_only_for_ib(monkeypatch):
+    plugin = _make_plugin()
+    devices = {}
+    for slot, kind in [('0000:17:00.0', 'IB_Controller'), ('0000:18:00.0', 'Ethernet_Controller')]:
+        device = host_plugin.PciDeviceTO()
+        device.pciDeviceAddress, device.type = slot, kind
+        device.vendorId, device.deviceId = '15b3', '1017'
+        devices[slot] = device
+    monkeypatch.setattr(plugin, '_parse_pci_device_info', lambda rsp: (devices, {}, {}))
+    monkeypatch.setattr(plugin, '_convert_pci_info_to_to', lambda slot, *args: devices[slot])
+    monkeypatch.setattr(plugin, 'get_all_vm_pci_mappings', lambda: {})
+    monkeypatch.setattr(plugin, 'get_all_vm_mdev_mappings', lambda: [])
+    monkeypatch.setattr(plugin, '_apply_virt_status_fallback', lambda *args: None)
+    evidence = {'domainUuids': ['external'], 'occupancyConfirmed': True}
+    scan = MagicMock(return_value={'0000:17:00.0': evidence})
+    monkeypatch.setattr(host_plugin.pci, 'collect_ib_occupancy', scan, raising=False)
+
+    rsp = MagicMock(pciDevicesInfo=[])
+    plugin._collect_format_pci_device_info(rsp, {})
+    assert list(scan.call_args[0][0]) == ['0000:17:00.0']
+    assert devices['0000:17:00.0'].addonInfo['ib'] == dict(evidence, deviceType='IB_Controller',
+                                                          collectionStatus='Success')
+    assert 'ib' not in devices['0000:18:00.0'].addonInfo

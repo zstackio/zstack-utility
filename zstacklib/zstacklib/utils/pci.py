@@ -649,6 +649,50 @@ def _query_vm_pci_address_mapping(vm_uuid, aliases, alias_to_host, mapping_build
     return {}
 
 
+def collect_ib_occupancy(addresses):
+    """Read live Host PCI sources, including domains created outside Cloud."""
+    from zstacklib.utils.libvirt_singleton import LibvirtSingleton
+
+    result = {address: {'domainUuids': [], 'occupancyConfirmed': False} for address in addresses}
+    by_bdf = {normalize_pci_address(address): observation for address, observation in result.items()}
+    complete = True
+    try:
+        conn = LibvirtSingleton().conn
+        for domain_id in conn.listDomainsID():
+            try:
+                domain = conn.lookupByID(domain_id)
+                devices = ET.fromstring(domain.XMLDesc(0)).find('devices')
+                passthrough = devices.findall("hostdev[@type='pci']") + devices.findall("interface[@type='hostdev']")
+                for hostdev in passthrough:
+                    source = hostdev.find('source/address')
+                    fields = [int(source.attrib[key], 16) for key in ('domain', 'bus', 'slot', 'function')]
+                    address = '%04x:%02x:%02x.%x' % tuple(fields)
+                    if address in by_bdf:
+                        owner = domain.UUIDString().replace('-', '').lower()
+                        by_bdf[address]['domainUuids'].append(owner)
+            except Exception as error:
+                complete = False
+                logger.warn('cannot inspect PCI sources of libvirt domain[%s]: %s' % (domain_id, error))
+    except Exception as error:
+        complete = False
+        logger.warn('cannot enumerate active libvirt domains for IB collection: %s' % error)
+
+    for address, observation in result.items():
+        if observation['domainUuids'] or not complete:
+            observation['occupancyConfirmed'] = complete
+            continue
+        # A passthrough or unbound driver alone cannot prove an untracked consumer released the card.
+        try:
+            driver = get_bound_driver(address)
+            passthrough_driver = driver and ('vfio' in driver or 'uio' in driver or driver == 'pci-stub')
+            if driver and not passthrough_driver:
+                observation['occupancyConfirmed'] = True
+                observation['nativeDriver'] = driver
+        except (IOError, OSError, ValueError) as error:
+            logger.warn('cannot confirm driver of IB device[%s]: %s' % (address, error))
+    return result
+
+
 def get_pci_passthrough_mapping(vm_dom):
     vm_uuid = vm_dom.UUIDString()
     xml_tree = ET.fromstring(vm_dom.XMLDesc())
