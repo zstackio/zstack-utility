@@ -453,15 +453,140 @@ def test_an_unknown_capability_without_reclaim_interfaces_leaves_zram_unmanaged(
     assert world['started'] == []
 
 
-def test_a_running_service_with_an_unrecognized_capability_answer_is_left_unmanaged(host, monkeypatch):
+def test_a_running_service_with_unknown_reclaim_capability_keeps_the_request_pending(host, monkeypatch):
     plugin, service, world = host
-    # Only a stopped service is asked again after it starts; a running one answered and was not understood.
     monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
         'supported': True, 'ksm': True, 'zram': False, 'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN',
         'service': True, 'interfaces': {'cgroupv2': True, 'memory_reclaim': True}})
     result = apply(plugin, 8, desired(writeback=True))
-    assert result['status'] == 'Succeeded', result
+    assert result['status'] == 'Converging' and result['reasonCode'] == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', result
+    assert result['acceptedGeneration'] == 8 and result['appliedGeneration'] is None, result
     assert service.actions() == []
+
+
+def test_an_unknown_capability_pauses_before_applying_writeback_and_keeps_generation_pending(host, monkeypatch):
+    plugin, service, world = host
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN',
+        'service': True, 'interfaces': {'cgroupv2': True, 'memory_reclaim': True}})
+    result = apply(plugin, 8, desired(control='paused', writeback=True))
+    assert result['status'] == 'Converging' and result['reasonCode'] == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', result
+    assert result['acceptedGeneration'] == 8 and result['appliedGeneration'] is None, result
+    assert service.paused is True
+    assert 'tuning' not in service.actions()
+
+
+def test_a_paused_unknown_zram_does_not_authorize_or_restart_the_observe_service(host, tmp_path, monkeypatch):
+    plugin, service, world = host
+    config_path = tmp_path / 'config.json'
+    original_config = {'managed': True, 'mode': 'observe', 'resource_authorized': False,
+                       'device': '/dev/zram0'}
+    config_path.write_text(json.dumps(original_config))
+    commands = []
+    run_command = plugin._bounded_command_output
+
+    def record_command(argv, timeout):
+        commands.append(list(argv))
+        return run_command(argv, timeout)
+
+    monkeypatch.setattr(plugin, '_bounded_command_output', record_command)
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN',
+        'service': True, 'interfaces': {'cgroupv2': True, 'memory_reclaim': True}})
+
+    result = apply(plugin, 8, desired(control='paused'))
+
+    assert result['status'] == 'Converging' and result['reasonCode'] == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', result
+    assert result['acceptedGeneration'] == 8 and result['appliedGeneration'] is None, result
+    assert json.loads(config_path.read_text()) == original_config
+    assert not any(command[:2] == ['systemctl', 'restart'] for command in commands)
+    assert service.paused is True
+    assert 'lifecycle-pause' in service.actions()
+    assert 'capacity' not in service.actions() and 'tuning' not in service.actions()
+    assert world['started'] == []
+
+
+@pytest.mark.parametrize('initial_unit', ['inactive', 'failed'])
+@pytest.mark.parametrize('after_start_unknown', [False, True])
+def test_unknown_capability_starts_stopped_service_before_deciding_reclaim_authorization(
+        host, tmp_path, monkeypatch, initial_unit, after_start_unknown):
+    plugin, service, world = host
+    world['unit'] = initial_unit
+    config_path = tmp_path / 'config.json'
+    initial_config = {'managed': True, 'mode': 'observe', 'resource_authorized': False,
+                      'device': '/dev/zram0'}
+    config_path.write_text(json.dumps(initial_config))
+    unknown = {'supported': True, 'ksm': True, 'zram': False,
+               'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', 'service': False,
+               'interfaces': {'cgroupv2': True, 'memory_reclaim': True}}
+    explicit = {'supported': True, 'ksm': True, 'zram': True, 'service': True,
+                'interfaces': {'cgroupv2': True, 'memory_reclaim': True}}
+    probes = iter([unknown, unknown if after_start_unknown else explicit])
+    events = []
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: (events.append('probe'), next(probes))[1])
+    run_command = plugin._bounded_command_output
+
+    def record_command(argv, timeout):
+        if argv[:2] in (['systemctl', 'start'], ['systemctl', 'restart']):
+            events.append(argv[1])
+        return run_command(argv, timeout)
+
+    monkeypatch.setattr(plugin, '_bounded_command_output', record_command)
+    result = apply(plugin, 9, desired())
+
+    assert events[0] == 'probe'
+    assert 'start' in events
+    assert events.index('start') < events.index('probe', 1)
+    if after_start_unknown:
+        assert result['status'] == 'Converging' and result['reasonCode'] == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', result
+        assert json.loads(config_path.read_text()) == initial_config
+        assert 'restart' not in events
+    else:
+        assert 'restart' in events and events.index('probe', 1) < events.index('restart')
+        assert json.loads(config_path.read_text())['resource_authorized'] is True
+
+
+def test_an_unknown_capability_pauses_before_pending_maintenance_with_unchanged_capacity(host, monkeypatch):
+    plugin, service, world = host
+    service.capacity_state = 'PENDING_MAINTENANCE'
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN',
+        'service': True, 'interfaces': {'cgroupv2': True, 'memory_reclaim': True}})
+
+    result = apply(plugin, 8, desired(control='paused'))
+
+    assert result['status'] == 'Converging' and result['reasonCode'] == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', result
+    assert result['acceptedGeneration'] == 8 and result['appliedGeneration'] is None, result
+    assert service.paused is True
+    assert 'capacity' not in service.actions()
+    assert 'tuning' not in service.actions()
+    assert world['started'] == []
+
+
+def test_an_unknown_capability_does_not_apply_capacity_during_pause(host, monkeypatch):
+    plugin, service, world = host
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN',
+        'service': True, 'interfaces': {'cgroupv2': True, 'memory_reclaim': True}})
+
+    result = apply(plugin, 8, desired(control='paused', logical=4096))
+
+    assert result['status'] == 'Converging' and result['reasonCode'] == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', result
+    assert result['acceptedGeneration'] == 8 and result['appliedGeneration'] is None, result
+    assert service.paused is True
+    assert 'capacity' not in service.actions()
+
+
+def test_an_unknown_capability_does_not_block_an_explicit_drain(host, monkeypatch):
+    plugin, service, world = host
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN',
+        'service': True, 'interfaces': {'cgroupv2': True, 'memory_reclaim': True}})
+    drained = []
+    monkeypatch.setattr(plugin, '_drain', lambda generation: drained.append(generation))
+    result = apply(plugin, 9, desired(control='drained', writeback=True))
+    assert result['status'] == 'Succeeded', result
+    assert drained == [9]
 
 
 @pytest.mark.parametrize('capabilities, ksm', [
@@ -1340,15 +1465,21 @@ def test_a_stopped_host_without_a_pool_says_why_it_cannot_prepare(host, monkeypa
     assert inventory['preparationReasons'] == [reason], inventory
 
 
-def test_a_leftover_capacity_record_blocks_backend_preflight(host, tmp_path, monkeypatch):
-    plugin, service, world = host
+def _record_reboot_reclaim_state(tmp_path, world, pool_record=False):
     state_dir = tmp_path / 'service-state'
     state_dir.mkdir(exist_ok=True)
     (state_dir / 'capacity-effective.json').write_text('{}')
+    if pool_record:
+        (state_dir / 'stock-pool.json').write_text('{}')
     config = {'managed': True, 'mode': 'reclaim', 'resource_authorized': True,
               'device': '/dev/zram0', 'state_dir': str(state_dir)}
     (tmp_path / 'config.json').write_text(json.dumps(config))
     world.update({'unit': 'inactive', 'drained': {'error': 'BACKEND_RECLAIM_REQUIRED_AFTER_REBOOT'}})
+
+
+def test_a_leftover_capacity_record_blocks_backend_preflight(host, tmp_path, monkeypatch):
+    plugin, service, world = host
+    _record_reboot_reclaim_state(tmp_path, world)
     monkeypatch.setattr(plugin, '_previous_backend_device', lambda: None)
     monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: {
         'candidates': [{'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',
@@ -1363,13 +1494,7 @@ def test_a_leftover_capacity_record_blocks_backend_preflight(host, tmp_path, mon
 
 def test_capacity_record_does_not_block_reboot_reclaim_while_pool_record_exists(host, tmp_path, monkeypatch):
     plugin, service, world = host
-    state_dir = tmp_path / 'service-state'
-    (state_dir / 'capacity-effective.json').write_text('{}')
-    (state_dir / 'stock-pool.json').write_text('{}')
-    config = {'managed': True, 'mode': 'reclaim', 'resource_authorized': True,
-              'device': '/dev/zram0', 'state_dir': str(state_dir)}
-    (tmp_path / 'config.json').write_text(json.dumps(config))
-    world.update({'unit': 'inactive', 'drained': {'error': 'BACKEND_RECLAIM_REQUIRED_AFTER_REBOOT'}})
+    _record_reboot_reclaim_state(tmp_path, world, pool_record=True)
     monkeypatch.setattr(plugin, '_previous_backend_device', lambda: None)
     monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: {
         'candidates': [{'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',

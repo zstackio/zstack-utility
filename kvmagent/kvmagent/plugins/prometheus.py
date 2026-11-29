@@ -2009,6 +2009,10 @@ def collect_memory_optimization_statistics(vm_accounting_report=None):
     zram_writeback = None
     zram_normal = None
     report_quality = _accounting_report_quality(vm_accounting_report, zram_devices, time.time())
+    epoch_after = _memory_optimization_epoch(zram_devices) if inventory_known else None
+    if epoch_before is not None and epoch_after != epoch_before:
+        # A service snapshot from the previous pool epoch cannot be attributed to this scrape.
+        report_quality = 'stale'
     if (zram_values_before == zram_values_after and
             isinstance(vm_accounting_report, dict) and
             vm_accounting_report.get('schema_version') == 2 and
@@ -2085,7 +2089,6 @@ def collect_memory_optimization_statistics(vm_accounting_report=None):
         metrics['host_memory_optimization_metric_quality'].add_metric(
             ['total', 'partial'], 0)
 
-    epoch_after = _memory_optimization_epoch(zram_devices) if inventory_known else None
     if epoch_before is not None and epoch_after == epoch_before:
         metrics['host_memory_optimization_generation'].add_metric([], epoch_after)
     elif epoch_before is not None and epoch_after != epoch_before:
