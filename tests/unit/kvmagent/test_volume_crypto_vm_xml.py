@@ -11,6 +11,10 @@ from kvmagent.crypto import vm_xml
 from kvmagent.crypto import qemu_volume as volume
 
 
+VM_ADDONS = {'volumeEncryption': {'volume': {'resourceType': 'VolumeVO', 'cipher': 'luks', 'format': 'qcow2',
+                                             'keyVersion': 1, 'secretUuid': 'luks-uuid'}}}
+
+
 class VolumeCryptoXmlTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -35,7 +39,7 @@ class VolumeCryptoXmlTest(unittest.TestCase):
         volume.create_encrypted_qcow2(backing, 16 * 1024 * 1024, self.key)
         subprocess.check_call([volume.QEMU_IMG, 'create', '-u', '-f', 'qcow2', '-F', 'qcow2', '-b', backing, leaf, '16M'])
         disk = vm_xml.apply_volume_encryption(self._disk(leaf),
-                                        SimpleNamespace(installPath=leaf, luksSecretUuid='luks-uuid'), 'file')
+                                        SimpleNamespace(installPath=leaf, volumeUuid='volume'), 'file', VM_ADDONS)
         self.assertIsNone(disk.find('encryption'))
         self.assertEqual('luks-uuid', disk.find('backingStore/source/encryption/secret').get('uuid'))
         self.assertIsNone(disk.find('source/encryption'))
@@ -56,8 +60,8 @@ class VolumeCryptoXmlTest(unittest.TestCase):
         etree.SubElement(disk, 'source', protocol='rbd', name='pool/volume')
         with patch.object(vm_xml.ceph, 'is_encrypted', return_value=True) as query_format:
             vm_xml.apply_volume_encryption(disk, SimpleNamespace(
-                luksSecretUuid='luks-uuid', primaryStorageUuid='ps-uuid',
-                installPath='ceph://pool/volume'), 'ceph')
+                volumeUuid='volume', primaryStorageUuid='ps-uuid',
+                installPath='ceph://pool/volume'), 'ceph', VM_ADDONS)
         query_format.assert_called_once_with('ceph://pool/volume', 'ps-uuid')
         self.assertEqual('ceph-uuid', disk.find('auth/secret').get('uuid'))
         self.assertEqual('luks-uuid', disk.find('source/encryption/secret').get('uuid'))
@@ -68,22 +72,22 @@ class VolumeCryptoXmlTest(unittest.TestCase):
         with patch.object(vm_xml.ceph, 'is_encrypted', return_value=False):
             with self.assertRaisesRegex(ValueError, 'unencrypted'):
                 vm_xml.apply_volume_encryption(disk, SimpleNamespace(
-                    luksSecretUuid='luks-uuid', primaryStorageUuid='ps-uuid',
-                    installPath='ceph://pool/volume'), 'ceph')
+                    volumeUuid='volume', primaryStorageUuid='ps-uuid',
+                    installPath='ceph://pool/volume'), 'ceph', VM_ADDONS)
 
     def test_cbd_xml_uses_public_storage_format_query(self):
         disk = etree.Element('disk', type='network', device='disk')
         etree.SubElement(disk, 'source', protocol='cbd', name='pool/volume')
         with patch.object(vm_xml.zbs, 'is_encrypted', return_value=True) as query_format:
             vm_xml.apply_volume_encryption(disk, SimpleNamespace(
-                luksSecretUuid='luks-uuid', installPath='cbd:pool/volume'), 'cbd')
+                volumeUuid='volume', installPath='cbd:pool/volume'), 'cbd', VM_ADDONS)
         query_format.assert_called_once_with('cbd:pool/volume')
         self.assertEqual('luks-uuid', disk.find('source/encryption/secret').get('uuid'))
 
     def test_vhost_rejects_encrypted_volume(self):
         with self.assertRaisesRegex(ValueError, 'vhost'):
             vm_xml.apply_volume_encryption(etree.Element('disk'),
-                                     SimpleNamespace(luksSecretUuid='luks-uuid'), 'vhost')
+                                     SimpleNamespace(volumeUuid='volume'), 'vhost', VM_ADDONS)
 
 
 if __name__ == '__main__':

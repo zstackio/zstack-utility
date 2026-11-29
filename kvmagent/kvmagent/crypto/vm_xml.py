@@ -1,3 +1,5 @@
+from kvmagent.crypto.volume_request import get_volume_encryption
+
 from xml.etree import ElementTree as etree
 
 from kvmagent.crypto.ceph import operations as ceph
@@ -15,10 +17,11 @@ def _file_chain(path):
         yield path, info['format'], is_luks_image_info(info)
 
 
-def apply_volume_encryption(disk, volume, source_kind):
-    secret_uuid = getattr(volume, 'luksSecretUuid', None)
+def apply_volume_encryption(disk, volume, source_kind, addons=None):
+    entry = get_volume_encryption({'addons': addons}, getattr(volume, 'volumeUuid', None), 'secretUuid')
+    secret_uuid = entry['secretUuid'] if entry else None
     if source_kind == 'vhost':
-        if secret_uuid or getattr(volume, 'encrypted', False):
+        if secret_uuid:
             raise ValueError('vhost does not support encrypted volumes')
         return disk
 
@@ -29,8 +32,6 @@ def apply_volume_encryption(disk, volume, source_kind):
             raise ValueError('LUKS secret UUID is required for encrypted volume chain')
         if secret_uuid and not encrypted_layers:
             raise ValueError('LUKS secret UUID provided for unencrypted volume chain')
-        if getattr(volume, 'encrypted', False) and not encrypted_layers:
-            raise ValueError('volume is marked encrypted but its format is plaintext')
         if not encrypted_layers:
             return disk
         source = disk.find('source')
@@ -52,8 +53,6 @@ def apply_volume_encryption(disk, volume, source_kind):
         return disk
 
     if source_kind in ('ceph', 'cbd'):
-        if getattr(volume, 'encrypted', False) and not secret_uuid:
-            raise ValueError('LUKS secret UUID is required for encrypted volume')
         if not secret_uuid:
             return disk
         if source_kind == 'ceph':
@@ -62,7 +61,8 @@ def apply_volume_encryption(disk, volume, source_kind):
                 raise ValueError('primaryStorageUuid is required for encrypted Ceph volume')
             actual = ceph.is_encrypted(volume.installPath, ps_uuid)
         else:
-            actual = zbs.is_encrypted(volume.installPath)
+            source_path = disk.find('source').get('name')
+            actual = zbs.is_encrypted('cbd:' + source_path)
         if not actual:
             raise ValueError('LUKS secret UUID provided for unencrypted volume')
         _secret(disk.find('source'), secret_uuid)

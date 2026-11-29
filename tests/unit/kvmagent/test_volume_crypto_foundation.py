@@ -4,18 +4,20 @@ from types import SimpleNamespace
 from unittest import mock
 
 from kvmagent.crypto import secret, volume_request
+from tests.unit.kvmagent.volume_crypto_fixtures import write_encryption_entry
 
 
 class VolumeRequestTest(unittest.TestCase):
     def test_plain_file_request_uses_original_path(self):
-        self.assertFalse(volume_request.should_use_luks_driver(type('Command', (), {'encrypted': False})()))
+        self.assertFalse(volume_request.should_use_luks_driver(SimpleNamespace(volumeUuid='volume', addons={'volumeEncryption': {}})))
 
     def test_wrapped_key_selects_file_crypto(self):
-        self.assertTrue(volume_request.should_use_luks_driver(type('Command', (), {'encryptedDek': 'wrapped'})()))
+        cmd = SimpleNamespace(volumeUuid='volume', addons={'volumeEncryption': {'volume': write_encryption_entry()}})
+        self.assertTrue(volume_request.should_use_luks_driver(cmd))
 
     def test_missing_key_fails_before_plain_file_write(self):
         with self.assertRaisesRegex(ValueError, 'encryptedDek'):
-            volume_request.should_use_luks_driver(type('Command', (), {'encrypted': True})())
+            volume_request.should_use_luks_driver(SimpleNamespace(volumeUuid='volume', addons={'volumeEncryption': {'volume': {'cipher': 'luks'}}}))
 
 class VolumeSecretTest(unittest.TestCase):
     def test_invalid_wrapped_key_is_rejected_before_key_agent(self):

@@ -4,25 +4,23 @@ import logging
 import subprocess
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from kvmagent.crypto import http_error, qemu_volume, secret, vm_xml
-from kvmagent.crypto.ceph import http as ceph_http
+from kvmagent.crypto import http_error, imagestore, qemu_volume, secret, vm_xml, volume_http
 from kvmagent.crypto.ceph import operations as ceph
-from kvmagent.crypto.file_volume import http as file_http
-from kvmagent.crypto.shared_block import http as block_http
+from kvmagent.crypto.imagestore_extension import ImageStoreEncryptionExtension
 from kvmagent.crypto.shared_block import operations as block
-from kvmagent.crypto.zbs import http as zbs_http
 from kvmagent.crypto.zbs import operations as zbs
+from tests.unit.kvmagent.volume_crypto_fixtures import write_encryption_entry
 
 
-@pytest.mark.parametrize('encrypted_dek', [None, 'synthetic-envelope'])
-def test_sharedblock_empty_volume_formats_new_lv(configured_volume_extensions, monkeypatch, encrypted_dek):
+@pytest.mark.parametrize('verified', [None, True, False], ids=['plain', 'luks-verified', 'luks-unverified'])
+def test_sharedblock_empty_volume_reports_luks_verification(configured_volume_extensions, monkeypatch, verified):
     from kvmagent.volume import plain_shared_block_driver
 
     plugin_path = Path(__file__).parents[3] / 'kvmagent/kvmagent/plugins/shared_block_plugin.py'
@@ -42,17 +40,22 @@ def test_sharedblock_empty_volume_formats_new_lv(configured_volume_extensions, m
     create_plain, create_luks = Mock(), Mock()
     monkeypatch.setattr(sharedblock, 'linux', SimpleNamespace(qcow2_virtualsize=lambda _: size), raising=False)
     monkeypatch.setattr(plain_shared_block_driver, 'linux', SimpleNamespace(qcow2_create_with_option=create_plain))
-    monkeypatch.setattr(block, 'create_empty', create_luks)
+    monkeypatch.setattr(secret, 'luks_secret_channel', lambda _: nullcontext('synthetic-channel'))
+    monkeypatch.setattr(qemu_volume, 'create_encrypted_qcow2_block', create_luks)
+    monkeypatch.setattr(qemu_volume, 'verify_luks_open', Mock(return_value=verified))
     monkeypatch.setattr(plugin, 'calc_qcow2_option', lambda *args: '')
     cmd = dict(installPath='sharedblock://vg/volume', volumeUuid='volume', vgUuid='vg',
-               hostUuid='host', size=size, volumeFormat='qcow2', encryptedDek=encrypted_dek)
+               hostUuid='host', size=size, volumeFormat='qcow2')
+    if verified is not None:
+        cmd['addons'] = {'volumeEncryption': {'volume': write_encryption_entry('synthetic-envelope')}}
     response = json.loads(plugin.create_empty_volume({sharedblock.http.REQUEST_BODY: json.dumps(cmd)}))
 
     assert response['success'], response
+    assert response['luksVerified'] is bool(verified)
     assert create_lv.call_args.args[:2] == (path, size)
-    if encrypted_dek:
+    if verified is not None:
         extend_lv.assert_called_once_with(path, size + block.LUKS_HEADER_OVERHEAD, skip_if_sufficient=True)
-        assert create_luks.call_args.args[1:3] == (path, size)
+        create_luks.assert_called_once_with(path, size, 'synthetic-channel', options='')
         create_plain.assert_not_called()
     else:
         extend_lv.assert_not_called()
@@ -60,80 +63,231 @@ def test_sharedblock_empty_volume_formats_new_lv(configured_volume_extensions, m
         create_luks.assert_not_called()
 
 
-@pytest.mark.parametrize('publish_result', ['status', 'exception', 'success', 'cleanup_failure'])
-def test_sharedblock_in_place_cleans_temp_only_when_publish_fails(monkeypatch, caplog, publish_result):
-    source = '/dev/vg/source'
-    monkeypatch.setattr(http_error, 'logger', logging.getLogger(__name__))
-    publish_error = RuntimeError('rename failed')
-    volumes = {source: 'original'}
-    cmd = SimpleNamespace(installPath='sharedblock://vg/source', vgUuid='vg',
-                          hostUuid='host', encryptedDek='synthetic')
+def test_sharedblock_encrypted_download_verifies_before_releasing_lv(configured_volume_extensions, monkeypatch):
+    plugin_path = Path(__file__).parents[3] / 'kvmagent/kvmagent/plugins/shared_block_plugin.py'
+    spec = importlib.util.spec_from_file_location('shared_block_download_under_test', plugin_path)
+    sharedblock = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sharedblock)
+    plugin = sharedblock.SharedBlockPlugin.__new__(sharedblock.SharedBlockPlugin)
+    events = []
 
-    def rename(temporary, target, *, overwrite):
-        assert overwrite and target == source and volumes[temporary] == 'converted'
-        if publish_result == 'status':
-            return 5, '', 'rename failed'
-        if publish_result in ('exception', 'cleanup_failure'):
-            raise publish_error
-        volumes[target] = volumes.pop(temporary)
+    @contextmanager
+    def read_lock(path, shared):
+        assert path == '/dev/vg/image' and shared
+        events.append('activate')
+        yield
+        events.append('release')
 
-    def delete_lv(path, raise_exception=True):
-        if publish_result == 'cleanup_failure':
-            assert raise_exception
-            raise OSError('private cleanup detail')
-        volumes.pop(path)
+    def verify(path, encryption):
+        assert events[-1] == 'activate', 'an inactive LV cannot be opened for LUKS verification'
+        assert path == '/dev/vg/image'
+        assert encryption['encryptedDek'] == 'synthetic-envelope'
+        events.append('verify')
+        return True
 
-    delete = Mock(side_effect=delete_lv)
-    monkeypatch.setattr(block, 'lvm', SimpleNamespace(
-        lv_exists=volumes.__contains__, OperateLv=lambda *args, **kw: nullcontext(),
-        get_lv_size=lambda _: 4096,
-        create_lv_from_cmd=lambda path, *args: volumes.update({path: 'converted'}),
-        lv_rename=rename, delete_lv=delete))
-    monkeypatch.setattr(block, 'check_output', lambda _: b'{"format":"qcow2"}')
-    monkeypatch.setattr(qemu_volume, 'is_luks_encrypted_image', lambda path: path != source)
-    monkeypatch.setattr(qemu_volume, 'convert_qcow2_encryption_to_block', Mock())
-    monkeypatch.setattr(qemu_volume, 'verify_luks_open', Mock())
+    plugin.imagestore_client = SimpleNamespace(image_info=lambda *_: None,
+        download_from_imagestore=lambda *args, **kwargs: events.append('download'))
+    monkeypatch.setattr(sharedblock.lvm, 'OperateLv', read_lock)
+    monkeypatch.setattr(sharedblock, 'verify_download', verify)
+    monkeypatch.setattr(plugin, 'do_active_lv', lambda *args: events.append(('final-lock', args)))
+    cmd = dict(sourceImageUuid='image', primaryStorageInstallPath='sharedblock://vg/image',
+               backupStorageInstallPath='zstore://image/version', hostname='store', concurrency=1, lockType=0,
+               addons={'volumeEncryption': {'image': write_encryption_entry('synthetic-envelope',
+                                                                            resource_type='ImageVO')}})
+    response = json.loads(plugin.download_from_imagestore({sharedblock.http.REQUEST_BODY: json.dumps(cmd)}))
 
-    if publish_result == 'success':
-        assert block.encrypt_in_place(cmd) is True
-        assert volumes == {source: 'converted'}
-        delete.assert_not_called()
+    assert response['success'] and response['luksVerified'], response
+    assert events == ['download', 'activate', 'verify', 'release', ('final-lock', ('sharedblock://vg/image', 0, True))]
+
+
+@pytest.mark.parametrize('scenario', ['success', 'convert-failed', 'target-exists', 'different-key'])
+def test_sharedblock_backing_validates_before_allocating_and_rolls_back_owned_lv(
+        configured_volume_extensions, monkeypatch, scenario):
+    plugin_path = Path(__file__).parents[3] / 'kvmagent/kvmagent/plugins/shared_block_plugin.py'
+    spec = importlib.util.spec_from_file_location('shared_block_backed_create_under_test', plugin_path)
+    sharedblock = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sharedblock)
+    monkeypatch.setattr(sharedblock, 'time', time, raising=False)
+
+    source, target = '/dev/vg/template', '/dev/vg/volume'
+    source_size = 8 * 1024 * 1024
+    allocation_size = source_size + block.LUKS_HEADER_OVERHEAD
+    plain_info = {'format': 'qcow2', 'virtual-size': source_size}
+    create_lv, extend_lv, delete_lv = Mock(), Mock(), Mock()
+
+    @contextmanager
+    def operate_lv(path, *, shared, delete_when_exception):
+        assert path == target and not shared and delete_when_exception
+        try:
+            yield
+        except RuntimeError:
+            delete_lv(path)
+            raise
+
+    def write_volume(cmd, backing, install, size, options, info):
+        assert (backing, install, size, info) == (source, target, source_size, plain_info)
+        extend_lv.assert_called_once_with(target, allocation_size, skip_if_sufficient=True)
+        if scenario == 'convert-failed':
+            raise RuntimeError('conversion failed')
+        return True
+
+    monkeypatch.setattr(sharedblock, 'lvm', SimpleNamespace(
+        lv_exists=lambda _: scenario == 'target-exists',
+        RecursiveOperateLv=lambda *args, **kwargs: nullcontext(), OperateLv=operate_lv,
+        create_lv_from_cmd=create_lv, extend_lv=extend_lv, get_lv_size=lambda _: allocation_size))
+    monkeypatch.setattr(sharedblock, 'linux', SimpleNamespace(qcow2_get_virtual_size=lambda _: source_size),
+                        raising=False)
+    if scenario == 'different-key':
+        monkeypatch.setattr(qemu_volume, 'iter_image_chain',
+                            lambda path: iter([(path, {'format': 'qcow2', 'encrypted': True})]))
+        monkeypatch.setattr(qemu_volume, 'verify_luks_open', lambda *_: False)
     else:
-        with pytest.raises(RuntimeError, match='rename failed') as caught:
-            block.encrypt_in_place(cmd)
-        temporary = delete.call_args.args[0]
-        delete.assert_called_once_with(temporary)
-        assert temporary.startswith(source + '-encrypting-')
-        if publish_result == 'cleanup_failure':
-            assert caught.value is publish_error
-            assert volumes == {source: 'original', temporary: 'converted'}
-            assert 'rollback_unresolved' in caplog.text and temporary in caplog.text
-            assert 'private cleanup detail' not in caplog.text
-        else:
-            assert volumes == {source: 'original'}
+        monkeypatch.setattr(block, 'plain_backing_info', lambda cmd, path: plain_info)
+    monkeypatch.setattr(block, 'create_with_backing', write_volume)
+    plugin = sharedblock.SharedBlockPlugin.__new__(sharedblock.SharedBlockPlugin)
+    cmd = SimpleNamespace(templatePathInCache='sharedblock://vg/template', installPath='sharedblock://vg/volume',
+                          volumeUuid='volume', hostUuid='host', virtualSize=4096, provisioning=None,
+                          kvmHostAddons=None,
+                          addons={'volumeEncryption': {'volume': write_encryption_entry()}})
+
+    if scenario == 'target-exists':
+        with pytest.raises(FileExistsError):
+            plugin.create_volume_with_backing(cmd)
+        create_lv.assert_not_called()
+    elif scenario == 'different-key':
+        with pytest.raises(ValueError, match='backing is encrypted but does not use the same key as the target'):
+            plugin.create_volume_with_backing(cmd)
+        create_lv.assert_not_called()
+    elif scenario == 'convert-failed':
+        with pytest.raises(RuntimeError, match='conversion failed'):
+            plugin.create_volume_with_backing(cmd)
+        delete_lv.assert_called_once_with(target)
+    else:
+        assert plugin.create_volume_with_backing(cmd) == (source_size, allocation_size, True)
+        assert create_lv.call_args.args[:2] == (target, allocation_size)
+    if scenario != 'convert-failed':
+        delete_lv.assert_not_called()
 
 
-@pytest.mark.parametrize('handler', [ceph_http, file_http, block_http, zbs_http])
-def test_crypto_http_reports_safe_diagnostics_and_preserves_response(handler, caplog, monkeypatch):
+@pytest.mark.parametrize('encrypted_dek, overhead', [(None, 0), ('synthetic-envelope', block.LUKS_HEADER_OVERHEAD)])
+@pytest.mark.parametrize('scenario', ['grow', 'force-grow', 'force-shrink', 'resize-failed', 'verify-failed',
+                                      'retain-lv', 'live-shrink'])
+def test_sharedblock_restore_resize_uses_selected_driver(configured_volume_extensions, monkeypatch, encrypted_dek,
+                                                        overhead, scenario):
+    from kvmagent.volume import plain_shared_block_driver
+
+    plugin_path = Path(__file__).parents[3] / 'kvmagent/kvmagent/plugins/shared_block_plugin.py'
+    spec = importlib.util.spec_from_file_location('shared_block_resize_under_test', plugin_path)
+    sharedblock = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sharedblock)
+    plugin = sharedblock.SharedBlockPlugin.__new__(sharedblock.SharedBlockPlugin)
+    path = '/dev/vg/volume'
+    size = 1024 * 1024
+    force = scenario != 'grow'
+    live = scenario == 'live-shrink'
+    current_capacity = 0 if scenario in ('grow', 'force-grow') else 64 * size
+    image_end = 32 * size if scenario == 'retain-lv' else size
+    events = Mock()
+    resize_plain = events.resize_plain
+    resize_luks = events.resize_luks
+    if scenario == 'resize-failed':
+        resize_plain.side_effect = resize_luks.side_effect = RuntimeError('resize failed')
+    verify = Mock(return_value=scenario != 'verify-failed')
+    events.get_img_fmt.return_value = 'qcow2'
+    linux = SimpleNamespace(get_img_fmt=events.get_img_fmt, qcow2_virtualsize=lambda _: size,
+                            qemu_img_resize=resize_plain)
+    monkeypatch.setattr(sharedblock, 'linux', linux, raising=False)
+    monkeypatch.setattr(plain_shared_block_driver, 'linux', linux)
+    monkeypatch.setattr(sharedblock, 'lvm', SimpleNamespace(
+        RecursiveOperateLv=lambda *args, **kwargs: nullcontext(), extend_lv_from_cmd=events.extend_lv,
+        resize_lv=events.resize_lv, calcLvReservedSize=lambda allocation: allocation + 12 * size))
+    lv = Mock()
+    lv.seek.return_value = current_capacity
+    events.open_lv.side_effect = lambda *_: nullcontext(lv)
+    monkeypatch.setattr(sharedblock, 'open', events.open_lv, raising=False)
+    monkeypatch.setattr(secret, 'luks_secret_channel', lambda _: nullcontext('synthetic-channel'))
+    monkeypatch.setattr(qemu_volume, 'resize_with_secret', resize_luks)
+    monkeypatch.setattr(qemu_volume, 'verify_luks_open', verify)
+    events.encrypted_end.return_value = image_end
+    monkeypatch.setattr(qemu_volume, 'image_end_offset_with_secret', events.encrypted_end)
+
+    cmd = dict(installPath='sharedblock://vg/volume', size=size, volumeUuid='volume')
+    if encrypted_dek:
+        cmd['addons'] = {'volumeEncryption': {'volume': write_encryption_entry(encrypted_dek)}}
+    if force:
+        cmd.update(force=force, live=live)
+    response = json.loads(plugin.resize_volume({sharedblock.http.REQUEST_BODY: json.dumps(cmd)}))
+
+    if not encrypted_dek:
+        expected = ['resize_lv' if force else 'extend_lv', 'get_img_fmt']
+        if not live:
+            expected.append('resize_plain')
+    elif not force:
+        expected = ['extend_lv', 'get_img_fmt', 'resize_luks']
+    else:
+        expected = ['get_img_fmt', 'open_lv'] + {
+            'force-grow': ['resize_lv', 'resize_luks'],
+            'force-shrink': ['resize_luks', 'encrypted_end', 'resize_lv'],
+            'resize-failed': ['resize_luks'],
+            'verify-failed': ['resize_luks'],
+            'retain-lv': ['resize_luks', 'encrypted_end'],
+            'live-shrink': [],
+        }[scenario]
+    assert [operation for operation, _, _ in events.mock_calls] == expected
+    if scenario == 'resize-failed' or (encrypted_dek and (live or scenario == 'verify-failed')):
+        assert not response['success'], response
+        return
+    assert response['success'], response
+    assert response['size'] == size
+    if scenario == 'grow':
+        assert events.extend_lv.call_args.args[:2] == (path, size + overhead)
+    if 'resize_lv' in expected:
+        events.resize_lv.assert_called_once_with(path, size + overhead, True)
+    if encrypted_dek:
+        mode = qemu_volume.ResizeMode.ALLOW_SHRINK if force else qemu_volume.ResizeMode.GROW_ONLY
+        resize_luks.assert_called_once_with(path, size, 'synthetic-channel', mode=mode)
+        verify.assert_called_once()
+        resize_plain.assert_not_called()
+    elif not live:
+        resize_plain.assert_called_once_with(path, size, 'qcow2', True if force else None)
+        resize_luks.assert_not_called()
+
+
+@pytest.mark.parametrize('mode', list(qemu_volume.ResizeMode))
+def test_encrypted_qcow2_resize_passes_shrink_flag_only_when_allowed(monkeypatch, mode):
+    resize = Mock()
+    monkeypatch.setattr(qemu_volume, 'run_checked', resize)
+    monkeypatch.setattr(qemu_volume, '_source_image_options', lambda _: 'driver=qcow2')
+
+    qemu_volume.resize_with_secret('/dev/vg/volume', 1048576, 'synthetic-channel', mode=mode)
+
+    command = resize.call_args.args[0]
+    assert ('--shrink' in command) == (mode is qemu_volume.ResizeMode.ALLOW_SHRINK)
+
+
+@pytest.mark.parametrize('backend, path', [(ceph, 'rbd:pool/image'), (zbs, 'cbd:pool/group/image')])
+def test_crypto_http_reports_safe_diagnostics_and_preserves_response(backend, path, caplog, monkeypatch):
     monkeypatch.setattr(http_error, 'logger', logging.getLogger(__name__))
     channel = '/tmp/synthetic-secret-channel'
     envelope = 'synthetic-request-envelope'
     stderr = 'synthetic-private-stderr'
 
-    def backend_failure(_):
+    def backend_failure(*_):
         raise subprocess.CalledProcessError(
             17, ['/usr/bin/qemu-io', '--object', 'secret,id=luks_sec,file=' + channel],
             stderr='No space left on device: ' + stderr + ' ' + channel)
 
-    backend_failure.__name__ = 'encrypt_in_place'
-    req = {handler.http.REQUEST_BODY: json.dumps({'encryptedDek': envelope})}
-    with patch.object(handler.operations, 'encrypt_in_place', backend_failure):
-        result = json.loads(handler.encrypt_in_place(req))
+    req = {volume_http.http.REQUEST_BODY: json.dumps({
+        'target': {'activePath': path, 'resourceUuid': 'volume', 'targetExists': False, 'size': 4096, 'format': 'raw'},
+        'addons': {'volumeEncryption': {'volume': write_encryption_entry(envelope, volume_format='raw')}},
+    })}
+    with patch.object(backend, 'create', backend_failure):
+        result = json.loads(volume_http.create(req))
 
     assert result == {'success': False, 'error': 'execute: qemu-io failed (exit code 17)'}
     diagnostic = caplog.text
     assert all(value in diagnostic for value in
-               ('encrypt_in_place', 'stage=execute', 'backend_failure', 'CalledProcessError',
+               ('volume_crypto.create', 'stage=execute', 'backend_failure', 'CalledProcessError',
                 'returncode=17', 'tool=qemu-io'))
     assert all(value not in diagnostic + str(result) for value in (channel, envelope, stderr))
 
@@ -171,7 +325,8 @@ def test_encrypted_create_failure_is_safe_before_replyerror(tmp_path, failed_too
 
     channel = '/tmp/synthetic-secret-channel'
     target = tmp_path / 'target'
-    cmd = SimpleNamespace(encryptedDek='synthetic-envelope', installUrl=str(target),
+    cmd = SimpleNamespace(volumeUuid='volume', installUrl=str(target),
+                          addons={'volumeEncryption': {'volume': write_encryption_entry('synthetic-envelope')}},
                           volumeFormat='qcow2', size=4096)
 
     def run(command, **kwargs):
@@ -204,7 +359,7 @@ def test_ceph_actual_size_reads_and_sums_rbd_du_usage(rows, expected):
     with patch.object(ceph, '_config', return_value='/tmp/ceph.conf'), \
          patch.object(ceph, '_rbd_command', return_value=['rbd', 'du']), \
          patch.object(ceph.subprocess, 'check_output', return_value=json.dumps({'images': rows}).encode()):
-        assert ceph.actual_size('ceph://pool/volume', SimpleNamespace()) == expected
+        assert ceph.actual_size('pool/volume', '/tmp/ceph.conf') == expected
 
 
 @pytest.mark.parametrize('failure', [subprocess.CalledProcessError(5, ['rbd', 'synthetic-private-argument']),
@@ -214,7 +369,7 @@ def test_ceph_actual_size_failure_reports_diagnostics_without_changing_unknown_s
     with patch.object(ceph, '_config', return_value='/tmp/ceph.conf'), \
          patch.object(ceph, '_rbd_command', return_value=['rbd', 'du']), \
          patch.object(ceph.subprocess, 'check_output', side_effect=failure):
-        assert ceph.actual_size('ceph://pool/volume', SimpleNamespace()) is None
+        assert ceph.actual_size('pool/volume', '/tmp/ceph.conf') is None
     assert 'ceph.actual_size' in caplog.text
     assert 'stage=rbd_du' in caplog.text
     if isinstance(failure, subprocess.CalledProcessError):
@@ -228,13 +383,12 @@ def test_ceph_actual_size_failure_reports_diagnostics_without_changing_unknown_s
                                       'cbd:pool/namespace,invalid/volume',
                                       'cbd:pool/namespace/volume,invalid'])
 def test_cbd_clone_rejects_option_separator_before_probing_target(bad_path):
-    cmd = SimpleNamespace(srcPath='cbd:pool/namespace/source@17', dstPath=bad_path,
-                          encryptedDek='synthetic')
-    with patch.object(zbs, 'check_output', return_value=b'{"format":"raw","virtual-size":4096}') as probe, \
-         patch.object(zbs, '_initialize') as initialize, patch.object(zbs, '_write_plain_to_luks'), \
-         patch.object(zbs, '_verify', return_value=4096):
-        with pytest.raises(ValueError, match='CBD volume path'):
-            zbs.clone(cmd)
+    target = SimpleNamespace(activePath=bad_path, targetExists=True)
+    source = SimpleNamespace(activePath='cbd:pool/namespace/source@17', format='raw')
+    with patch.object(zbs, 'check_output') as probe, \
+         patch.object(zbs, 'initialize_existing_luks') as initialize:
+        with pytest.raises(ValueError, match='CBD active path'):
+            zbs.convert(target, {'encryptedDek': 'synthetic'}, source, None)
     probe.assert_not_called()
     initialize.assert_not_called()
 
@@ -269,20 +423,6 @@ def test_backing_probes_reuse_metadata_and_preserve_encrypted_layers(scenario):
             assert 'encrypt.key-secret=luks_sec' not in options.split(',')
         else:
             assert bool(options) == (scenario == 'encrypted')
-        probe.reset_mock()
-        backing_format, backing_arg = qemu_volume._backing_argument('/top')
-        assert backing_format == 'qcow2'
-        assert probe.call_count == 1 and '--backing-chain' in probe.call_args.args[0]
-        if scenario == 'plain':
-            assert backing_arg == '/top'
-        else:
-            assert backing_arg.startswith('json:')
-            image = json.loads(backing_arg[5:])
-            for path, encrypted in zip(layers, expected_encryption):
-                assert image['file']['filename'] == path
-                assert ('encrypt' in image) == encrypted
-                image = image.get('backing')
-            assert image is None
 
 
 @pytest.mark.parametrize('stderr', [
@@ -308,25 +448,6 @@ def test_chain_probe_does_not_silently_accept_incomplete_batch_results():
     probe.assert_called_once()
 
 
-@pytest.mark.skipif(not all(Path(tool).exists() for tool in (qemu_volume.QEMU_IMG, qemu_volume.QEMU_IO)),
-                    reason='QEMU tools are required')
-def test_block_conversion_opens_encrypted_target_backing(tmp_path):
-    source, backing, target, channel = (str(tmp_path / name) for name in ('source', 'backing', 'target', 'key'))
-    Path(channel).write_bytes(b'local-qemu-fixture-key')
-    subprocess.check_call([qemu_volume.QEMU_IMG, 'create', '-f', 'qcow2', source, '8M'])
-    subprocess.check_call([qemu_volume.QEMU_IO, '-f', 'qcow2', '-c', 'write -P 85 0 512', source])
-    qemu_volume.create_encrypted_qcow2(backing, 8 * 1024 * 1024, channel)
-    Path(target).touch()
-    with patch.object(qemu_volume.stat, 'S_ISBLK', return_value=True):
-        qemu_volume.convert_qcow2_encryption_to_block(source, target, qemu_volume.EncryptionMode.LUKS, channel, target_backing=backing)
-
-    metadata = dict(qemu_volume.iter_image_chain(target))
-    assert list(metadata) == [target, backing]
-    subprocess.check_call([qemu_volume.QEMU_IO, '-r', '--object',
-                           'secret,id=luks_sec,format=raw,file=%s' % channel,
-                           '--image-opts', '-c', 'read -P 85 0 512', qemu_volume._source_image_options(target)])
-
-
 @pytest.mark.skipif(not all(Path(tool).exists() for tool in
                            (qemu_volume.QEMU_IMG, qemu_volume.QEMU_IO, '/usr/sbin/cryptsetup')),
                     reason='QEMU and cryptsetup are required')
@@ -336,44 +457,51 @@ def test_zbs_create_replay_preserves_luks_header_and_data(tmp_path, monkeypatch)
     wrong_key = tmp_path / 'wrong-key'
     good_key.write_bytes(b'local-replay-test-key')
     wrong_key.write_bytes(b'different-local-test-key')
-    cmd = SimpleNamespace(installPath='cbd:physical/logical/target', size=8 * 1024 * 1024,
-                          encryptedDek=str(good_key))
+    cmd = SimpleNamespace(activePath=str(target), size=8 * 1024 * 1024, targetExists=True)
     with target.open('wb') as image:
-        image.truncate(cmd.size + zbs.LUKS_PAYLOAD_OFFSET)
-    monkeypatch.setattr(zbs, '_path', lambda _: str(target))
+        image.truncate(cmd.size + qemu_volume.LUKS_PAYLOAD_OFFSET)
+    monkeypatch.setattr(zbs, '_validate_path', lambda _: None)
     luks_options = zbs._luks_options
     monkeypatch.setattr(zbs, '_luks_options', lambda path: luks_options(path).replace('file.driver=cbd', 'file.driver=file'))
     monkeypatch.setattr(zbs.secret, 'luks_secret_channel', nullcontext)
     # Seed the local file directly so replay coverage is independent of CBD initialization options.
     subprocess.check_call(['/usr/sbin/cryptsetup', '-q', 'luksFormat', '--type', 'luks1',
-                           '--batch-mode', '--align-payload=%d' % (zbs.LUKS_PAYLOAD_OFFSET // 512),
+                           '--batch-mode', '--align-payload=%d' % (qemu_volume.LUKS_PAYLOAD_OFFSET // 512),
                            '--key-file', str(good_key), str(target)])
     with patch('zstacklib.utils.lock.NamedLock', return_value=threading.RLock(), create=True), \
-            patch.object(zbs, '_initialize') as initialize:
+            patch.object(zbs, 'initialize_existing_luks') as initialize:
         io = [qemu_volume.QEMU_IO, '--object', 'secret,id=luks_sec,format=raw,file=%s' % good_key,
               '--image-opts', 'driver=luks,key-secret=luks_sec,file.filename=%s' % target]
         subprocess.check_call(io + ['-c', 'write -P 85 0 512'])
-        zbs.create_empty(cmd)
+        zbs.create(cmd, {'encryptedDek': str(good_key)})
         subprocess.check_call(io + ['-c', 'read -P 85 0 512'])
 
-        wrong_dek = SimpleNamespace(**dict(vars(cmd), encryptedDek=str(wrong_key)))
         with pytest.raises(subprocess.CalledProcessError):
-            zbs.create_empty(wrong_dek)
+            zbs.create(cmd, {'encryptedDek': str(wrong_key)})
         larger_size = SimpleNamespace(**dict(vars(cmd), size=cmd.size * 2))
         with pytest.raises(RuntimeError, match='capacity'):
-            zbs.create_empty(larger_size)
+            zbs.create(larger_size, {'encryptedDek': str(good_key)})
         subprocess.check_call(io + ['-c', 'read -P 85 0 512'])
         initialize.assert_not_called()
 
 
+@pytest.mark.parametrize('artifact', ['secret', 'staged_json', 'command_json'])
 @pytest.mark.parametrize('business_fails', [True, False])
-def test_sensitive_cleanup_preserves_business_result(tmp_path, monkeypatch, caplog, business_fails):
+def test_sensitive_cleanup_preserves_business_result(tmp_path, monkeypatch, caplog, artifact, business_fails):
     private_path = str(tmp_path / 'private-test-channel')
     envelope = 'synthetic-private-envelope'
-    error = RuntimeError("operation failed")
     monkeypatch.setattr(http_error, 'logger', logging.getLogger(__name__))
     monkeypatch.setattr(secret, 'prepare_luks_secret_material_channel', lambda _: private_path)
-    manager = secret.luks_secret_channel(envelope)
+    monkeypatch.setattr(imagestore.tempfile, 'tempdir', str(tmp_path))
+    error = RuntimeError('synthetic operation error')
+
+    if artifact == 'secret':
+        manager = secret.luks_secret_channel(envelope)
+    elif artifact == 'staged_json':
+        manager = imagestore.temporary_json({'encryptedDek': envelope})
+    else:
+        manager = ImageStoreEncryptionExtension.prepare_image_add_command(
+            'zstcli add', {'ImageStoreEncryption': {'encryptedDek': envelope}}, None)
 
     def execute():
         with manager:

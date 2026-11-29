@@ -1,16 +1,10 @@
 from kvmagent.crypto import secret
-from zstacklib.utils import lvm
 from kvmagent.crypto import qemu_volume
-from kvmagent.crypto.conversion_rollback import conversion_rollback
-from kvmagent.crypto.http_error import check_output, run_checked
-from kvmagent.crypto.volume_request import EncryptionMode, should_use_luks_driver
-import json
-import os
-import time
-import uuid
+from kvmagent.crypto.volume_request import get_backing_encryption, get_volume_encryption, should_use_luks_driver
 
 
 LUKS_HEADER_OVERHEAD = 8 * 1024 * 1024
+BACKING_NOT_CHECKED = object()
 
 
 def validate_create_request(cmd):
@@ -21,20 +15,21 @@ def validate_create_request(cmd):
 
 
 def allocation_size(cmd, size):
-    return int(size) + (LUKS_HEADER_OVERHEAD if getattr(cmd, 'encryptedDek', None) else 0)
+    return int(size) + (LUKS_HEADER_OVERHEAD if should_use_luks_driver(cmd) else 0)
 
 
-def _verify(cmd, path):
+def _verify(encrypted_dek, path):
     if path:
-        qemu_volume.verify_luks_open(path, lambda: secret.luks_secret_channel(cmd.encryptedDek))
+        return qemu_volume.verify_luks_open(path, lambda: secret.luks_secret_channel(encrypted_dek))
 
 
 def _with_secret(cmd, source, target, operation):
-    _verify(cmd, source)
-    with secret.luks_secret_channel(cmd.encryptedDek) as secret_file:
+    encrypted_dek = get_volume_encryption(cmd, cmd.volumeUuid)['encryptedDek']
+    if source and not _verify(encrypted_dek, source):
+        raise ValueError('backing encryption does not match volumeEncryption')
+    with secret.luks_secret_channel(encrypted_dek) as secret_file:
         operation(secret_file)
-    _verify(cmd, target)
-    return True
+    return _verify(encrypted_dek, target)
 
 
 def _qcow2_options(options):
@@ -42,72 +37,49 @@ def _qcow2_options(options):
 
 
 def create_empty(cmd, target, size, backing=None, options=''):
-    return _with_secret(cmd, backing, target,
+    if backing:
+        return create_with_backing(cmd, backing, target, size, options)
+    return _with_secret(cmd, None, target,
                         lambda secret_file: qemu_volume.create_encrypted_qcow2_block(
-                            target, size, secret_file, backing, _qcow2_options(options)))
+                            target, size, secret_file, options=_qcow2_options(options)))
 
 
-def create_with_backing(cmd, backing, target, size, options=''):
-    return create_empty(cmd, target, size, backing, options)
+def plain_backing_info(cmd, backing):
+    if get_backing_encryption(cmd, backing) is None:
+        encrypted_dek = get_volume_encryption(cmd, cmd.volumeUuid)['encryptedDek']
+        return qemu_volume.plain_backing_info(backing, lambda: secret.luks_secret_channel(encrypted_dek))
 
 
-def _path(install_path):
-    if not install_path or not install_path.startswith('sharedblock:/'):
-        raise ValueError('SharedBlock install path is required')
-    return install_path.replace('sharedblock:/', '/dev', 1)
+def create_with_backing(cmd, backing, target, size, options='', plain_info=BACKING_NOT_CHECKED):
+    if plain_info is BACKING_NOT_CHECKED:
+        plain_info = plain_backing_info(cmd, backing)
+    if plain_info is None:
+        source_to_verify = backing if get_backing_encryption(cmd, backing) is not None else None
+        return _with_secret(cmd, source_to_verify, target,
+                            lambda secret_file: qemu_volume.create_encrypted_qcow2_block(
+                                target, size, secret_file, backing, _qcow2_options(options)))
 
-
-def _delete_temporary_lv(path):
-    if lvm.lv_exists(path):
-        lvm.delete_lv(path)
-
-
-def _replace_lv(temporary, target):
-    result = lvm.lv_rename(temporary, target, overwrite=True)
-    if result is not None:
-        _check_lv_rename(result)
-
-
-def _check_lv_rename(result):
-    status, output, error = result
-    if status != 0:
-        raise RuntimeError('LV rename failed: %s' % (error or output))
-
-
-def encrypt_in_place(cmd):
-    source = _path(cmd.installPath)
-    if not getattr(cmd, 'encryptedDek', None):
-        raise ValueError('encryptedDek is required')
-    if not lvm.lv_exists(source):
-        raise FileNotFoundError(source)
-    temporary = '/dev/%s/%s-encrypting-%s' % (
-        cmd.vgUuid, os.path.basename(source), uuid.uuid4().hex[:8])
-    with lvm.OperateLv(source, shared=False):
-        info = json.loads(check_output([qemu_volume.QEMU_IMG, 'info', '--output=json', source]))
-        if qemu_volume.is_luks_encrypted_image(source):
-            raise ValueError('source is already LUKS encrypted')
-        size = int(lvm.get_lv_size(source)) + LUKS_HEADER_OVERHEAD
-        with conversion_rollback('sharedblock.encrypt_in_place') as (remove, _):
-            lvm.create_lv_from_cmd(temporary, size, cmd,
-                                   'zs::sharedblock::volume::%s::%s' % (cmd.hostUuid, time.time()))
-            remove('delete_temporary', _delete_temporary_lv, temporary,
-                   source=source, temporary=temporary)
-            with lvm.OperateLv(temporary, shared=False):
-                if info['format'] == 'qcow2':
-                    qemu_volume.convert_qcow2_encryption_to_block(
-                        source, temporary, target_mode=EncryptionMode.LUKS,
-                        secret_file=lambda: secret.luks_secret_channel(cmd.encryptedDek))
-                elif info['format'] == 'raw':
-                    with secret.luks_secret_channel(cmd.encryptedDek) as secret_file:
-                        run_checked([qemu_volume.QEMU_IMG, 'convert', '--object',
-                                     'secret,id=luks_sec,format=raw,file=%s' % secret_file,
-                                     '-f', 'raw', '-O', 'luks', '-o', 'key-secret=luks_sec',
-                                     source, temporary])
-                else:
-                    raise ValueError('unsupported source format: %s' % info['format'])
-                if not qemu_volume.is_luks_encrypted_image(temporary):
-                    raise RuntimeError('encrypted target format verification failed')
-                qemu_volume.verify_luks_open(
-                    temporary, lambda: secret.luks_secret_channel(cmd.encryptedDek))
-            _replace_lv(temporary, source)
+    encrypted_dek = get_volume_encryption(cmd, cmd.volumeUuid)['encryptedDek']
+    size = max(int(size or 0), plain_info['virtual-size'])
+    with secret.luks_secret_channel(encrypted_dek) as secret_file:
+        qemu_volume.create_encrypted_qcow2_block(target, size, secret_file, options=_qcow2_options(options))
+    with secret.luks_secret_channel(encrypted_dek) as secret_file:
+        qemu_volume.convert_plain_to_encrypted_qcow2(backing, plain_info['format'], target, secret_file)
+    if not _verify(encrypted_dek, target):
+        raise RuntimeError('encrypted target format verification failed')
     return True
+
+
+def resize(cmd, target, size):
+    mode = qemu_volume.ResizeMode.ALLOW_SHRINK if cmd.force else qemu_volume.ResizeMode.GROW_ONLY
+    verified = _with_secret(cmd, None, target,
+                            lambda secret_file: qemu_volume.resize_with_secret(target, size, secret_file, mode=mode))
+    if not verified:
+        raise RuntimeError('encrypted target format verification failed')
+    return verified
+
+
+def image_end_offset(cmd, target):
+    encrypted_dek = get_volume_encryption(cmd, cmd.volumeUuid)['encryptedDek']
+    with secret.luks_secret_channel(encrypted_dek) as secret_file:
+        return qemu_volume.image_end_offset_with_secret(target, secret_file)

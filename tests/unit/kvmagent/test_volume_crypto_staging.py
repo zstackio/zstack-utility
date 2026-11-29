@@ -2,10 +2,13 @@ import logging
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from kvmagent.crypto import http_error, qemu_volume as volume
+from kvmagent.crypto.file_volume import raw
 
 
 class VolumeStagingTest(unittest.TestCase):
@@ -24,7 +27,8 @@ class VolumeStagingTest(unittest.TestCase):
                 with mock.patch.object(volume, 'run_checked', side_effect=run), \
                         mock.patch.object(volume, '_source_image_options', return_value=None), \
                         mock.patch.object(volume, 'is_luks_encrypted_image', side_effect=lambda path: path != str(source)), \
-                        mock.patch.object(volume, 'verify_luks_open'), \
+                        mock.patch.object(volume, 'verify_luks_open', return_value=True), \
+                        mock.patch.object(volume.secret, 'luks_secret_channel', return_value=nullcontext('/tmp/secret')), \
                         mock.patch.object(volume.subprocess, 'check_output', return_value=b'{"format":"qcow2"}'), \
                         mock.patch.object(os, 'unlink', side_effect=OSError('wrapped /tmp/secret cleanup failed')), \
                         mock.patch.object(volume, 'logger', logging.getLogger(volume.__name__)), \
@@ -33,7 +37,8 @@ class VolumeStagingTest(unittest.TestCase):
                     if operation == 'create':
                         volume.create_encrypted_qcow2(str(target), 4096, '/tmp/secret')
                     else:
-                        volume.convert_qcow2_encryption(str(source), str(target), volume.EncryptionMode.LUKS, '/tmp/secret')
+                        raw.convert(SimpleNamespace(activePath=str(target), targetExists=False, size=None),
+                                    {'encryptedDek': 'wrapped'}, SimpleNamespace(activePath=str(source), format='raw'), None)
                 self.assertEqual(b'encrypted-output', target.read_bytes())
                 self.assertEqual(b'original-source', source.read_bytes())
                 self.assertTrue(os.path.samefile(target, temporary[0]))

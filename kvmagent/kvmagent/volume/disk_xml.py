@@ -8,10 +8,10 @@ def register_extension(extension_name, modify_disk_xml):
     _disk_xml_extensions[extension_name] = modify_disk_xml
 
 
-def apply_extensions(disk_xml, volume, source_type):
+def apply_extensions(disk_xml, volume, source_type, addons=None):
     if not _disk_xml_extensions:
         raise RuntimeError('disk XML extensions are not configured')
     # Inspect every disk, including backing layers not described by the volume TO flags.
     for modify_disk_xml in _disk_xml_extensions.values():
-        modify_disk_xml(disk_xml, volume, source_type)
+        modify_disk_xml(disk_xml, volume, source_type, addons)
     return disk_xml

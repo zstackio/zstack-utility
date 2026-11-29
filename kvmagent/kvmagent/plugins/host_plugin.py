@@ -24,6 +24,7 @@ except ImportError:
     from pipes import quote as shell_quote
 
 from kvmagent import kvmagent
+from kvmagent.crypto.volume_request import normalize_key_version
 from kvmagent.plugins import vm_plugin
 from kvmagent.plugins.imagestore import ImageStoreClient
 from zstacklib.utils import http, lvm, ceph, pci, gpu, linux
@@ -1798,7 +1799,7 @@ class HostPlugin(kvmagent.KvmAgent):
                     description=description or '',
                     vm_uuid=vm_uuid,
                     purpose=purpose,
-                    key_version=int(key_version),
+                    key_version=key_version,
                     usage_instance=usage_instance or '',
                 )
                 if secret_uuid and hasattr(req, 'secret_uuid'):
@@ -1833,7 +1834,7 @@ class HostPlugin(kvmagent.KvmAgent):
                 stub = key_agent_pb2_grpc.KeyAgentServiceStub(channel)
                 req = key_agent_pb2.GetSecretRequest(
                     vm_uuid=str(vm_uuid),
-                    key_version=int(key_version),
+                    key_version=key_version,
                     purpose=purpose,
                     usage_instance=usage_instance or '',
                 )
@@ -1865,7 +1866,7 @@ class HostPlugin(kvmagent.KvmAgent):
                 stub = key_agent_pb2_grpc.KeyAgentServiceStub(channel)
                 req = key_agent_pb2.DeleteSecretRequest(
                     vm_uuid=str(vm_uuid),
-                    key_version=int(key_version),
+                    key_version=key_version,
                     purpose=purpose,
                     usage_instance=usage_instance or '',
                 )
@@ -2112,9 +2113,11 @@ class HostPlugin(kvmagent.KvmAgent):
             rsp.success = False
             rsp.error = 'missing encryptedDek, vmUuid, purpose, keyVersion or usageInstance (non-empty)'
             return jsonobject.dumps(rsp)
-        if type(key_version) is not int or key_version < 0:
+        try:
+            key_version = normalize_key_version(key_version)
+        except ValueError as e:
             rsp.success = False
-            rsp.error = 'invalid keyVersion (must be non-negative int)'
+            rsp.error = str(e)
             return jsonobject.dumps(rsp)
         normalized_b64 = encrypted_dek_b64.strip()
         vm_uuid = str(vm_uuid)
@@ -2181,9 +2184,11 @@ class HostPlugin(kvmagent.KvmAgent):
             rsp.success = False
             rsp.error = 'missing vmUuid, keyVersion or usageInstance (non-empty)'
             return jsonobject.dumps(rsp)
-        if type(key_version) is not int or key_version < 0:
+        try:
+            key_version = normalize_key_version(key_version)
+        except ValueError as e:
             rsp.success = False
-            rsp.error = 'invalid keyVersion (must be non-negative int)'
+            rsp.error = str(e)
             return jsonobject.dumps(rsp)
         secret_uuid, err_code, err_msg = self._get_secret_via_key_agent(
             str(vm_uuid), key_version, str(purpose), usage_instance)
@@ -2224,9 +2229,11 @@ class HostPlugin(kvmagent.KvmAgent):
             rsp.success = False
             rsp.error = 'missing vmUuid, keyVersion or usageInstance (non-empty)'
             return jsonobject.dumps(rsp)
-        if type(key_version) is not int or key_version < 0:
+        try:
+            key_version = normalize_key_version(key_version)
+        except ValueError as e:
             rsp.success = False
-            rsp.error = 'invalid keyVersion (must be non-negative int)'
+            rsp.error = str(e)
             return jsonobject.dumps(rsp)
         ok, err_code, err_msg = self._delete_secret_via_key_agent(
             str(vm_uuid), key_version, str(purpose), usage_instance)

@@ -6,6 +6,8 @@ import traceback
 import difflib
 
 from kvmagent import kvmagent
+from kvmagent.crypto.file_volume.operations import verify_download
+from kvmagent.crypto.volume_request import get_volume_encryption
 from kvmagent.volume import driver_factory
 from kvmagent.plugins.imagestore import ImageStoreClient
 from kvmagent.plugins.ha_plugin import stop_vg_heartbeat
@@ -903,26 +905,52 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
     def resize_volume(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         install_abs_path = translate_absolute_path_from_install_path(cmd.installPath)
+        volume_driver = driver_factory.get_shared_block_driver(cmd)
 
         with lvm.RecursiveOperateLv(install_abs_path, shared=False):
-            if cmd.force:
-                lvm.resize_lv(install_abs_path, cmd.size, True)
+            allocation_size = volume_driver.required_allocation_size(cmd.size)
+            if (cmd.force and volume_driver.resize_image_before_lv_shrink
+                    and linux.get_img_fmt(install_abs_path) == 'qcow2'):
+                self._force_resize_qcow2(install_abs_path, cmd, volume_driver, allocation_size)
             else:
-                lvm.extend_lv_from_cmd(install_abs_path, cmd.size, cmd)
-            fmt = linux.get_img_fmt(install_abs_path)
-            if not cmd.live and fmt == 'qcow2':
-                linux.qemu_img_resize(install_abs_path, cmd.size, 'qcow2', cmd.force)
+                if cmd.force:
+                    lvm.resize_lv(install_abs_path, allocation_size, True)
+                else:
+                    lvm.extend_lv_from_cmd(install_abs_path, allocation_size, cmd)
+                fmt = linux.get_img_fmt(install_abs_path)
+                if not cmd.live and fmt == 'qcow2':
+                    volume_driver.resize(install_abs_path, cmd.size)
             ret = linux.qcow2_virtualsize(install_abs_path)
 
         rsp = ResizeVolumeRsp()
         rsp.size = ret
         return jsonobject.dumps(rsp)
 
+    def _force_resize_qcow2(self, path, cmd, volume_driver, allocation_size):
+        with open(path, 'rb') as lv:
+            current_capacity = lv.seek(0, os.SEEK_END)
+        requested_capacity = lvm.calcLvReservedSize(allocation_size)
+        if requested_capacity >= current_capacity:
+            lvm.resize_lv(path, allocation_size, True)
+            if not cmd.live:
+                volume_driver.resize(path, cmd.size)
+            return
+
+        if cmd.live:
+            raise ValueError('cannot shrink an active qcow2 volume')
+        volume_driver.resize(path, cmd.size)
+        image_end_offset = volume_driver.image_end_offset(path)
+        if not 0 < image_end_offset <= requested_capacity:
+            logger.warning('Keeping LV capacity for %s: qcow2 end offset %s cannot fit in %s bytes',
+                           path, image_end_offset, requested_capacity)
+            return
+        lvm.resize_lv(path, allocation_size, True)
+
     @kvmagent.replyerror
     def create_root_volume(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         rsp = CreateVolumeFromCacheRsp()
-        rsp.size, rsp.actualSize = self.create_volume_with_backing(cmd)
+        rsp.size, rsp.actualSize, rsp.luksVerified = self.create_volume_with_backing(cmd)
         rsp.totalCapacity, rsp.availableCapacity = lvm.get_vg_size(cmd.vgUuid, False)
         rsp.lunCapacities = lvm.get_lun_capacities_from_vg(cmd.vgUuid, self.vgs_path_and_wwid)
         return jsonobject.dumps(rsp)
@@ -931,30 +959,56 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
     def create_data_volume_with_backing(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         rsp = CreateDataVolumeWithBackingRsp()
-        rsp.size, rsp.actualSize = self.create_volume_with_backing(cmd)
+        rsp.size, rsp.actualSize, rsp.luksVerified = self.create_volume_with_backing(cmd)
         rsp.totalCapacity, rsp.availableCapacity = lvm.get_vg_size(cmd.vgUuid, False)
         return jsonobject.dumps(rsp)
 
     def create_volume_with_backing(self, cmd):
         volume_driver = driver_factory.get_shared_block_driver(cmd)
-        volume_driver.validate_create_request()
+        uses_luks = volume_driver.validate_create_request()
         template_abs_path_cache = translate_absolute_path_from_install_path(cmd.templatePathInCache)
         install_abs_path = translate_absolute_path_from_install_path(cmd.installPath)
         qcow2_options = self.calc_qcow2_option(self, cmd.kvmHostAddons, True, cmd.provisioning)
 
         with lvm.RecursiveOperateLv(template_abs_path_cache, shared=True, skip_deactivate_tags=[IMAGE_TAG]):
+            plain_info = volume_driver.plain_backing_info(template_abs_path_cache) if uses_luks else None
+            if plain_info is not None:
+                virtual_size, luks_verified = self._create_encrypted_volume_from_plain_backing(
+                    cmd, volume_driver, template_abs_path_cache, install_abs_path,
+                    cmd.virtualSize, qcow2_options, plain_info)
+                return virtual_size, lvm.get_lv_size(install_abs_path), luks_verified
+
             if cmd.virtualSize:
                 virtual_size = cmd.virtualSize
             else:
                 virtual_size = linux.qcow2_virtualsize(template_abs_path_cache)
             lvm.create_lv_from_cmd(install_abs_path, volume_driver.required_allocation_size(virtual_size), cmd,
                                    "%s::%s::%s" % (VOLUME_TAG, cmd.hostUuid, time.time()), lvmlock=False)
-            volume_driver.create_with_backing(
-                template_abs_path_cache, install_abs_path, virtual_size, qcow2_options)
+            if uses_luks:
+                luks_verified = volume_driver.create_with_backing(
+                    template_abs_path_cache, install_abs_path, virtual_size, qcow2_options, plain_info) is True
+            else:
+                luks_verified = volume_driver.create_with_backing(
+                    template_abs_path_cache, install_abs_path, virtual_size, qcow2_options) is True
 
         virtual_size = linux.qcow2_get_virtual_size(install_abs_path)
         lvm.deactive_lv(install_abs_path)
-        return virtual_size, lvm.get_lv_size(install_abs_path)
+        return virtual_size, lvm.get_lv_size(install_abs_path), luks_verified
+
+    @staticmethod
+    def _create_encrypted_volume_from_plain_backing(cmd, volume_driver, backing, target, size, options, plain_info):
+        virtual_size = max(int(size or 0), plain_info['virtual-size'])
+        allocation_size = volume_driver.required_allocation_size(virtual_size)
+        with lock.NamedLock(target):
+            if lvm.lv_exists(target):
+                raise FileExistsError(target)
+            lvm.create_lv_from_cmd(target, allocation_size, cmd,
+                                   "%s::%s::%s" % (VOLUME_TAG, cmd.hostUuid, time.time()))
+            with lvm.OperateLv(target, shared=False, delete_when_exception=True):
+                lvm.extend_lv(target, allocation_size, skip_if_sufficient=True)
+                luks_verified = volume_driver.create_with_backing(
+                    backing, target, virtual_size, options, plain_info) is True
+                return linux.qcow2_get_virtual_size(target), luks_verified
 
     @kvmagent.replyerror
     def delete_bits(self, req):
@@ -1160,6 +1214,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
     @kvmagent.replyerror
     def download_from_imagestore(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
+        encryption = get_volume_encryption(cmd, cmd.sourceImageUuid)
         install_abs_path = translate_absolute_path_from_install_path(cmd.primaryStorageInstallPath)
 
         def clean():
@@ -1173,9 +1228,13 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
 
         self.imagestore_client.download_from_imagestore(None, cmd.hostname, cmd.backupStorageInstallPath,
                                                         cmd.primaryStorageInstallPath, cmd.concurrency,
-                                                        failure_action=clean)
-        self.do_active_lv(cmd.primaryStorageInstallPath, cmd.lockType, True)
+                                                        failure_action=clean, encryption=encryption)
         rsp = AgentRsp()
+        rsp.luksVerified = False
+        if encryption is not None:
+            with lvm.OperateLv(install_abs_path, shared=True):
+                rsp.luksVerified = verify_download(install_abs_path, encryption)
+        self.do_active_lv(cmd.primaryStorageInstallPath, cmd.lockType, True)
         return jsonobject.dumps(rsp)
 
     @kvmagent.replyerror
@@ -1333,27 +1392,38 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
     def create_empty_volume(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         rsp = CreateEmptyVolumeRsp()
+        rsp.luksVerified = False
 
         install_abs_path = translate_absolute_path_from_install_path(cmd.installPath)
         volume_driver = driver_factory.get_shared_block_driver(cmd)
-        volume_driver.validate_create_request()
+        uses_luks = volume_driver.validate_create_request()
 
         if cmd.backingFile:
             qcow2_options = self.calc_qcow2_option(self, cmd.kvmHostAddons, True, cmd.provisioning)
             backing_abs_path = translate_absolute_path_from_install_path(cmd.backingFile)
             with lvm.RecursiveOperateLv(backing_abs_path, shared=True):
-                virtual_size = linux.qcow2_virtualsize(backing_abs_path)
+                plain_info = volume_driver.plain_backing_info(backing_abs_path) if uses_luks else None
+                if plain_info is not None:
+                    rsp.size, rsp.luksVerified = self._create_encrypted_volume_from_plain_backing(
+                        cmd, volume_driver, backing_abs_path, install_abs_path, cmd.size, qcow2_options, plain_info)
+                else:
+                    virtual_size = linux.qcow2_virtualsize(backing_abs_path)
 
-                if not lvm.lv_exists(install_abs_path):
-                    lvm.create_lv_from_cmd(install_abs_path, virtual_size, cmd,
-                                                     "%s::%s::%s" % (VOLUME_TAG, cmd.hostUuid, time.time()))
-                with lvm.OperateLv(install_abs_path, shared=False, delete_when_exception=True):
-                    allocation_size = volume_driver.required_allocation_size(virtual_size)
-                    if allocation_size > int(virtual_size):
-                        lvm.extend_lv(install_abs_path, allocation_size,
-                                      skip_if_sufficient=True)
-                    volume_driver.create_empty(install_abs_path, virtual_size, backing_abs_path, qcow2_options)
-                    rsp.size = linux.qcow2_virtualsize(install_abs_path)
+                    if not lvm.lv_exists(install_abs_path):
+                        lvm.create_lv_from_cmd(install_abs_path, virtual_size, cmd,
+                                                         "%s::%s::%s" % (VOLUME_TAG, cmd.hostUuid, time.time()))
+                    with lvm.OperateLv(install_abs_path, shared=False, delete_when_exception=True):
+                        allocation_size = volume_driver.required_allocation_size(virtual_size)
+                        if allocation_size > int(virtual_size):
+                            lvm.extend_lv(install_abs_path, allocation_size,
+                                          skip_if_sufficient=True)
+                        if uses_luks:
+                            rsp.luksVerified = volume_driver.create_with_backing(
+                                backing_abs_path, install_abs_path, virtual_size, qcow2_options, plain_info) is True
+                        else:
+                            rsp.luksVerified = volume_driver.create_empty(
+                                install_abs_path, virtual_size, backing_abs_path, qcow2_options) is True
+                        rsp.size = linux.qcow2_virtualsize(install_abs_path)
         elif not lvm.lv_exists(install_abs_path):
             lvm.create_lv_from_cmd(install_abs_path, cmd.size, cmd,
                                                  "%s::%s::%s" % (VOLUME_TAG, cmd.hostUuid, time.time()))
@@ -1364,7 +1434,7 @@ class SharedBlockPlugin(kvmagent.KvmAgent):
                     if allocation_size > int(cmd.size):
                         lvm.extend_lv(install_abs_path, allocation_size,
                                       skip_if_sufficient=True)
-                    volume_driver.create_empty(install_abs_path, cmd.size, qcow2_options=qcow2_options)
+                    rsp.luksVerified = volume_driver.create_empty(install_abs_path, cmd.size, qcow2_options=qcow2_options) is True
                     volume_driver.zero_fill_if_requested(install_abs_path)
                     rsp.size = linux.qcow2_virtualsize(install_abs_path)
 
