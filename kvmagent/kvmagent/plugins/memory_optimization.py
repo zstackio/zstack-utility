@@ -720,6 +720,24 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     if 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN' not in reasons:
                         reasons.append('SERVICE_RECLAIM_CAPABILITY_UNKNOWN')
                     state.update({'canPrepare': False, 'preparationReasons': reasons})
+                operation, generation = command.get('operationUuid'), command.get('generation')
+                if (isinstance(state, dict) and isinstance(operation, STRING_TYPES)
+                        and re.match(r'^[0-9a-f]{32}\Z', operation)
+                        and isinstance(generation, INTEGER_TYPES) and not isinstance(generation, bool)
+                        and generation > 0):
+                    # The management node rereads an interrupted preparation. Its executor that exited
+                    # without this request's receipt refused it before any change; report that read-only.
+                    request_id = 'backend-%d-%s' % (generation, operation[:16])
+                    unit = 'zstack-memory-backend-%s' % request_id
+                    receipt = state.get('maintenance')
+                    executor, status = self._executor_state(unit)
+                    # A later request may rewrite the global receipt; only a failed exit proves a refusal.
+                    if ((not isinstance(receipt, dict) or receipt.get('request_id') != request_id)
+                            and executor == 'exited' and isinstance(status, INTEGER_TYPES) and status != 0):
+                        state['maintenance'] = {
+                            'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
+                            'reason': self._executor_error(unit, 'BACKEND_MAINTENANCE_FAILED'),
+                            'host_boot_id': self._current_boot_id()}
             result = {'success': True, 'status': 'Succeeded', 'hostUuid': host_uuid, 'state': state}
         except Rejected as exc:
             result = {'success': False, 'status': 'Failed', 'reasonCode': exc.reason,
