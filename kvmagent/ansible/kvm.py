@@ -1236,7 +1236,7 @@ def start_kvmagent():
         # take effects
         service_status("libvirtd", "state=restarted enabled=yes", host_post_info)
 
-    if host_info.distro in RPM_BASED_OS and host_info.major_version >= 7:
+    if host_info.distro in RPM_BASED_OS and (host_info.major_version >= 7 or releasever == "alinux4"):
         # NOTE(weiw): dump threads and wait 1 second for dumping
         command = "pkill -USR2 -P 1 -ef 'kvmagent import kdaemon' || true && sleep 1"
         host_post_info.post_label = "ansible.shell.dump.service"
