@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest import mock
 
 
@@ -73,6 +74,16 @@ class ZStackZramPackageTest(unittest.TestCase):
                          (default["zstackzram.version"], default["zstackzram.release"]))
         self.assertEqual(("5.5.38", "fixture"),
                          (override["zstackzram.version"], override["zstackzram.release"]))
+
+    def test_ant_python_helpers_use_the_path_selected_interpreter(self):
+        project = ET.parse(os.path.join(REPO_ROOT, "zstackbuild/projects/zstack-zram.xml")).getroot()
+        helper_execs = [node for node in project.iter("exec")
+                        if any(arg.get("value", "").endswith((
+                            "prepare_zstack_zram_build_metadata.py",
+                            "stage_memory_optimization_rpm.py")) for arg in node.findall("arg"))]
+
+        self.assertEqual(2, len(helper_execs))
+        self.assertEqual(["python", "python"], [node.get("executable") for node in helper_execs])
 
     def _stage_fixture(self, output):
         rpm_path = os.path.join(self.temp_dir, "downloaded-rpm")

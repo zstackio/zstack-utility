@@ -18,7 +18,7 @@
         <!-- The metadata and RPM scripts refuse existing outputs; a rerun replaces only what this target wrote. -->
         <delete dir="${zstackzram.snapshot.dir}" quiet="true" />
         <delete file="${zstackzram.metadata.file}" quiet="true" />
-        <exec executable="/bin/python" failonerror="true">
+        <exec executable="python" failonerror="true">
             <env key="GO" value="${zstackzram.go}" />
             <env key="GOROOT" value="" />
             <arg value="${zstackutility.source}/zstackbuild/scripts/prepare_zstack_zram_build_metadata.py" />
@@ -89,7 +89,7 @@
             <arg value="${zstackzram.rpm.manifest}" />
         </exec>
         <delete dir="${zstackzram.stage.dir}" />
-        <exec executable="/bin/python" failonerror="true">
+        <exec executable="python" failonerror="true">
             <arg value="${zstackutility.source}/kvmagent/scripts/stage_memory_optimization_rpm.py" />
             <arg value="--rpm" /><arg value="${zstackzram.rpm.input}" />
             <arg value="--build-manifest" /><arg value="${zstackzram.rpm.manifest}" />
