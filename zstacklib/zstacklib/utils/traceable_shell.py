@@ -37,15 +37,15 @@ class TraceableShell(object):
         self.raise_error(s, cmd)
 
     def bash_progress_1(self, cmd, func, errorout=True, pipe_fail=False):
-        cmd = self.wrap_bash_cmd(cmd)
+        cmd = self.wrap_bash_cmd(cmd, pipe_fail)
         return bash.bash_progress_1(cmd, func=func, errorout=errorout, pipe_fail=pipe_fail)
 
     def bash_roe(self, cmd, errorout=False, ret_code=0, pipe_fail=False):
-        cmd = self.wrap_bash_cmd(cmd)
+        cmd = self.wrap_bash_cmd(cmd, pipe_fail)
         return bash.bash_roe(cmd, errorout=errorout, ret_code=ret_code, pipe_fail=pipe_fail)
 
     def bash_errorout(self, cmd, code=0, pipe_fail=False):
-        cmd = self.wrap_bash_cmd(cmd)
+        cmd = self.wrap_bash_cmd(cmd, pipe_fail)
         _, o, _ = bash.bash_roe(cmd, errorout=True, ret_code=code, pipe_fail=pipe_fail)
         return o
 
@@ -58,9 +58,10 @@ class TraceableShell(object):
             cmd = _build_id_cmd(self.id) + "; " + cmd
         return cmd
 
-    def wrap_bash_cmd(self, cmd):
+    def wrap_bash_cmd(self, cmd, pipe_fail=False):
         cmd = cmd.replace("'", "'\\''")
-        return "bash -c '%s'" % self.wrap_cmd(cmd) if self.id else cmd
+        bash_cmd = "bash -o pipefail" if pipe_fail else "bash"
+        return "%s -c '%s'" % (bash_cmd, self.wrap_cmd(cmd)) if self.id else cmd
 
     def raise_error(self, s, origin_cmd):
         # type: (shell.ShellCmd, str) -> None
