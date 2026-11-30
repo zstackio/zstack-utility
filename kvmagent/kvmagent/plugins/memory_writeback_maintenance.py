@@ -8,6 +8,8 @@ preparation fields. It returns a strict request body for the service CLI.
 import hashlib
 import calendar
 import datetime
+import errno
+import math
 import re
 import time
 
@@ -48,6 +50,8 @@ def _fresh_inventory(inventory):
             except ValueError:
                 raise ValueError('WRITEBACK_INVENTORY_TIMESTAMP_REQUIRED')
         observed = calendar.timegm(parsed.utctimetuple()) + parsed.microsecond / 1000000.0
+    if math.isnan(observed) or math.isinf(observed):
+        raise ValueError('WRITEBACK_INVENTORY_TIMESTAMP_REQUIRED')
     age = time.time() - observed
     if age < -5 or age > 90:
         raise ValueError('WRITEBACK_INVENTORY_STALE')

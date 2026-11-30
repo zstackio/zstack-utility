@@ -1558,24 +1558,8 @@ def check_alinux_zram_driver():
 
 
 def install_memory_optimization_materials():
-    """Validate the distro KSM package and install ZRAM materials if selected."""
+    """Install ZRAM materials independently of the distro KSM package state."""
     if not _memory_supported_host():
-        return
-    ksm_ready = run_remote_command(
-        'set -eu; test "$(getconf PAGE_SIZE 2>/dev/null || echo 0)" = 4096; '
-        'test -r /sys/kernel/mm/ksm/run; '
-        'test -r /sys/kernel/mm/ksm/pages_to_scan; '
-        'test -r /sys/kernel/mm/ksm/sleep_millisecs; '
-        'test -x /usr/sbin/ksmtuned; test -x /usr/libexec/ksmctl; '
-        'test -r /usr/lib/systemd/system/ksm.service; '
-        'test -r /usr/lib/systemd/system/ksmtuned.service; '
-        'test -f /etc/ksmtuned.conf; '
-        'rpm -qf /usr/sbin/ksmtuned /usr/libexec/ksmctl '
-        '/usr/lib/systemd/system/ksm.service '
-        '/usr/lib/systemd/system/ksmtuned.service >/dev/null',
-        host_post_info, return_status=True)
-    if not ksm_ready:
-        _memory_optimization_warning('native KSM tools unavailable; memory optimization materials skipped')
         return
     try:
         rpm_input = _memory_optimization_rpm_input()

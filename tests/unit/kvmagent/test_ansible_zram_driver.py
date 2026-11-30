@@ -224,3 +224,23 @@ def test_ignores_release_lines_the_yum_wrapper_prints_before_repoquery(installer
     check()
     assert any(' install ' in command and 'kmod-zstack-zram' in command for command in calls)
     assert not messages
+
+
+def test_zram_rpm_installation_is_independent_of_the_ksm_driver_probe():
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/ansible/kvm.py'
+    tree = ast.parse(path.read_text())
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == 'install_memory_optimization_materials')
+    installed = []
+    scope = {
+        '_memory_supported_host': lambda: True,
+        '_memory_optimization_rpm_input': lambda: {'rpm': 'published-package'},
+        '_install_memory_optimization_rpm': lambda rpm: installed.append(rpm),
+        '_memory_optimization_warning': lambda message: pytest.fail(message),
+        'RuntimeError': RuntimeError,
+    }
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])), str(path), 'exec'), scope)
+
+    scope['install_memory_optimization_materials']()
+
+    assert installed == [{'rpm': 'published-package'}]

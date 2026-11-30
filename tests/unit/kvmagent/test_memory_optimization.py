@@ -113,6 +113,8 @@ def host(tmp_path, monkeypatch):
     (tmp_path / 'config.json').write_text(json.dumps({'managed': True, 'mode': 'reclaim',
                                                       'resource_authorized': True, 'device': '/dev/zram0',
                                                       'state_dir': str(state_dir)}))
+    (tmp_path / 'swaps').write_text('Filename Type Size Used Priority\n')
+    monkeypatch.setattr(plugin, 'PROC_SWAPS_PATH', str(tmp_path / 'swaps'))
     world = {'unit': 'active', 'drained': None, 'executors': {}, 'started': [], 'never_used': False}
     monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {'supported': True, 'ksm': True, 'zram': True})
     monkeypatch.setattr(plugin, '_managed_service_installed', lambda: True)
@@ -622,7 +624,7 @@ def test_a_pool_reconciling_unknown_operations_is_not_drained(host):
     service.capacity_state, service.capacity_reason = 'RECONCILING', 'UNKNOWN_OPERATION_REQUIRES_RECONCILIATION'
     result = apply(plugin, 7, desired())
     # The running service reconciles them itself; a drain is refused until then.
-    assert result['status'] == 'Converging'
+    assert result['status'] == 'Converging', result
     assert result['reasonCode'] == 'UNKNOWN_OPERATION_REQUIRES_RECONCILIATION'
     assert world['unit'] == 'active' and world['started'] == [] and service.actions() == []
     service.capacity_state, service.capacity_reason = 'APPLIED', None
@@ -670,8 +672,8 @@ def test_a_failed_drain_reports_the_service_reason(host, monkeypatch):
     monkeypatch.setattr(plugin, '_executor_error', lambda unit, default: 'DRAIN_RESERVE_UNQUALIFIED')
     result = apply(plugin, 9, desired(control='drained'))
     assert result['status'] == 'Failed' and result['reasonCode'] == 'DRAIN_RESERVE_UNQUALIFIED'
-    # The failed step is cleared, so a resend of the same generation tries it again, still saying why.
-    assert apply(plugin, 9, desired(control='drained'))['reasonCode'] == 'DRAIN_RESERVE_UNQUALIFIED'
+    # A retry that has restarted the drain reports its current work rather than an older failure.
+    assert apply(plugin, 9, desired(control='drained'))['reasonCode'] == 'DRAINING'
     assert world['started'][-1][:2] == ('zstack-memory-drain-9', '--drain')
 
 
@@ -699,6 +701,34 @@ def test_a_drain_with_no_pool_holds_the_running_service_paused(host, monkeypatch
     # Resume lifts the hold; the pool opens once a VM runs.
     assert apply(plugin, 25, desired())['reasonCode'] == 'WAITING_FOR_POOL'
     assert service.paused is False
+
+
+def test_inactive_service_with_zram_still_used_as_swap_is_unknown_and_really_drained(host, tmp_path):
+    plugin, service, world = host
+    world.update({'unit': 'inactive', 'drained': {'state': MemoryOptimizationPlugin.DRAINED,
+                                                   'pool_generation': POOL}, 'zram_reset': False})
+    swaps = tmp_path / 'swaps'
+    swaps.write_text('Filename Type Size Used Priority\n/dev/zram0 partition 1048576 1 100\n')
+
+    observed = MemoryOptimizationPlugin._observe(plugin)
+    assert observed['control'] == 'unknown', observed
+    assert observed['zram'].get('poolGeneration') != 'none', observed
+    assert plugin._is_drained() is False
+
+    result = apply(plugin, 30, desired(control='drained'))
+    assert result['reasonCode'] == 'DRAINING', result
+    assert world['started'] == [('zstack-memory-drain-30', '--drain', None)]
+
+
+def test_stopped_reset_device_with_no_pool_is_explicitly_observed_as_none(host):
+    plugin, service, world = host
+    world.update({'unit': 'inactive', 'drained': {'state': MemoryOptimizationPlugin.DRAINED},
+                  'zram_reset': True})
+
+    observed = MemoryOptimizationPlugin._observe(plugin)
+
+    assert observed['control'] == 'drained', observed
+    assert observed['zram']['poolGeneration'] == 'none', observed
 
 
 def test_resume_after_drain_prepares_finalizes_and_activates_the_pool(host):
@@ -1158,14 +1188,58 @@ def test_writeback_preparation_derives_its_request_and_completes_on_resend(host,
 
     first = prepare()
     assert first['status'] == 'Converging' and first['reasonCode'] == 'BACKEND_PREPARING'
+    assert world['unit'] == 'inactive'
     request_id = 'backend-20-' + OPERATION[:16]
     assert built[0]['requestId'] == request_id
     assert world['started'][0][:2] == ('zstack-memory-backend-' + request_id, '--prepare-backend-maintenance')
-    assert prepare()['reasonCode'] == 'BACKEND_PREPARING'
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'writeback': False,
+        'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', 'service': False,
+        'interfaces': {'cgroupv2': True, 'memory_reclaim': True, 'zram_writeback': True}})
+    pending = prepare()
+    assert pending['status'] == 'Converging' and pending['reasonCode'] == 'BACKEND_PREPARING', pending
+    assert len(world['started']) == 1
     service.receipts['backend'] = applied_backend_receipt(request_id)
     done = prepare()
     assert done['status'] == 'Succeeded' and done['state']['maintenance']['backend_resource_uuid'] == 'f' * 32
     assert len(world['started']) == 1
+
+
+def test_a_failed_same_operation_executor_is_reported_before_unknown_capability(host, monkeypatch):
+    plugin, service, world = host
+    request_id = 'backend-20-' + OPERATION[:16]
+    unit = 'zstack-memory-backend-' + request_id
+    world['unit'] = 'inactive'
+    world['executors'][unit] = ('exited', 1)
+    service.receipts['backend'] = applied_backend_receipt('backend-2-older-generation')
+    executor_reads = []
+
+    def executor_state(unit_name):
+        executor_reads.append(unit_name)
+        return ('exited', 1) if len(executor_reads) == 1 else ('absent', None)
+
+    monkeypatch.setattr(plugin, '_executor_state', executor_state)
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'writeback': False,
+        'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', 'service': False,
+        'interfaces': {'cgroupv2': True, 'memory_reclaim': True, 'zram_writeback': True}})
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: pytest.fail(
+        'a failed same-operation executor must be reconciled before capabilities or inventory'))
+    stderr_path = os.path.join(plugin.operation_dir, 'executors', unit + '.stderr')
+    os.makedirs(os.path.dirname(stderr_path))
+    with open(stderr_path, 'w') as stream:
+        json.dump({'error': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED: backend owner is not configured'}, stream)
+    command = {'hostUuid': HOST, 'action': 'prepare', 'generation': 20,
+               'candidateId': 'candidate:' + 'd' * 64, 'operationUuid': OPERATION,
+               'expectedHostBootId': 'boot', 'expectedPoolGeneration': POOL,
+               'backendCapacityBytes': 1 << 30, 'resetConfirmed': True}
+
+    result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+
+    assert result['status'] == 'Failed' and result['reasonCode'] == 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED', result
+    assert executor_reads == [unit]
+    assert unit not in world['executors']
+    assert world['started'] == []
 
 
 def test_unknown_stopped_service_does_not_hide_candidates_or_an_applied_retry(host, monkeypatch):
@@ -1193,31 +1267,64 @@ def test_unknown_stopped_service_does_not_hide_candidates_or_an_applied_retry(ho
     assert world['started'] == []
 
 
-def test_unknown_stopped_service_keeps_candidate_but_waits_without_prior_pool_evidence(host, monkeypatch):
+def test_unknown_stopped_service_can_prepare_after_inventory_proves_pool_absent(host, monkeypatch):
     plugin, service, world = host
     world['unit'] = 'inactive'
+    service.pool = None
     capabilities = {'supported': True, 'ksm': True, 'zram': False, 'writeback': False,
                     'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', 'service': False,
                     'interfaces': {'cgroupv2': True, 'memory_reclaim': True, 'zram_writeback': True}}
     monkeypatch.setattr(plugin, 'discover_capabilities', lambda: capabilities)
     candidate = {'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',
-                 'state': 'NEEDS_OFFLINE_PREPARATION'}
+                 'type': 'block', 'hostBootId': 'boot', 'capacityBytes': 1 << 30,
+                 'state': 'NEEDS_OFFLINE_PREPARATION', 'stableIdentity': {
+                     'bootId': 'boot', 'device': '/dev/vdb', 'majorMinor': '253:16', 'capacityBytes': 1 << 30,
+                     'sysfsPath': '/sys/devices/virtual/block/vdb', 'sysfsInode': 1,
+                     'rdev': 64784, 'nodeInode': 2}}
     monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
-        'hostUuid': host_uuid, 'status': 'AVAILABLE', 'poolGeneration': 'none',
+        'hostUuid': host_uuid, 'hostBootId': 'boot', 'observedAt': time.time(),
+        'status': 'AVAILABLE', 'poolGeneration': 'none',
         'candidates': [candidate], 'canPrepare': True, 'preparationReasons': []})
 
     listed = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({'hostUuid': HOST})}))
     assert listed['state']['candidates'] == [candidate]
-    assert listed['state']['canPrepare'] is False
-    assert listed['state']['preparationReasons'] == ['SERVICE_RECLAIM_CAPABILITY_UNKNOWN']
+    assert listed['state']['canPrepare'] is True
+    assert listed['state']['preparationReasons'] == []
 
     command = {'hostUuid': HOST, 'action': 'prepare', 'generation': 20,
                'candidateId': candidate['identity'], 'operationUuid': OPERATION,
                'expectedHostBootId': 'boot', 'expectedPoolGeneration': 'none',
                'backendCapacityBytes': 1 << 30, 'resetConfirmed': True}
     result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
-    assert result['status'] == 'Converging'
-    assert result['reasonCode'] == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN'
+    assert result['status'] == 'Converging', result
+    assert result['reasonCode'] == 'BACKEND_PREPARING'
+    assert world['started'][0][1] == '--prepare-backend-maintenance'
+
+
+def test_unknown_stopped_service_still_waits_when_pool_absence_is_unproven(host, monkeypatch):
+    plugin, service, world = host
+    world['unit'] = 'inactive'
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
+        'supported': True, 'ksm': True, 'zram': False, 'writeback': False,
+        'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', 'service': False,
+        'interfaces': {'cgroupv2': True, 'memory_reclaim': True, 'zram_writeback': True}})
+    candidate = {'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',
+                 'state': 'NEEDS_OFFLINE_PREPARATION'}
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'hostUuid': host_uuid, 'status': 'AVAILABLE', 'poolGeneration': 'none',
+        'candidates': [candidate], 'canPrepare': False, 'preparationReasons': ['POOL_GENERATION_UNKNOWN']})
+
+    result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({'hostUuid': HOST})}))
+    assert result['state']['canPrepare'] is False
+    assert result['state']['preparationReasons'] == [
+        'POOL_GENERATION_UNKNOWN', 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN']
+    command = {'hostUuid': HOST, 'action': 'prepare', 'generation': 20,
+               'candidateId': candidate['identity'], 'operationUuid': OPERATION,
+               'expectedHostBootId': 'boot', 'expectedPoolGeneration': 'none',
+               'backendCapacityBytes': 1 << 30, 'resetConfirmed': True}
+    prepared = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+    assert prepared['status'] == 'Converging'
+    assert prepared['reasonCode'] == 'POOL_GENERATION_UNKNOWN'
     assert world['started'] == []
 
 
@@ -1572,6 +1679,14 @@ def test_a_candidate_state_alone_decides_whether_it_backs_writeback(state, can_b
     assert str(rejected.value) == 'WRITEBACK_CANDIDATE_NOT_PREPARABLE'
 
 
+@pytest.mark.parametrize('timestamp', ['NaN', 'Infinity', '-Infinity', float('nan'), float('inf'), float('-inf')])
+def test_writeback_inventory_rejects_non_finite_observation_time(timestamp):
+    inventory = {'observedAt': timestamp, 'candidates': []}
+
+    with pytest.raises(ValueError, match='WRITEBACK_INVENTORY_TIMESTAMP_REQUIRED'):
+        maintenance._canonical_candidate(inventory, 'candidate:' + 'a' * 64)
+
+
 def test_a_unit_systemd_cannot_report_is_unknown_and_logged(host, monkeypatch):
     plugin, service, world = host
     logger = Mock()
@@ -1619,6 +1734,40 @@ def test_an_unreadable_backend_service_is_reported_and_logged_but_a_bug_is_not_h
         plugin._writeback_inventory(HOST)
 
 
+@pytest.mark.parametrize('observation', [
+    ('ioerror', IOError),
+    ('oserror', OSError),
+    ('missing-host-zram', {'backend_resource': {}}),
+    ('missing-pool-generation', {'backend_resource': {}, 'host_zram': {}})])
+def test_active_service_without_observed_pool_generation_cannot_prepare_a_backend(host, monkeypatch, observation):
+    plugin, service, world = host
+    monkeypatch.setattr(plugin, '_previous_backend_device', lambda: None)
+    monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: {
+        'candidates': [{'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',
+                        'state': 'NEEDS_OFFLINE_PREPARATION'}]})
+
+    def call(action, payload):
+        if action == 'status':
+            if isinstance(observation[1], type) and issubclass(observation[1], IOError):
+                raise observation[1]('memory service status unavailable')
+            return dict(observation[1])
+        return service(action, payload)
+    monkeypatch.setattr(plugin, 'service_call', call)
+
+    inventory = plugin._writeback_inventory(HOST)
+    assert inventory['poolGeneration'] is None, inventory
+    assert inventory['canPrepare'] is False, inventory
+    assert 'POOL_GENERATION_UNKNOWN' in inventory['preparationReasons'], inventory
+
+    command = {'hostUuid': HOST, 'action': 'prepare', 'generation': 4,
+               'candidateId': 'candidate:' + 'd' * 64, 'operationUuid': OPERATION,
+               'expectedHostBootId': 'boot', 'expectedPoolGeneration': 'none',
+               'backendCapacityBytes': 1 << 30, 'resetConfirmed': True}
+    result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+    assert result['status'] == 'Failed' and result['reasonCode'] == 'POOL_GENERATION_UNKNOWN', result
+    assert world['started'] == []
+
+
 def test_a_service_switch_is_named_not_a_bare_boolean(host):
     plugin, service, world = host
     cpu = {'efficiency_enabled': True}
@@ -1635,27 +1784,38 @@ def test_a_service_switch_is_named_not_a_bare_boolean(host):
     assert cpu['efficiency_enabled'] is False
 
 
-def test_a_capacity_drain_refused_for_lack_of_memory_keeps_its_reason_while_retrying(host, monkeypatch):
+def test_a_stored_drain_reason_only_replaces_its_own_activation_fence(host):
     plugin, service, world = host
-    service.efficiency = True
     reason = 'MAINTENANCE_RESTORE_RESERVE_OR_NATIVE_QUALIFICATION'
-    assert apply(plugin, 7, desired(logical=8 << 30))['reasonCode'] == 'DRAINING'
-    world['executors']['zstack-memory-drain-7'] = ('exited', 1)
-    monkeypatch.setattr(plugin, '_executor_error', lambda unit, default: reason)
-    refused = apply(plugin, 7, desired(logical=8 << 30))
-    assert (refused['status'], refused['reasonCode']) == ('Failed', reason)
-    # The retries in between (restarting the service, waiting for the pool, draining again) say why.
-    world['executors'].pop('zstack-memory-drain-7', None)
+    plugin._record_maintenance_block(7, reason)
+
+    assert plugin._blocked_reason(7, 'MAINTENANCE_BLOCKS_ACTIVATION') == reason
+    assert plugin._blocked_reason(7, 'WAITING_FOR_POOL') == 'WAITING_FOR_POOL'
+    assert plugin._blocked_reason(8, 'MAINTENANCE_BLOCKS_ACTIVATION') == 'MAINTENANCE_BLOCKS_ACTIVATION'
+
+
+def test_apply_retry_keeps_the_reason_for_a_blocked_activation(host):
+    plugin, service, world = host
+    reason = 'MAINTENANCE_RESTORE_RESERVE_OR_NATIVE_QUALIFICATION'
+    plugin._record_maintenance_block(7, reason)
     service.pool, service.maintenance = None, True
-    for _ in range(3):
-        retry = apply(plugin, 7, desired(logical=8 << 30))
-        assert retry['reasonCode'] == reason, retry
-    # Once the drain goes through, the reason is gone.
-    world['executors']['zstack-memory-drain-7'] = ('exited', 0)
-    world['drained'] = {'state': MemoryOptimizationPlugin.DRAINED, 'pool_generation': POOL}
-    world['unit'] = 'inactive'
-    after = apply(plugin, 7, desired(logical=8 << 30))
-    assert after['reasonCode'] != reason, after
+    world['drained'] = {'state': 'NOT_DRAINED'}
+
+    result = apply(plugin, 7, desired())
+
+    assert result['status'] == 'Failed' and result['reasonCode'] == reason, result
+    assert world['unit'] == 'inactive'
+
+
+def test_a_current_rejection_does_not_inherit_an_older_drain_reason(host, monkeypatch):
+    plugin, service, world = host
+    plugin._record_maintenance_block(7, 'OLD_DRAIN_REFUSAL')
+    monkeypatch.setattr(plugin, '_converge', lambda desired, generation: (_ for _ in ()).throw(Rejected('CURRENT_REJECTION')))
+
+    result = apply(plugin, 7, desired())
+
+    assert result['status'] == 'Failed'
+    assert result['reasonCode'] == 'CURRENT_REJECTION'
 
 
 def test_a_newer_configuration_does_not_inherit_an_older_drain_refusal(host, monkeypatch):
@@ -1679,6 +1839,73 @@ def test_the_drain_refusal_record_is_kept_when_the_agent_starts(tmp_path):
     plugin.configure({'hostUuid': HOST, 'operationDir': str(operations)})
     plugin._retire_legacy_records()
     assert os.listdir(str(operations)) == ['maintenance-block']
+
+
+def test_a_corrupt_drain_refusal_record_is_unknown_not_absent(host, tmp_path):
+    plugin, service, world = host
+    path = os.path.join(plugin.operation_dir, plugin.MAINTENANCE_BLOCK)
+    os.makedirs(plugin.operation_dir, exist_ok=True)
+    with open(path, 'w') as stream:
+        stream.write('{')
+
+    with pytest.raises(Converging, match='MAINTENANCE_BLOCK_STATE_UNKNOWN'):
+        plugin._maintenance_block()
+
+
+def test_an_unreadable_drain_refusal_record_is_unknown_not_absent(host, monkeypatch):
+    plugin, service, world = host
+    real_open = open
+
+    def unreadable(path, *args, **kwargs):
+        if path == os.path.join(plugin.operation_dir, plugin.MAINTENANCE_BLOCK):
+            raise IOError(errno.EACCES, 'permission denied')
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, 'open', unreadable, raising=False)
+
+    with pytest.raises(Converging, match='MAINTENANCE_BLOCK_STATE_UNKNOWN'):
+        plugin._maintenance_block()
+
+
+def test_a_drain_refusal_record_write_failure_is_reported(host, monkeypatch):
+    plugin, service, world = host
+    monkeypatch.setattr(plugin, '_atomic_write', lambda *args: (_ for _ in ()).throw(IOError('read-only')))
+
+    with pytest.raises(Rejected, match='MAINTENANCE_BLOCK_RECORD_FAILED'):
+        plugin._record_maintenance_block(7, 'DRAIN_REFUSED')
+
+
+def test_a_drain_refusal_record_clear_failure_is_reported(host, tmp_path, monkeypatch):
+    plugin, service, world = host
+    path = os.path.join(plugin.operation_dir, plugin.MAINTENANCE_BLOCK)
+    os.makedirs(plugin.operation_dir, exist_ok=True)
+    with open(path, 'w') as stream:
+        stream.write('{}')
+    real_remove = os.remove
+
+    def unremovable(candidate):
+        if candidate == path:
+            raise OSError(errno.EACCES, 'permission denied')
+        return real_remove(candidate)
+
+    monkeypatch.setattr(module.os, 'remove', unremovable)
+
+    with pytest.raises(Rejected, match='MAINTENANCE_BLOCK_RECORD_FAILED'):
+        plugin._clear_maintenance_block()
+
+
+def test_a_failed_maintenance_block_clear_does_not_advance_applied_generation(host, monkeypatch):
+    plugin, service, world = host
+    plugin._record_applied_generation(6)
+    plugin._record_maintenance_block(7, 'MAINTENANCE_BLOCKS_ACTIVATION')
+    monkeypatch.setattr(plugin, '_converge', lambda desired_config, generation: None)
+    monkeypatch.setattr(plugin, '_clear_maintenance_block',
+                        lambda: (_ for _ in ()).throw(Rejected('MAINTENANCE_BLOCK_RECORD_FAILED')))
+
+    result = apply(plugin, 7, desired())
+
+    assert result['status'] == 'Failed', result
+    assert plugin._applied_generation() == 6
 
 
 @pytest.mark.parametrize('capabilities,cause', [
