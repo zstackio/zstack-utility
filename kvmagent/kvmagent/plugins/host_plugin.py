@@ -3784,10 +3784,25 @@ done
         # virtStatus. Restores behavior that previously ran for every PCI device
         # before refactor (ZSTAC-81834).
         self._apply_virt_status_fallback(rsp.pciDevicesInfo, context)
+        self._collect_pci_device_occupancy(rsp.pciDevicesInfo)
 
         pci.update_cache_devices(pci_devices_dict)
         pci.calculate_max_addressable_memory(rsp.pciDevicesInfo)
         rsp.mdevDeviceInfos = self.get_all_vm_mdev_mappings()
+
+    def _collect_pci_device_occupancy(self, pci_devices):
+        """Report live Host occupancy for IB cards in a single domain scan."""
+        ib_devices = {device.pciDeviceAddress: device for device in pci_devices if device.type == 'IB_Controller'}
+        if not ib_devices:
+            return
+
+        for address, observation in pci.collect_ib_occupancy(ib_devices).items():
+            ib_devices[address].addonInfo['ib'] = {
+                'deviceType': 'IB_Controller',
+                'collectionStatus': 'Success',
+                'domainUuids': observation['domainUuids'],
+                'occupancyConfirmed': observation['occupancyConfirmed'],
+            }
 
     def _filter_pci_device_ids_by_addresses(self, device_ids, pci_device_addresses):
         normalized_addresses = set()
