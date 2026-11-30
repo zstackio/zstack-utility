@@ -741,7 +741,6 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     def _reclaim_capability_unknown(capabilities):
         interfaces = capabilities.get('interfaces') or {}
         return (capabilities.get('zramReasonCode') == 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN'
-                and not capabilities.get('service')
                 and interfaces.get('cgroupv2') and interfaces.get('memory_reclaim'))
 
     def _writeback_capability_unknown_during_stop(self, capabilities, unit_state=None):
@@ -1445,8 +1444,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     def _converge(self, desired, generation):
         capabilities = self.discover_capabilities()
         interfaces = capabilities.get('interfaces') or {}
-        # Only a service that is not running is asked again once it starts; a running service
-        # whose answer was not understood leaves ZRAM unmanaged like any other verdict.
+        # A running service with an unknown reclaim verdict must keep the request pending.
         unknown = self._reclaim_capability_unknown(capabilities)
         # What the Host cannot run stays unmanaged instead of failing the configuration;
         # the observation reports the capability and its reason.
@@ -1471,6 +1469,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         unit = self._service_unit_state()
         if unit == 'starting':
             raise Converging('SERVICE_STARTING')
+        if unit == 'active' and unknown and (zram_wanted or writeback_wanted) and control == 'active':
+            raise Converging('SERVICE_RECLAIM_CAPABILITY_UNKNOWN')
         if unit == 'active' and self._drained_while_running():
             # Started over a drained pool (by hand, or at boot): rebuild it stopped, as any drained pool.
             self._bounded_command_output(['systemctl', 'stop', self.MANAGED_ZRAM_UNIT], 60)
@@ -1490,6 +1490,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if drained:
             # The drain went through; whatever refused it before no longer holds.
             self._clear_maintenance_block()
+        if unknown and control == 'paused' and zram_wanted:
+            if unit == 'active':
+                self._converge_service(desired, generation, control, unknown)
+            raise Converging('SERVICE_RECLAIM_CAPABILITY_UNKNOWN')
         if control == 'drained':
             if not drained:
                 self._drain(generation)
@@ -1501,13 +1505,21 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             self._prepare_pool_after_drain(generation)
         if not (zram_wanted or self._service_available()):
             return
-        if zram_wanted:
-            self._ensure_service(capabilities)
+        if zram_wanted and control == 'active':
+            capabilities = self._ensure_service(capabilities)
+            unknown = self._reclaim_capability_unknown(capabilities)
+            if not capabilities.get('zram') and not unknown:
+                desired['zram'] = dict.fromkeys(desired['zram'])
+                desired['writeback'] = {'enabled': None}
+                zram_wanted = False
+                writeback_wanted = False
+            if unknown and (zram_wanted or writeback_wanted):
+                raise Converging('SERVICE_RECLAIM_CAPABILITY_UNKNOWN')
         device = self._previous_backend_device()
         if writeback_wanted and device and self._backend_identity().get('device') != device:
             # A backend prepared before its identity was kept, or on another disk: record it while it is active.
             self._writeback_inventory(self._load_host_uuid())
-        self._converge_service(desired, generation, control)
+        self._converge_service(desired, generation, control, unknown)
 
     def _is_drained(self):
         native = self._drain_check()
@@ -1522,13 +1534,21 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 not (status.get('host_zram') or {}).get('pool_generation'))
 
     def _ensure_service(self, capabilities):
+        probe_again = False
         if self._managed_service_never_used() or capabilities.get('serviceActivationRequired'):
             self._activate_managed_service()
+            probe_again = True
         self._ensure_swappiness()
         unit = self._service_unit_state()
         if unit != 'active':
             self._start_service()
+            probe_again = True
+        if probe_again:
+            capabilities = self.discover_capabilities()
+        if self._reclaim_capability_unknown(capabilities) or not capabilities.get('zram'):
+            return capabilities
         self._authorize_reclaim()
+        return capabilities
 
     def _ensure_swappiness(self):
         """Raise a zero swappiness for ZRAM now and across reboots; a value above zero is left alone."""
@@ -1573,7 +1593,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             pass
         raise Converging('SERVICE_STARTING')
 
-    def _converge_service(self, desired, generation, control):
+    def _converge_service(self, desired, generation, control, reclaim_unknown=False):
         zram, writeback = desired['zram'], desired['writeback']
         status = self._service('status')
         lifecycle = status.get('lifecycle') or {}
@@ -1589,6 +1609,18 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         # The service activates a rebuilt pool only with writeback off; the converge after it turns writeback on.
         tuned = {'enabled': False} if activating else writeback
         changes = self._service_changes(zram, tuned, efficiency, cpu)
+        if reclaim_unknown and control == 'paused':
+            pending_capacity = False
+            if not changes and managed and efficiency and pool_generation:
+                capacity_state = self._service('capacity-state')
+                pending_capacity = capacity_state.get('apply_state') not in (None, 'APPLIED')
+            if cpu.get('efficiency_enabled') is True:
+                self._set_efficiency(cpu, EfficiencyMode.DISABLED)
+            if lifecycle.get('paused') is not True:
+                self._service('lifecycle-pause', {'action': 'pause'})
+            if changes or pending_capacity:
+                raise Converging('SERVICE_RECLAIM_CAPABILITY_UNKNOWN')
+            return
         if changes and cpu.get('efficiency_enabled') is True:
             # Stop reclaim while the pool, tuning or VM scope change underneath it.
             self._set_efficiency(cpu, EfficiencyMode.DISABLED)

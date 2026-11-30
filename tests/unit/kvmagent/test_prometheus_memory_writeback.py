@@ -112,20 +112,27 @@ def collect():
     nodes = [node for node in tree.body
              if isinstance(node, ast.FunctionDef) and node.name == 'collect_memory_optimization_statistics']
     reads, accounted, absent = [], [], set()
-    state = {'quality': 'partial_vm_attribution'}
+    state = {'quality': 'partial_vm_attribution', 'epoch': 'epoch-a', 'change_epoch_during_quality': False}
+
+    def report_quality(value, devices, now):
+        if state['change_epoch_during_quality']:
+            state['epoch'] = 'epoch-b'
+        return state['quality']
+
     scope = dict(GaugeMetricFamily=GaugeMetricFamily, PAGE_SIZE=4096, time=time, re=re,
                  os=SimpleNamespace(listdir=lambda path: ['zram0'],
                                     path=SimpleNamespace(exists=lambda path: path not in absent)),
                  _read_memory_optimization_int=lambda path: None if path in absent or path in state['unread'] else 0,
-                 _memory_optimization_epoch=lambda devices: 'epoch-a',
+                 _memory_optimization_epoch=lambda devices: state['epoch'],
                  _read_zram_saved_bytes=lambda path: reads.pop(0),
-                 _accounting_report_quality=lambda value, devices, now: state['quality'],
+                 _accounting_report_quality=report_quality,
                  collect_memory_optimization_vm_accounting=lambda value, quality: accounted.append(quality) or [])
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), 'exec'), scope)
 
-    def run(before, after, quality='partial_vm_attribution', missing=(), unread=()):
+    def run(before, after, quality='partial_vm_attribution', missing=(), unread=(), epoch_changed=False):
         reads[:] = [before, after]
         state['quality'], state['unread'] = quality, set(unread)
+        state['epoch'], state['change_epoch_during_quality'] = 'epoch-a', epoch_changed
         absent.clear(); absent.update(missing)
         del accounted[:]
         samples = [s for family in scope['collect_memory_optimization_statistics'](report()) for s in family.samples]
@@ -166,6 +173,13 @@ def test_a_stale_report_neither_splits_the_pool_nor_accounts_vms(collect):
     assert value('host_zram_writeback_saved_bytes') is None and value('host_zram_ordinary_saved_bytes') is None
     assert value.accounted == ['stale'], 'the VM accounting is given the quality of this scrape'
     assert collect(70 << 30, 70 << 30).accounted == ['partial_vm_attribution']
+
+
+def test_a_pool_epoch_change_invalidates_vm_accounting(collect):
+    value = collect(70 << 30, 71 << 30, epoch_changed=True)
+    assert value('host_zram_saved_estimate_bytes') is None
+    assert value('host_memory_optimization_metric_quality', metric='zram', quality='epoch_changed') == 0
+    assert value.accounted == ['stale'], 'the previous pool accounting snapshot must not be exported'
 
 
 @pytest.fixture
