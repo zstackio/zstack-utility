@@ -48,6 +48,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+KillMode=mixed
 Restart=always
 RestartSec=3
 User=root
