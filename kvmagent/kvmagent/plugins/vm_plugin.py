@@ -51,6 +51,7 @@ from zstacklib.hardware.pci.passthrough import check_device_in_use
 from jinja2 import Template
 
 from kvmagent import kvmagent
+from kvmagent.volume import disk_xml as volume_disk_xml
 from kvmagent.plugins.baremetal_v2_gateway_agent import \
     BaremetalV2GatewayAgentPlugin as BmV2GwAgent
 from kvmagent.plugins.bmv2_gateway_agent import utils as bm_utils
@@ -833,7 +834,7 @@ class TakeSnapshotResponse(kvmagent.AgentResponse):
 
 
 class TakeVolumeBackupCommand(kvmagent.AgentCommand):
-    @log.sensitive_fields("password")
+    @log.sensitive_fields("password", "addons.VolumeBackupEncryption.specs")
     def __init__(self):
         super(TakeVolumeBackupCommand, self).__init__()
         self.hostname = None
@@ -958,7 +959,7 @@ class VolumeBackupInfo(object):
 
 
 class TakeVolumesBackupsCommand(kvmagent.AgentCommand):
-    @log.sensitive_fields("password")
+    @log.sensitive_fields("password", "addons.VolumeBackupEncryption.specs")
     def __init__(self):
         super(TakeVolumesBackupsCommand, self).__init__()
         self.hostname = None
@@ -4810,35 +4811,36 @@ class Vm(object):
             cleanup_created_iothread_vq_mapping()
             raise
 
-        if volume.deviceType == 'iscsi':
-            disk_element = iscsibased_volume()
-        elif volume.deviceType == 'file':
-            disk_element = filebased_volume()
-        elif volume.deviceType == 'ceph':
-            disk_element = ceph_volume()
-        elif volume.deviceType == 'scsilun':
-            disk_element = scsilun_volume()
-        elif volume.deviceType == 'block':
-            disk_element = block_volume()
-        elif volume.deviceType == 'spool':
-            disk_element = spool_volume()
-        elif volume.deviceType == 'vhost':
-            self.validate_vhost_attach_requirements()
-            disk_element = vhost_volume()
-        elif volume.deviceType == 'cbd':
-            disk_element = cbd_volume()
-        else:
-            raise Exception('unsupported volume deviceType[%s]' % volume.deviceType)
-
-        Vm.set_device_address(disk_element, volume, get_vm_by_uuid(self.uuid))
-        Vm.set_volume_qos(addons, volume.volumeUuid, disk_element)
-        Vm.set_volume_serial_id(volume.volumeUuid, disk_element)
-        volume_native_aio(disk_element)
-        add_caching_store(disk_element, volume)
-        xml = etree.tostring(disk_element, encoding="unicode")
-        logger.debug('attaching volume[%s] to vm[uuid:%s]:\n%s' % (volume.installPath, self.uuid, xml))
         attach_succeeded = False
         try:
+            if volume.deviceType == 'iscsi':
+                disk_element = iscsibased_volume()
+            elif volume.deviceType == 'file':
+                disk_element = filebased_volume()
+            elif volume.deviceType == 'ceph':
+                disk_element = ceph_volume()
+            elif volume.deviceType == 'scsilun':
+                disk_element = scsilun_volume()
+            elif volume.deviceType == 'block':
+                disk_element = block_volume()
+            elif volume.deviceType == 'spool':
+                disk_element = spool_volume()
+            elif volume.deviceType == 'vhost':
+                self.validate_vhost_attach_requirements()
+                disk_element = vhost_volume()
+            elif volume.deviceType == 'cbd':
+                disk_element = cbd_volume()
+            else:
+                raise Exception('unsupported volume deviceType[%s]' % volume.deviceType)
+
+            volume_disk_xml.apply_extensions(disk_element, volume, volume.deviceType, addons)
+            Vm.set_device_address(disk_element, volume, get_vm_by_uuid(self.uuid))
+            Vm.set_volume_qos(addons, volume.volumeUuid, disk_element)
+            Vm.set_volume_serial_id(volume.volumeUuid, disk_element)
+            volume_native_aio(disk_element)
+            add_caching_store(disk_element, volume)
+            xml = etree.tostring(disk_element, encoding="unicode")
+            logger.debug('attaching volume[%s] to vm[uuid:%s]:\n%s' % (volume.installPath, self.uuid, xml))
             # libvirt has a bug that if attaching volume just after vm created, it likely fails. So we retry three time here
             @linux.retry(times=3, sleep_time=5)
             def attach():
@@ -8433,6 +8435,7 @@ class Vm(object):
                     raise Exception('unknown volume deviceType: %s' % v.deviceType)
 
                 assert vol is not None, 'vol cannot be None'
+                volume_disk_xml.apply_extensions(vol, v, 'nbd' if r else v.deviceType, cmd.addons)
                 if dataSourceOnly:
                     return vol
 
@@ -11215,6 +11218,13 @@ class VmPlugin(kvmagent.KvmAgent):
         else:
             raise Exception('unsupported volume deviceType[%s]' % volume.deviceType)
 
+        encryption = old_disk.find('.//encryption')
+        if encryption is not None:
+            secret = encryption.find('secret')
+            secret_uuid = secret.get('uuid') if secret is not None else None
+            if not secret_uuid or not secret_uuid.strip():
+                raise ValueError('LUKS secret UUID is required for encrypted disk XML')
+            volume_disk_xml.apply_extensions(ele, volume, volume.deviceType, reuse_secret_uuid=secret_uuid)
         driver = ele.find('driver')
         driver.attrib.pop('queues', None)
         if source_queues:
@@ -11227,7 +11237,7 @@ class VmPlugin(kvmagent.KvmAgent):
                 if child is not None: ele.remove(child)
                 ele.append(c)
 
-        if block_backing_store is not None:
+        if block_backing_store is not None and encryption is None:
             ele.append(block_backing_store)
 
         logger.info("updated disk XML: " + etree.tostring(ele, encoding="unicode"))
@@ -11884,7 +11894,8 @@ host side snapshot files chian:
             ext_args.append('-oob')
 
         logger.info('{api: %s} taking backup for vm: %s' % (cmd.threadContext["api"], cmd.vmUuid))
-        res = isc.backup_volumes(cmd.vmUuid, final_backup_args, dest, task_spec=cmd, extra_args=ext_args)
+        res = isc.backup_volumes(cmd.vmUuid, final_backup_args, dest, task_spec=cmd, extra_args=ext_args,
+                                 addons=getattr(cmd, 'addons', None), device_ids=device_ids)
         logger.info('{api: %s} completed backup for vm: %s' % (cmd.threadContext["api"], cmd.vmUuid))
 
         backres = jsonobject.loads(res)
@@ -11898,7 +11909,8 @@ host side snapshot files chian:
             if nodebak.mode == 'incremental':
                 parent = self.getLastBackup(deviceId, cmd.backupInfos)
             elif (nodebak.mode == 'top' or backupArgs[deviceId][1] == 'top') and deviceId in backing_files:
-                imf = isc.upload_image(cmd.hostname, backing_files[deviceId], cmd.uploadConcurrency)
+                imf = isc.upload_image(cmd.hostname, backing_files[deviceId], cmd.uploadConcurrency,
+                                       addons=getattr(cmd, 'addons', None), device_id=deviceId)
                 parent = isc._build_install_path(imf.name, imf.id)
 
             info = VolumeBackupInfo(deviceId,
@@ -11938,14 +11950,16 @@ host side snapshot files chian:
             ext_args.append('-oob')
         if cmd.volumeWriteBandwidth:
             ext_args.append('-speed %s' % cmd.volumeWriteBandwidth)
-        actual_mode = isc.backup_volume(cmd.vmUuid, nodename, bitmap, mode, dest, task_spec=cmd, extra_args=ext_args)
+        actual_mode = isc.backup_volume(cmd.vmUuid, nodename, bitmap, mode, dest, task_spec=cmd, extra_args=ext_args,
+                                        addons=getattr(cmd, 'addons', None), device_id=cmd.volume.deviceId)
         logger.info('{api: %s} finished backup volume with mode: %s' % (cmd.threadContext["api"], mode))
 
         if actual_mode == 'incremental':
             return bitmap, cmd.lastBackup
 
         if (actual_mode == 'top' or mode == 'top') and bf:
-            imf = isc.upload_image(cmd.hostname, bf, cmd.uploadConcurrency)
+            imf = isc.upload_image(cmd.hostname, bf, cmd.uploadConcurrency,
+                                   addons=getattr(cmd, 'addons', None), device_id=cmd.volume.deviceId)
             parent = isc._build_install_path(imf.name, imf.id)
 
         return bitmap, parent

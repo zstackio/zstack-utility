@@ -7,6 +7,9 @@ import pytest
 from kvmagent.plugins import vm_plugin
 
 
+pytestmark = pytest.mark.usefixtures('configured_volume_extensions', 'plain_volume_metadata')
+
+
 class Volume(object):
     def __init__(self, **kwargs):
         for key, value in kwargs.items():
@@ -53,16 +56,6 @@ def disk_with_target(bus):
     disk = vm_plugin.etree.Element('disk')
     vm_plugin.e(disk, 'target', None, {'dev': 'sd%s' % vm_plugin.Vm.DEVICE_LETTERS[1], 'bus': bus})
     return disk
-
-
-class EmptyAddons(object):
-    def __init__(self):
-        self.attachedDataVolumes = []
-
-    def __bool__(self):
-        return False
-
-    __nonzero__ = __bool__
 
 
 def no_retry(*args, **kwargs):
@@ -318,7 +311,7 @@ def test_attach_cbd_disk_manual_iothread(monkeypatch, io_thread_id, use_scsi):
     add_controller = MagicMock(return_value=1)
     monkeypatch.setattr(vm_plugin.VmPlugin, 'add_scsi_controller_with_driver', add_controller)
 
-    vm._attach_data_volume(volume, EmptyAddons())
+    vm._attach_data_volume(volume, vm_plugin.jsonobject.from_dict(dict(attachedDataVolumes=[])))
 
     disk = vm_plugin.etree.fromstring(vm.domain.attachDeviceFlags.call_args_list[0][0][0])
     driver = disk.find('driver')
@@ -880,7 +873,8 @@ def test_add_scsi_controller_records_alias_before_attach(monkeypatch):
 
 
 @pytest.mark.kvmagent
-def test_attach_data_volume_failure_cleans_created_mapping(monkeypatch):
+@pytest.mark.parametrize('failure', ['attach', 'extension'])
+def test_attach_data_volume_failure_cleans_created_mapping(monkeypatch, failure):
     attached_disk_xml = []
 
     class FakeDomain(object):
@@ -921,12 +915,21 @@ def test_attach_data_volume_failure_cleans_created_mapping(monkeypatch):
     monkeypatch.setattr(vm, 'detach_controller_by_alias',
                         lambda alias: detached_aliases.append(alias) or None)
 
-    with pytest.raises(vm_plugin.kvmagent.KvmError):
-        vm._attach_data_volume(volume, EmptyAddons())
+    expected_error = vm_plugin.kvmagent.KvmError
+    if failure == 'extension':
+        extensions = MagicMock(side_effect=ValueError('invalid encryption addon'))
+        monkeypatch.setattr(vm_plugin.volume_disk_xml, 'apply_extensions', extensions)
+        expected_error = ValueError
+    with pytest.raises(expected_error):
+        vm._attach_data_volume(volume, vm_plugin.jsonobject.from_dict(dict(attachedDataVolumes=[])))
 
     assert created_iothreads == [101, 102, 103, 104, 105, 106, 107, 108]
     assert sorted(deleted_iothreads) == created_iothreads
     assert detached_aliases == ['scsi5']
+    if failure == 'extension':
+        extensions.assert_called_once()
+        assert not attached_disk_xml
+        return
     disk = vm_plugin.etree.fromstring(attached_disk_xml[0])
     assert disk.find('driver').get('queues') is None
     assert disk.find('driver').find('iothreads') is None

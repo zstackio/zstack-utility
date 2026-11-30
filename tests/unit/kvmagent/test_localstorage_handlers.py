@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import importlib
 import json
-import pytest
 import sys
 from types import ModuleType
 from typing import Callable, Protocol, cast
 from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+pytestmark = pytest.mark.usefixtures('configured_volume_extensions')
 
 
 class _HttpModule(Protocol):
@@ -848,6 +852,26 @@ class TestLocalStorageOfflineMergeSnapshot:
 
         assert rsp.get('success', True) is True
 
+    def test_offline_full_rebase_creates_flattened_template(self):
+        plugin = _make_plugin()
+        _ensure_http()
+        with patch.object(localstorage.linux, 'qcow2_get_backing_file', return_value='/base'), \
+                patch.object(localstorage.linux, 'qcow2_size_and_actual_size', return_value=(10, 5)), \
+                patch.object(plugin, '_get_disk_capacity', return_value=(100, 50)), \
+                patch.object(plugin, 'imagestore_client', create=True), \
+                patch.object(localstorage.uuidhelper, 'uuid', return_value='temporary'), \
+                patch.object(localstorage.shell, 'call'), \
+                patch.object(localstorage.qcow2, 'create_template_with_task_daemon') as create:
+            rsp = _load_rsp(plugin.offline_merge_snapshot(_make_req({
+                'destPath': '/volume/dest.qcow2', 'fullRebase': True, 'storagePath': '/volume',
+            })))
+
+        assert rsp.get('success', True) is True
+        assert rsp['actualSize'] == 5
+        create.assert_called_once()
+        assert create.call_args.args == ('/volume/dest.qcow2', '/volume/temporary.qcow2')
+        assert create.call_args.kwargs['task_spec'].fullRebase is True
+
 
 @pytest.mark.kvmagent
 class TestLocalStorageOfflineCommitSnapshot:
@@ -1106,7 +1130,7 @@ class TestLocalStorageDownloadFromSftp:
 
 @pytest.mark.kvmagent
 class TestLocalStorageDownloadFromImagestore:
-    def test_download_from_imagestore_success(self):
+    def test_download_from_imagestore_success(self, configured_volume_extensions):
         plugin = _make_plugin()
         localstorage.LocalStoragePlugin.imagestore_client = MagicMock()
         localstorage.LocalStoragePlugin.imagestore_client.download_from_imagestore = MagicMock()
@@ -1124,6 +1148,8 @@ class TestLocalStorageDownloadFromImagestore:
         })
         result = plugin.download_from_imagestore(req)
         rsp = _load_rsp(result)
+
+        assert rsp['luksVerified'] is False
 
         localstorage.LocalStoragePlugin.imagestore_client.download_from_imagestore.assert_called_once()
         localstorage.LocalStoragePlugin.imagestore_client.clean_meta.assert_called_once_with('/ps/vol')

@@ -53,6 +53,28 @@ def _default_distribution():
         yield
 
 
+@pytest.mark.parametrize('handler, rpc, version_index, result', [
+    ('ensure_secret', '_ensure_secret_via_key_agent', 3, 'secret-uuid'),
+    ('get_secret', '_get_secret_via_key_agent', 1, 'secret-uuid'),
+    ('delete_secret', '_delete_secret_via_key_agent', 1, True),
+])
+@pytest.mark.parametrize('key_version, accepted', [(1.0, True), (1.5, False)])
+def test_secret_handlers_validate_key_version(handler, rpc, version_index, result, key_version, accepted):
+    plugin = _make_plugin()
+    req = _make_req(dict(vmUuid='vm-uuid', purpose='volume', usageInstance='volume-volume-uuid',
+                         encryptedDek='d3JhcHBlZA==', keyVersion=key_version))
+    with patch.object(host_plugin, 'KEY_AGENT_GRPC_AVAILABLE', True), \
+            patch.object(plugin, rpc, return_value=(result, None, None)) as key_agent:
+        rsp = json.loads(getattr(plugin, handler)(req))
+    assert rsp['success'] is accepted, rsp
+    if accepted:
+        version = key_agent.call_args.args[version_index]
+        assert type(version) is int and version == 1
+    else:
+        assert 'keyVersion' in rsp['error']
+        key_agent.assert_not_called()
+
+
 @pytest.mark.kvmagent
 class TestHostPluginPing:
     """Test host_plugin.ping handler."""

@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import importlib
 import json
-import pytest
 import os
 import sys
 import tempfile
 from typing import Callable, Protocol, cast
 from unittest.mock import MagicMock
+
+import pytest
+
+
+pytestmark = pytest.mark.usefixtures('configured_volume_extensions')
 
 
 class _HttpModule(Protocol):
@@ -646,7 +650,7 @@ class TestNfsUploadToSftp:
 
 @pytest.mark.kvmagent
 class TestNfsDownloadFromImagestore:
-    def test_download_from_imagestore_success(self):
+    def test_download_from_imagestore_success(self, configured_volume_extensions):
         plugin = _make_plugin()
         plugin.mount_path['ps-uuid'] = '/mnt/nfs'
         plugin._set_capacity_to_response = MagicMock()
@@ -665,6 +669,8 @@ class TestNfsDownloadFromImagestore:
         })
         result = plugin.download_from_imagestore(req)
         rsp = _load_rsp(result)
+
+        assert rsp['luksVerified'] is False
 
         assert rsp['success'] is True
         assert cast(MagicMock, plugin.imagestore_client.clean_meta).called
