@@ -5786,27 +5786,27 @@ class Vm(object):
     def wait_live_migrate(cmd):
         def check_migrated(task_name, api_id):
             r = TaskResult()
-            # TLS certs are issued for management IP; use it for the
-            # control-plane libvirt connection when available.
-            dest_ctrl_ip = getattr(cmd, 'destHostManagementIp', None) or cmd.destHostIp
-            use_tls = getattr(cmd, 'useTls', False)
-            if use_tls:
-                use_tls = _check_tls_ready(dest_ctrl_ip, cmd.vmUuid)
-            with contextlib.closing(get_connect(dest_ctrl_ip, use_tls)) as conn:
-                dst_vm = get_vm_by_uuid(cmd.vmUuid, False, conn)
-                if not dst_vm or dst_vm.state != Vm.VM_STATE_RUNNING:
-                    r.fail("cannot find task[name=%s] for api[%s] and "
-                                    "vm[uuid:%s] is not running on destination host" % (task_name, api_id, cmd.vmUuid))
-                logger.debug("vm[uuid:%s] is running on destination host[%s], we assume migration is completed."
-                             % (cmd.vmUuid, cmd.destHostIp))
-                return r
+            if not Vm.has_migrated(cmd):
+                r.fail("cannot find task[name=%s] for api[%s] and cannot confirm vm[uuid:%s] "
+                       "has migrated to destination host[%s]" % (task_name, api_id, cmd.vmUuid, cmd.destHostIp))
+            return r
 
         ret = TaskManager.wait_task(cmd, Vm.MIGRATE_VM_TASK_NAME, check_migrated)
         if not ret.success:
             raise Exception(ret.error)
 
     @staticmethod
-    def is_running_on_destination(cmd):
+    def has_migrated(cmd, ignore_destination_lookup_error=False):
+        if cmd.migrateFromDestination:
+            src_ctrl_ip = getattr(cmd, 'srcHostManagementIp', None) or cmd.srcHostIp
+            use_tls = getattr(cmd, 'useTls', False) and _check_tls_ready(src_ctrl_ip, cmd.vmUuid)
+            with contextlib.closing(get_connect(src_ctrl_ip, use_tls)) as conn:
+                src_vm = get_vm_by_uuid(cmd.vmUuid, False, conn)
+        else:
+            src_vm = get_vm_by_uuid(cmd.vmUuid, exception_if_not_existing=False)
+        if src_vm is not None:
+            return False
+
         dest_ctrl_ip = getattr(cmd, 'destHostManagementIp', None) or cmd.destHostIp
         use_tls = getattr(cmd, 'useTls', False)
         if use_tls:
@@ -5815,8 +5815,10 @@ class Vm(object):
         try:
             with contextlib.closing(get_connect(dest_ctrl_ip, use_tls)) as conn:
                 dst_vm = get_vm_by_uuid(cmd.vmUuid, False, conn)
-                return dst_vm is not None and dst_vm.state == Vm.VM_STATE_RUNNING
+                return dst_vm is not None and dst_vm.state in (Vm.VM_STATE_RUNNING, Vm.VM_STATE_PAUSED)
         except Exception as e:
+            if not ignore_destination_lookup_error:
+                raise
             logger.warn('failed to verify vm[uuid:%s] on destination host[%s]: %s'
                         % (cmd.vmUuid, dest_ctrl_ip, str(e)))
             return True
@@ -6027,13 +6029,12 @@ class Vm(object):
                     # libvirt may report failure even though the VM actually migrated.
                     # Check if the VM is still on the source host before reporting error.
                     try:
-                        vm_on_source = get_vm_by_uuid_no_retry(cmd.vmUuid, exception_if_not_existing=False)
+                        if Vm.has_migrated(cmd, ignore_destination_lookup_error=True):
+                            logger.info('vm[uuid:%s] migration to host[%s] treated as successful despite libvirt error: %s'
+                                        % (cmd.vmUuid, cmd.destHostIp, err))
+                            return True
                     except libvirt.libvirtError as lookup_err:
                         logger.warn('failed to verify vm on source after migration error: %s' % str(lookup_err))
-                    else:
-                        if vm_on_source is None and Vm.is_running_on_destination(cmd):
-                            logger.info('vm[uuid:%s] is no longer on source host and is running on destination host, migration actually succeeded despite libvirt error: %s' % (cmd.vmUuid, err))
-                            return True
 
                     if "cannot set up guest memory" in err:
                         raise kvmagent.KvmError("No enough physical memory for guest")

@@ -129,52 +129,88 @@ def _make_vm_device_info(nic_infos=None, virtual_device_info=None, mem_balloon_i
 
 @pytest.mark.kvmagent
 class TestMigrateVmFalseFailure:
-    def test_destination_running_confirms_false_migration_failure(self, monkeypatch):
+    @pytest.mark.parametrize('state, expected', [
+        (vm_plugin.Vm.VM_STATE_RUNNING, True),
+        (vm_plugin.Vm.VM_STATE_PAUSED, True),
+        (vm_plugin.Vm.VM_STATE_SHUTDOWN, False),
+        (None, False),
+    ])
+    def test_destination_state_after_source_disappears(self, monkeypatch, state, expected):
         conn = MagicMock()
         cmd = MagicMock(
             vmUuid='vm-uuid',
             destHostManagementIp='10.0.0.2',
             destHostIp='172.24.0.2',
+            migrateFromDestination=False,
             useTls=False,
         )
-        dst_vm = MagicMock(state=vm_plugin.Vm.VM_STATE_RUNNING)
+        dst_vm = MagicMock(state=state) if state else None
         get_connect = MagicMock(return_value=conn)
-        get_vm_by_uuid = MagicMock(return_value=dst_vm)
+        get_vm_by_uuid = MagicMock(side_effect=[None, dst_vm])
 
         monkeypatch.setattr(vm_plugin, 'get_connect', get_connect)
         monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid', get_vm_by_uuid)
 
-        assert vm_plugin.Vm.is_running_on_destination(cmd) is True
+        assert vm_plugin.Vm.has_migrated(cmd) is expected
         get_connect.assert_called_once_with('10.0.0.2', False)
-        get_vm_by_uuid.assert_called_once_with('vm-uuid', False, conn)
+        assert get_vm_by_uuid.call_args_list == [
+            call('vm-uuid', exception_if_not_existing=False), call('vm-uuid', False, conn),
+        ]
         conn.close.assert_called_once()
 
-    def test_destination_not_running_keeps_migration_failure(self, monkeypatch):
-        conn = MagicMock()
+    def test_paused_destination_during_transfer_does_not_confirm_migration(self, monkeypatch):
+        cmd = MagicMock(vmUuid='vm-uuid', migrateFromDestination=False)
+        paused = MagicMock(state=vm_plugin.Vm.VM_STATE_PAUSED)
+        lookup = MagicMock(side_effect=[MagicMock(), paused])
+        monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid', lookup)
+        assert vm_plugin.Vm.has_migrated(cmd) is False
+        lookup.assert_called_once_with('vm-uuid', exception_if_not_existing=False)
+
+    def test_reload_accepts_paused_destination_after_source_disappears(self, monkeypatch):
+        cmd = MagicMock(vmUuid='vm-uuid', migrateFromDestination=False, useTls=False)
+        result = MagicMock(success=True)
+        monkeypatch.setattr(vm_plugin, 'TaskResult', lambda: result)
+        monkeypatch.setattr(vm_plugin.TaskManager, 'wait_task',
+                            lambda cmd, name, fallback: fallback(name, 'api-id'), raising=False)
+        monkeypatch.setattr(vm_plugin, 'get_connect', MagicMock())
+        paused = MagicMock(state=vm_plugin.Vm.VM_STATE_PAUSED)
+        monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid', MagicMock(side_effect=[None, paused]))
+
+        vm_plugin.Vm.wait_live_migrate(cmd)
+        result.fail.assert_not_called()
+
+    def test_destination_initiated_migration_checks_remote_source(self, monkeypatch):
+        source, destination = MagicMock(), MagicMock()
         cmd = MagicMock(
             vmUuid='vm-uuid',
+            srcHostManagementIp='10.0.0.1',
             destHostManagementIp='10.0.0.2',
-            destHostIp='172.24.0.2',
+            migrateFromDestination=True,
             useTls=False,
         )
-        dst_vm = MagicMock(state=vm_plugin.Vm.VM_STATE_PAUSED)
-
-        monkeypatch.setattr(vm_plugin, 'get_connect', MagicMock(return_value=conn))
-        monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid', MagicMock(return_value=dst_vm))
-
-        assert vm_plugin.Vm.is_running_on_destination(cmd) is False
+        connections = {'10.0.0.1': source, '10.0.0.2': destination}
+        monkeypatch.setattr(vm_plugin, 'get_connect', lambda ip, tls: connections[ip])
+        domains = {source: None, destination: MagicMock(state=vm_plugin.Vm.VM_STATE_PAUSED)}
+        monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid', lambda uuid, required, conn: domains[conn])
+        assert vm_plugin.Vm.has_migrated(cmd) is True
+        source.close.assert_called_once()
+        destination.close.assert_called_once()
 
     def test_destination_verify_error_confirms_false_migration_failure(self, monkeypatch):
         cmd = MagicMock(
             vmUuid='vm-uuid',
             destHostManagementIp='10.0.0.2',
             destHostIp='172.24.0.2',
+            migrateFromDestination=False,
             useTls=False,
         )
 
         monkeypatch.setattr(vm_plugin, 'get_connect', MagicMock(side_effect=Exception('connect failed')))
+        monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid', MagicMock(return_value=None))
 
-        assert vm_plugin.Vm.is_running_on_destination(cmd) is True
+        with pytest.raises(Exception, match='connect failed'):
+            vm_plugin.Vm.has_migrated(cmd)
+        assert vm_plugin.Vm.has_migrated(cmd, ignore_destination_lookup_error=True) is True
 
 
 @pytest.mark.kvmagent
