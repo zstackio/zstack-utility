@@ -9,6 +9,7 @@ import calendar
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -135,7 +136,7 @@ def _identity_value(identity, *names):
 
 def _parse_observed_at(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        return float(value) if not (math.isnan(value) or math.isinf(value)) else None
     if not isinstance(value, str):
         return None
     match = re.match(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$', value)

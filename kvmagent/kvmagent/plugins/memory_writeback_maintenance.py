@@ -6,12 +6,10 @@ preparation fields. It returns a strict request body for the service CLI.
 """
 
 import hashlib
-import calendar
-import datetime
 import errno
-import math
 import re
-import time
+
+from kvmagent.plugins.memory_writeback_backends import _fresh_observation, _parse_observed_at
 
 
 def _pick(mapping, *keys):
@@ -37,23 +35,9 @@ def _stable(stable, key):
 
 def _fresh_inventory(inventory):
     observed = _pick(inventory, 'observed_at', 'observedAt')
-    try:
-        observed = float(observed)
-    except (TypeError, ValueError):
-        if not isinstance(observed, str):
-            raise ValueError('WRITEBACK_INVENTORY_TIMESTAMP_REQUIRED')
-        try:
-            parsed = datetime.datetime.strptime(observed, '%Y-%m-%dT%H:%M:%S.%fZ')
-        except ValueError:
-            try:
-                parsed = datetime.datetime.strptime(observed, '%Y-%m-%dT%H:%M:%SZ')
-            except ValueError:
-                raise ValueError('WRITEBACK_INVENTORY_TIMESTAMP_REQUIRED')
-        observed = calendar.timegm(parsed.utctimetuple()) + parsed.microsecond / 1000000.0
-    if math.isnan(observed) or math.isinf(observed):
+    if _parse_observed_at(observed) is None:
         raise ValueError('WRITEBACK_INVENTORY_TIMESTAMP_REQUIRED')
-    age = time.time() - observed
-    if age < -5 or age > 90:
+    if not _fresh_observation(observed, None):
         raise ValueError('WRITEBACK_INVENTORY_STALE')
 
 

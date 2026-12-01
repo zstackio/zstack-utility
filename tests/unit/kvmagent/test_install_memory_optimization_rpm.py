@@ -46,3 +46,12 @@ def test_a_failed_write_leaves_no_temporary_file_and_keeps_the_last_record(insta
         installer._write_recovery(str(root), {'sha256': 'c' * 64}, {'pid': 2}, 'd' * 64)
     assert record(root).read_text() == before
     assert [path.name for path in record(root).parent.iterdir()] == [record(root).name]
+
+
+def test_the_recovery_record_reads_back_with_the_old_controller_identity(installer, root):
+    controller = {'pid': 4242, 'startTime': '123456789', 'sha256': 'c' * 64}
+    written = installer._write_recovery(str(root), {'sha256': 'a' * 64}, controller, 'b' * 64)
+    assert installer._read_recovery(str(root), {'sha256': 'a' * 64}) == written
+    assert written['previousController'] == controller
+    with pytest.raises(installer.InstallError, match='UPGRADE_RECOVERY_TARGET_MISMATCH'):
+        installer._read_recovery(str(root), {'sha256': 'd' * 64})
