@@ -1938,3 +1938,35 @@ def test_a_host_with_writeback_still_lists_its_disks(host, monkeypatch):
     monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {'hostUuid': host_uuid, 'status': 'AVAILABLE'})
     result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({'hostUuid': HOST})}))
     assert result['state'] == {'hostUuid': HOST, 'status': 'AVAILABLE'}
+
+
+@pytest.mark.parametrize('executor,receipt_request,generation,refused', [
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, True),
+    (('running', None), 'backend-4-0123456789abcdef', 5, False),
+    (('exited', 1), 'backend-5-0123456789abcdef', 5, False),
+    (('exited', 1), 'backend-4-0123456789abcdef', None, False),
+    (('exited', 0), 'backend-4-0123456789abcdef', 5, False),
+])
+def test_query_reports_an_interrupted_preparation_refused_before_change(host, monkeypatch, executor,
+                                                                       receipt_request, generation, refused):
+    plugin, _, world = host
+    unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
+    world['executors'][unit] = executor
+    os.makedirs(os.path.join(plugin.operation_dir, 'executors'))
+    with open(os.path.join(plugin.operation_dir, 'executors', '%s.stderr' % unit), 'w') as stream:
+        json.dump({'error': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED: leftover pool evidence'}, stream)
+    receipt = {'request_id': receipt_request, 'stage': 'APPLIED', 'host_boot_id': 'boot'}
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'hostUuid': host_uuid, 'bootId': 'boot', 'status': 'AVAILABLE', 'maintenance': dict(receipt)})
+    command = {'hostUuid': HOST, 'operationUuid': OPERATION}
+    if generation is not None:
+        command['generation'] = generation
+
+    result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+
+    assert result['status'] == 'Succeeded' and result['state']['hostUuid'] == HOST
+    expected = {'request_id': 'backend-5-0123456789abcdef', 'stage': 'FAILED_BEFORE_CHANGE',
+                'reason': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED', 'host_boot_id': 'boot'}
+    assert result['state']['maintenance'] == (expected if refused else receipt)
+    # Read-only: the exited unit is neither reset nor started again.
+    assert world['executors'][unit] == executor and world['started'] == []
