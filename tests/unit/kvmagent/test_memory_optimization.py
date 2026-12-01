@@ -38,6 +38,8 @@ class FakeService(object):
         self.hold_error = None
         self.activated = set()
         self.pool_reason = 'NO_QUALIFIED_MANAGED_POOL: VM_INVENTORY_EMPTY'
+        self.backend_resource = {}
+        self.backend_view = {'claimed': True}
 
     def __call__(self, action, payload):
         self.calls.append((action, dict(payload)))
@@ -45,7 +47,7 @@ class FakeService(object):
             return {'host_zram': {'pool_generation': self.pool, 'reason': None if self.pool else self.pool_reason},
                     'mode': 'reclaim',
                     'lifecycle': {'paused': self.paused}, 'maintenance_blocks_activation': self.maintenance,
-                    'pending_operations': None, 'backend_resource': {}}
+                    'pending_operations': None, 'backend_resource': dict(self.backend_resource)}
         if action == 'host-cpu-state':
             return {'efficiency_enabled': self.efficiency, 'idle_cpu_threshold_percent': 5,
                     'idle_duration_seconds': 60}
@@ -94,7 +96,9 @@ class FakeService(object):
             return self.receipts[kind]
         if action == 'migration-hold' and self.hold_error:
             return {'_http_status': 409, 'error': self.hold_error}
-        if action in ('vm-policy', 'migration-hold', 'accounting', 'backend-view'):
+        if action == 'backend-view':
+            return dict(self.backend_view)
+        if action in ('vm-policy', 'migration-hold', 'accounting'):
             return {'claimed': True}
         raise AssertionError('unexpected service call %s' % action)
 
@@ -1226,6 +1230,34 @@ def test_an_active_backend_is_exempt_only_for_its_own_zram_holder(own, parent, r
     assert backends._held_only_by_zram(Filesystem(), '/sys/block/vdb/vdb1', row_type) is exempt
 
 
+@pytest.mark.parametrize('parent, exempt', [([], True), (['dm-0'], False), (None, False)])
+def test_a_drained_backend_partition_is_exempt_only_while_its_disk_has_no_holder(host, monkeypatch, parent, exempt):
+    plugin, service, world = host
+    world.update({'unit': 'inactive', 'drained': {'state': MemoryOptimizationPlugin.DRAINED, 'pool_generation': POOL}})
+    # The drained pool's ZRAM device still holds its backend partition; a mapping over the whole disk
+    # is listed under the disk.
+    entries = {'/sys/devices/virtio/block/vdb/vdb1/holders': ['zram0'], '/sys/devices/virtio/block/vdb/holders': parent}
+    listdir, exists = os.listdir, os.path.exists
+
+    def sysfs_listdir(path):
+        if path not in entries:
+            return listdir(path)
+        if entries[path] is None:
+            raise OSError(errno.EACCES, 'denied', path)
+        return list(entries[path])
+    monkeypatch.setattr(module.os, 'listdir', sysfs_listdir)
+    monkeypatch.setattr(module.os.path, 'exists',
+                        lambda path: path == '/sys/devices/virtio/block/vdb/vdb1/partition' or exists(path))
+    monkeypatch.setattr(plugin, '_previous_backend_device', lambda: '/dev/vdb1')
+    monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: {
+        'candidates': [{'device': '/dev/vdb1', 'state': 'INELIGIBLE', 'reasons': ['ACTIVE_BLOCK_HOLDERS'],
+                        'stableIdentity': {'sysfsPath': '/sys/devices/virtio/block/vdb/vdb1'}}]})
+    inventory = plugin._writeback_inventory(HOST)
+    assert inventory['candidates'][0]['reasons'] == (['NEEDS_OFFLINE_PREPARATION'] if exempt
+                                                     else ['ACTIVE_BLOCK_HOLDERS'])
+    assert inventory['canPrepare'] is exempt, inventory['preparationReasons']
+
+
 def test_the_active_backend_disk_is_recorded_by_its_persistent_identity(host, monkeypatch):
     plugin, service, world = host
     monkeypatch.setattr(plugin, '_previous_backend_device', lambda: '/dev/vdb')
@@ -1353,9 +1385,18 @@ def test_a_failed_same_operation_executor_is_reported_before_unknown_capability(
 
     def executor_state(unit_name):
         executor_reads.append(unit_name)
-        return ('exited', 1) if len(executor_reads) == 1 else ('absent', None)
+        return world['executors'].get(unit_name, ('absent', None))
 
     monkeypatch.setattr(plugin, '_executor_state', executor_state)
+    refused_path = os.path.join(plugin.operation_dir, 'executors', unit + '.refused')
+    recorded_when_cleared = []
+    run = plugin._bounded_command_output
+
+    def command_output(argv, timeout):
+        if argv[:2] == ['systemctl', 'reset-failed']:
+            recorded_when_cleared.append(os.path.exists(refused_path))
+        return run(argv, timeout)
+    monkeypatch.setattr(plugin, '_bounded_command_output', staticmethod(command_output))
     monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {
         'supported': True, 'ksm': True, 'zram': False, 'writeback': False,
         'zramReasonCode': 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN', 'service': False,
@@ -1374,9 +1415,19 @@ def test_a_failed_same_operation_executor_is_reported_before_unknown_capability(
     result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
 
     assert result['status'] == 'Failed' and result['reasonCode'] == 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED', result
-    assert executor_reads == [unit]
-    assert unit not in world['executors']
+    # Read once to find the failed executor, and once more before its failure is recorded.
+    assert executor_reads == [unit, unit]
+    # The failed unit shows the failure until the record does, so it is cleared only after that.
+    assert recorded_when_cleared == [True] and unit not in world['executors']
     assert world['started'] == []
+    # The answer was recorded before it was given: with the unit cleared, a delayed copy of the request
+    # gets the same answer and never reaches the inventory or a new executor.
+    with open(refused_path) as stream:
+        assert json.load(stream) == {'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
+                                     'reason': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED', 'host_boot_id': 'boot'}
+    late = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+    assert (late['status'], late['reasonCode']) == ('Failed', 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED')
+    assert 'state' not in late and world['started'] == []
 
 
 def test_unknown_stopped_service_does_not_hide_candidates_or_an_applied_retry(host, monkeypatch):
@@ -1588,6 +1639,15 @@ def applied_backend_receipt(request_id, **changes):
     return receipt
 
 
+def prepare(plugin, **changes):
+    """Send the preparation request that applied_backend_receipt('backend-20-' + OPERATION[:16]) is the receipt of."""
+    command = {'hostUuid': HOST, 'action': 'prepare', 'generation': 20, 'candidateId': 'candidate:' + 'd' * 64,
+               'operationUuid': OPERATION, 'expectedHostBootId': 'boot', 'expectedPoolGeneration': POOL,
+               'backendCapacityBytes': 1 << 30, 'resetConfirmed': True}
+    command.update(changes)
+    return json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+
+
 @pytest.mark.parametrize('changes, request_changes', [
     ({'host_boot_id': 'earlier-boot'}, {}),
     ({'target_identity': {'canonical_device': '/dev/vdb', 'capacity_bytes': 2 << 30}}, {}),
@@ -1650,22 +1710,330 @@ def test_a_preparation_without_its_operation_is_refused(host):
     assert world['started'] == []
 
 
-@pytest.mark.parametrize('candidates', [[], [{'device': '/dev/vdb', 'state': 'DISCONNECTED'}],
-                                        # The same disk prepared again by another maintenance is another resource.
-                                        [{'device': '/dev/vdb', 'state': 'PREPARED', 'resourceUuid': 'e' * 32}]])
-def test_an_applied_preparation_whose_disk_is_no_longer_the_backend_fails(host, monkeypatch, candidates):
+@pytest.mark.parametrize('candidates, status, reason', [
+    # The same disk prepared again by another maintenance is another resource.
+    ([{'device': '/dev/vdb', 'state': 'PREPARED', 'resourceUuid': 'e' * 32}], 'Failed', 'BACKEND_NOT_CURRENT'),
+    # The backend the service has ready is on another disk.
+    ([{'device': '/dev/vdc', 'state': 'ACTIVE', 'resourceUuid': 'f' * 32}], 'Failed', 'BACKEND_NOT_CURRENT'),
+    # The service reports the request's resource, but this Agent's probe did not confirm its disk.
+    ([{'device': '/dev/vdb', 'state': 'IDENTITY_MISMATCH'},
+      {'device': '/dev/vdb', 'state': 'DISCONNECTED', 'resourceUuid': 'f' * 32}], 'Converging',
+     'BACKEND_SERVICE_READBACK_PENDING'),
+    # The service was not read, so its backend is unknown: the disk is listed as blank, or not at all.
+    ([{'device': '/dev/vdb', 'state': 'NEEDS_OFFLINE_PREPARATION'}], 'Converging', 'BACKEND_SERVICE_READBACK_PENDING'),
+    ([], 'Converging', 'BACKEND_SERVICE_READBACK_PENDING')])
+def test_an_applied_preparation_fails_only_once_another_backend_is_seen_ready(host, monkeypatch, candidates,
+                                                                            status, reason):
     plugin, service, world = host
     request_id = 'backend-20-' + OPERATION[:16]
     service.receipts['backend'] = applied_backend_receipt(request_id)
     monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {'candidates': candidates})
-    command = {'hostUuid': HOST, 'action': 'prepare', 'generation': 20, 'candidateId': 'candidate:' + 'd' * 64,
-               'operationUuid': OPERATION,
-               'expectedHostBootId': 'boot', 'expectedPoolGeneration': POOL, 'backendCapacityBytes': 1 << 30,
-               'resetConfirmed': True}
-    # The earlier success does not hold once its disk is gone or no longer prepared.
-    result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
-    assert result['status'] == 'Failed' and result['reasonCode'] == 'BACKEND_NOT_CURRENT', result
+    # The earlier success does not hold once the ready backend is another resource or disk; while its own
+    # is only not seen ready, the disk the request changed is not answered as a failure.
+    result = prepare(plugin)
+    assert (result['status'], result['reasonCode']) == (status, reason), result
     assert world['started'] == []
+    assert not os.path.exists(os.path.join(plugin.operation_dir, 'executors'))
+
+
+@pytest.mark.parametrize('fault', ['signature-probe-timeout', 'by-id-link-missing', 'holders-unreadable',
+                                   'mounts-unreadable'])
+def test_an_applied_preparation_waits_out_a_probe_of_its_disk_that_did_not_complete(host, monkeypatch, fault):
+    plugin, service, world = host
+    service.receipts['backend'] = applied_backend_receipt('backend-20-' + OPERATION[:16])
+    # The service reads the backend the request prepared, as after a successful finalize.
+    service.backend_resource = {'resource_uuid': 'f' * 32, 'state': 'PREPARED', 'active': False,
+                                'fingerprint': '0' * 64, 'capacity_bytes': 1 << 30,
+                                'observed_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+    service.backend_view = {'claimed': True, 'identity_qualified': True, 'ownership_generation': 'f' * 32,
+                            'configured': {'device': '/dev/vdb'}, 'effective': {'identity': {
+                                'boot_id': 'boot', 'device': '/dev/vdb', 'rdev': 64784, 'node_inode': 501,
+                                'sys_inode': 9001, 'capacity_bytes': 1 << 30}}}
+    sysfs = '/sys/devices/pci0000:00/0000:00:05.0/virtio2/block/vdb'
+    lsblk = {'blockdevices': [{'name': '/dev/vdb', 'kname': 'vdb', 'type': 'disk', 'size': 1 << 30,
+                               'maj:min': '252:16', 'serial': 'disk-a', 'tran': 'virtio'}]}
+    links = {'/dev/disk/by-id/virtio-disk-a': '/dev/vdb', '/sys/dev/block/252:16': sysfs}
+    entries = {'/dev/disk/by-id': ['virtio-disk-a'], sysfs + '/holders': [], sysfs + '/slaves': []}
+    faults = [fault]
+
+    def runner(argv, timeout=5):
+        if argv[0] == 'lsblk':
+            return {'returncode': 0, 'stdout': json.dumps(lsblk), 'stderr': ''}
+        if argv[0] == 'blkid' and 'signature-probe-timeout' in faults:
+            return {'returncode': 127, 'stdout': '', 'stderr': 'timed out after 5 seconds'}
+        return {'returncode': 2, 'stdout': '', 'stderr': ''}
+
+    class Filesystem(object):
+        def read(self, path):
+            if path == '/proc/sys/kernel/random/boot_id':
+                return 'boot'
+            if path in ('/proc/self/mountinfo', '/proc/swaps'):
+                if 'mounts-unreadable' in faults:
+                    raise IOError(errno.EIO, path)
+                return 'Filename Type Size Used Priority\n' if path.endswith('swaps') else ''
+            raise IOError(errno.ENOENT, path)
+
+        def exists(self, path):
+            return False
+
+        def listdir(self, path):
+            if path == '/dev/disk/by-id' and 'by-id-link-missing' in faults:
+                return []
+            if path == sysfs + '/holders' and 'holders-unreadable' in faults:
+                raise OSError(errno.EIO, path)
+            if path in entries:
+                return list(entries[path])
+            raise OSError(errno.ENOENT, path)
+
+        def realpath(self, path):
+            return links.get(path, path)
+
+        def stat(self, path):
+            if path == '/dev/vdb':
+                return SimpleNamespace(st_rdev=64784, st_ino=501)
+            if path == sysfs:
+                return SimpleNamespace(st_ino=9001)
+            raise OSError(errno.ENOENT, path)
+
+        lstat = stat
+    probe = backends.probe_writeback_backends
+    monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: probe(
+        host_uuid, backend, config, runner=runner, filesystem=Filesystem()))
+
+    waiting = prepare(plugin)
+    # The service still has the request's backend; only this Agent's own look at the disk failed this once.
+    assert (waiting['status'], waiting['reasonCode']) == ('Converging', 'BACKEND_SERVICE_READBACK_PENDING'), waiting
+    assert not os.path.exists(os.path.join(plugin.operation_dir, 'executors'))
+    del faults[:]
+    done = prepare(plugin)
+    assert done['status'] == 'Succeeded' and done['state']['maintenance']['backend_resource_uuid'] == 'f' * 32, done
+
+
+def test_an_applied_preparation_of_an_earlier_boot_no_longer_holds_its_disk(host, monkeypatch):
+    plugin, service, world = host
+    service.receipts['backend'] = applied_backend_receipt('backend-20-' + OPERATION[:16], host_boot_id='earlier-boot')
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: pytest.fail(
+        'a reboot ends the claim whatever the disks show'))
+    # The management node resends the request it made before the Host rebooted.
+    result = prepare(plugin, expectedHostBootId='earlier-boot')
+    assert (result['status'], result['reasonCode']) == ('Failed', 'BACKEND_NOT_CURRENT'), result
+
+
+def test_a_preparation_made_without_a_pool_completes_on_a_receipt_without_a_pool_generation(host, monkeypatch):
+    plugin, service, world = host
+    # The service records a pool generation only for a preparation that released a pool.
+    receipt = applied_backend_receipt('backend-20-' + OPERATION[:16])
+    del receipt['pool_generation']
+    service.receipts['backend'] = receipt
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'candidates': [{'device': '/dev/vdb', 'state': 'PREPARED', 'resourceUuid': 'f' * 32}]})
+    result = prepare(plugin, expectedPoolGeneration='none')
+    assert result['status'] == 'Succeeded' and result['state']['maintenance'] == receipt, result
+    assert prepare(plugin)['reasonCode'] == 'BACKEND_MAINTENANCE_REQUEST_CONFLICT'
+
+
+def awaiting_readback(service, request_id, stage='AWAITING_SERVICE_READBACK'):
+    """The executor of a preparation exited successfully; the service, once started, reports its backend."""
+    service.receipts['backend'] = applied_backend_receipt(request_id, stage=stage)
+    service.backend_resource = {'resource_uuid': 'f' * 32, 'state': 'PREPARED', 'active': False}
+    service.backend_view = {'claimed': True, 'identity_qualified': True, 'ownership_generation': 'f' * 32}
+
+
+@pytest.mark.parametrize('fault, reason', [('start', 'MEMORY_SERVICE_START_FAILED'),
+                                           ('readback', 'BACKEND_MAINTENANCE_FAILED'),
+                                           ('finalize-reply', 'BACKEND_MAINTENANCE_FAILED')])
+def test_a_finalize_step_that_fails_after_the_disk_changed_is_tried_again(host, monkeypatch, fault, reason):
+    plugin, service, world = host
+    request_id = 'backend-20-' + OPERATION[:16]
+    world['unit'] = 'inactive' if fault == 'start' else 'active'
+    world['executors']['zstack-memory-backend-' + request_id] = ('exited', 0)
+    awaiting_readback(service, request_id)
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'candidates': [{'device': '/dev/vdb', 'state': 'PREPARED', 'resourceUuid': 'f' * 32}]})
+    healthy = plugin._bounded_command_output
+    faulty = [True]
+
+    def flaky_service(action, payload):
+        if faulty[0] and fault == 'readback' and action == 'backend-view':
+            raise IOError('connection reset')
+        result = service(action, payload)
+        if faulty[0] and fault == 'finalize-reply' and action == 'backend-maintenance-finalize':
+            # The service finalized, but its answer did not arrive.
+            raise IOError('timed out')
+        return result
+    plugin.service_call = flaky_service
+    if fault == 'start':
+        monkeypatch.setattr(plugin, '_bounded_command_output', staticmethod(lambda argv, timeout: ''))
+
+    failed = prepare(plugin)
+    # The executor reset and claimed the disk; a step after it is not the request's failure.
+    assert (failed['status'], failed['reasonCode']) == ('Converging', reason), failed
+    assert not os.path.exists(os.path.join(plugin.operation_dir, 'executors'))
+    faulty[0] = False
+    monkeypatch.setattr(plugin, '_bounded_command_output', healthy)
+    done = prepare(plugin)
+    assert done['status'] == 'Succeeded' and done['state']['maintenance']['stage'] == 'APPLIED', done
+    assert world['unit'] == 'active' and world['started'] == []
+
+
+@pytest.mark.parametrize('executor, status, reason', [
+    (('running', None), 'Converging', 'BACKEND_MAINTENANCE_RESET_VERIFIED'),
+    (('unknown', None), 'Converging', 'BACKEND_MAINTENANCE_RESET_VERIFIED'),
+    # The executor wrote its last stage while it exited.
+    ('finishing', 'Converging', 'BACKEND_MAINTENANCE_RESET_VERIFIED'),
+    (('exited', 1), 'Failed', 'BACKEND_MAINTENANCE_REQUIRES_REVIEW'),
+    (None, 'Failed', 'BACKEND_MAINTENANCE_REQUIRES_REVIEW')])
+def test_a_preparation_its_executor_abandoned_is_reported_not_awaited(host, monkeypatch, executor, status, reason):
+    plugin, service, world = host
+    request_id = 'backend-20-' + OPERATION[:16]
+    unit = 'zstack-memory-backend-' + request_id
+    world['unit'] = 'inactive'
+    service.receipts['backend'] = applied_backend_receipt(request_id, stage='RESET_VERIFIED')
+    if executor == 'finishing':
+        def finishing(unit_name):
+            service.receipts['backend']['stage'] = 'AWAITING_SERVICE_READBACK'
+            return 'exited', 0
+        monkeypatch.setattr(plugin, '_executor_state', finishing)
+    elif executor:
+        world['executors'][unit] = executor
+    result = prepare(plugin)
+    assert (result['status'], result['reasonCode']) == (status, reason), result
+    if status == 'Failed':
+        # Answered with the receipt that shows the disk was changed; that receipt also keeps the request
+        # from running again, so no refusal is recorded.
+        assert result['state']['maintenance']['stage'] == 'RESET_VERIFIED'
+        assert not os.path.exists(os.path.join(plugin.operation_dir, 'executors'))
+        applied = apply(plugin, 21, desired())
+        assert (applied['status'], applied['reasonCode']) == (status, reason), applied
+    assert world['started'] == [] and world['unit'] == 'inactive'
+
+
+@pytest.mark.parametrize('executor, status, reason', [
+    (('running', None), 'Converging', 'POOL_MAINTENANCE_RESET_ISSUED'),
+    (('exited', 1), 'Failed', 'POOL_MAINTENANCE_REQUIRES_REVIEW'),
+    (None, 'Failed', 'POOL_MAINTENANCE_REQUIRES_REVIEW')])
+def test_a_pool_preparation_its_executor_abandoned_is_reported_not_awaited(host, executor, status, reason):
+    plugin, service, world = host
+    world['unit'] = 'inactive'
+    # The pool executor's unit is named by the generation of its request.
+    service.receipts['pool'] = {'stage': 'RESET_ISSUED', 'request_id': 'pool-7-' + POOL[:16], 'host_boot_id': 'boot'}
+    if executor:
+        world['executors']['zstack-memory-zram-pool-7'] = executor
+    result = apply(plugin, 8, desired())
+    assert (result['status'], result['reasonCode']) == (status, reason), result
+    assert world['started'] == [] and world['unit'] == 'inactive'
+
+
+def test_a_preparation_answered_as_failed_never_starts_on_a_delayed_copy(host, monkeypatch):
+    plugin, service, world = host
+    world['unit'] = 'inactive'
+    inventory = {'canPrepare': False, 'preparationReasons': ['MEMORY_SERVICE_NOT_STOPPED'], 'poolGeneration': POOL,
+                 'candidates': [{'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',
+                                 'state': 'NEEDS_OFFLINE_PREPARATION'}]}
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: dict(inventory, hostUuid=host_uuid,
+                                                                             bootId='boot'))
+    monkeypatch.setattr(module, 'build_backend_maintenance_request',
+                        lambda inventory, preparation: {'request_id': preparation['requestId']})
+    refused = prepare(plugin)
+    assert (refused['status'], refused['reasonCode']) == ('Failed', 'MEMORY_SERVICE_NOT_STOPPED'), refused
+    # The management node ended the task on that answer; a delayed copy of the request finds the Host ready.
+    inventory.update(canPrepare=True, preparationReasons=[])
+    late = prepare(plugin)
+    assert (late['status'], late['reasonCode']) == ('Failed', 'MEMORY_SERVICE_NOT_STOPPED'), late
+    assert world['started'] == []
+    # A management node that lost the answer reads the same one.
+    query = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({
+        'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 20})}))
+    assert query['state']['maintenance'] == {'request_id': 'backend-20-' + OPERATION[:16], 'host_boot_id': 'boot',
+                                             'stage': 'FAILED_BEFORE_CHANGE', 'reason': 'MEMORY_SERVICE_NOT_STOPPED'}
+    # The next preparation is another request.
+    following = prepare(plugin, operationUuid='f' * 32)
+    assert (following['status'], following['reasonCode']) == ('Converging', 'BACKEND_PREPARING'), following
+    assert world['started'][0][0] == 'zstack-memory-backend-backend-20-' + 'f' * 16
+
+
+@pytest.mark.parametrize('evidence', ['request-directory', 'undecodable-receipt'])
+def test_an_executor_that_may_have_failed_past_its_checks_is_answered_with_the_record_that_shows_it(
+        host, monkeypatch, tmp_path, evidence):
+    plugin, service, world = host
+    request_id = 'backend-20-' + OPERATION[:16]
+    unit = 'zstack-memory-backend-' + request_id
+    world['unit'] = 'inactive'
+    world['executors'][unit] = ('exited', 1)
+    service.receipts['backend'] = applied_backend_receipt('backend-2-older-generation')
+    if evidence == 'request-directory':
+        # The executor created its request directory and failed before it wrote a receipt of its own.
+        os.makedirs(str(tmp_path / 'service-state' / 'backend-maintenance' / request_id))
+    else:
+        # What the executor printed cannot be read, so nothing proves that it changed nothing.
+        os.makedirs(os.path.join(plugin.operation_dir, 'executors'))
+        with open(os.path.join(plugin.operation_dir, 'executors', unit + '.receipt'), 'wb') as stream:
+            stream.write(b'\xff\xfe{"request_id": 1')
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'hostUuid': host_uuid, 'bootId': 'boot', 'maintenance': plugin._receipt('backend')})
+    record = {'request_id': request_id, 'stage': 'FAILED_REQUIRES_REVIEW', 'reason': 'BACKEND_MAINTENANCE_FAILED',
+              'host_boot_id': 'boot'}
+    for _ in range(2):
+        # The second request finds the failed unit cleared and is answered from the record alone.
+        failed = prepare(plugin)
+        assert (failed['status'], failed['reasonCode']) == ('Failed', 'BACKEND_MAINTENANCE_FAILED'), failed
+        assert failed['state'] == {'maintenance': record}
+        assert unit not in world['executors'] and world['started'] == []
+    query = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({
+        'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 20})}))
+    assert query['state']['maintenance'] == record
+
+
+@pytest.mark.parametrize('obstacle', ['executor-running', 'executor-not-started', 'record-unwritable',
+                                      'lock-unopenable'])
+def test_a_failure_that_is_not_final_or_cannot_be_recorded_is_tried_again(host, monkeypatch, obstacle):
+    plugin, service, world = host
+    request_id = 'backend-20-' + OPERATION[:16]
+    reason = 'BACKEND_MAINTENANCE_FAILED'
+    if obstacle == 'lock-unopenable':
+        def host_lock(wait_seconds=None):
+            raise IOError(errno.EMFILE, 'too many open files', 'lock')
+        monkeypatch.setattr(plugin, '_host_lock', host_lock)
+    elif obstacle == 'executor-not-started':
+        # systemd has the unit but has not started its process: it reports no failure and no result.
+        world['unit'] = 'inactive'
+        world['executors']['zstack-memory-backend-' + request_id] = ('exited', 0)
+    elif obstacle == 'executor-running':
+        world['executors']['zstack-memory-backend-' + request_id] = ('running', None)
+
+        def unreadable():
+            raise IOError(errno.EIO, 'input/output error')
+        monkeypatch.setattr(plugin, '_finish_recorded_maintenance', unreadable)
+    else:
+        monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+            'canPrepare': False, 'preparationReasons': ['MEMORY_SERVICE_NOT_STOPPED'], 'candidates': []})
+
+        def full(path, data, mode=0o600):
+            raise IOError(errno.ENOSPC, 'no space left on device', path)
+        monkeypatch.setattr(plugin, '_atomic_write', staticmethod(full))
+        reason = 'MEMORY_SERVICE_NOT_STOPPED'
+    logger = Mock()
+    monkeypatch.setattr(module, 'logger', logger)
+    result = prepare(plugin)
+    # Failed is answered only for a request that is over and recorded as such, decided under the host lock.
+    assert (result['status'], result['reasonCode']) == ('Converging', reason), result
+    assert world['started'] == []
+    assert not os.path.exists(os.path.join(plugin.operation_dir, 'executors', 'zstack-memory-backend-%s.refused'
+                                           % request_id))
+    message = (logger.warn if obstacle.startswith('executor') else logger.error).call_args[0][0]
+    assert obstacle == 'lock-unopenable' or (HOST in message and request_id in message)
+
+
+def test_a_restarted_agent_that_does_not_know_its_host_yet_neither_refuses_nor_runs_a_preparation(host):
+    plugin, service, world = host
+    # The executor of the request may be at work; the Agent's Host is set by the management node's reconnect.
+    plugin.host_uuid = None
+    unknown = prepare(plugin)
+    assert (unknown['status'], unknown['reasonCode']) == ('Converging', 'HOST_IDENTITY_UNKNOWN'), unknown
+    plugin.host_uuid = '2' * 32
+    other = prepare(plugin)
+    assert (other['status'], other['reasonCode']) == ('Failed', 'HOST_IDENTITY_UNKNOWN'), other
+    assert world['started'] == [] and service.actions() == []
 
 
 def test_a_host_without_a_pool_stops_its_service_to_prepare_a_backend(host, monkeypatch):
@@ -2098,28 +2466,29 @@ def test_a_host_with_writeback_still_lists_its_disks(host, monkeypatch):
     assert result['state'] == {'hostUuid': HOST, 'status': 'AVAILABLE'}
 
 
-@pytest.mark.parametrize('executor,receipt_request,generation,evidence,refused', [
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, None, True),
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'other-printed', True),
-    (('running', None), 'backend-4-0123456789abcdef', 5, None, False),
-    (('exited', 1), 'backend-5-0123456789abcdef', 5, None, False),
-    (('exited', 1), 'backend-4-0123456789abcdef', None, None, False),
-    (('exited', 0), 'backend-4-0123456789abcdef', 5, None, False),
-    # The global receipt was rewritten by a later request after this one got past its checks.
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'state', False),
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'printed', False),
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'unknown', False),
+@pytest.mark.parametrize('executor,receipt_request,generation,evidence,failed', [
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, None, 'FAILED_BEFORE_CHANGE'),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'other-printed', 'FAILED_BEFORE_CHANGE'),
+    (('running', None), 'backend-4-0123456789abcdef', 5, None, None),
+    (('exited', 1), 'backend-5-0123456789abcdef', 5, None, None),
+    (('exited', 1), 'backend-4-0123456789abcdef', None, None, None),
+    (('exited', 0), 'backend-4-0123456789abcdef', 5, None, None),
+    # It got past its checks and exited non-zero without a receipt left: it failed, with the disk to review.
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'state', 'FAILED_REQUIRES_REVIEW'),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'printed', 'FAILED_REQUIRES_REVIEW'),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'unknown', None),
     # The receipt changed after the inventory snapshot; the decision re-reads it under the host lock.
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'receipt-changed', False),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'receipt-changed', None),
     # A resent prepare for this request waits for the host lock.
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'in-flight', False),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'in-flight', None),
     # A printed receipt that cannot be read or parsed may be this request's.
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'unreadable', False),
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'corrupt', False),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'unreadable', None),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'corrupt', None),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'undecodable', None),
 ])
-def test_query_reports_an_interrupted_preparation_refused_before_change(host, monkeypatch, tmp_path, executor,
-                                                                       receipt_request, generation, evidence,
-                                                                       refused):
+def test_query_reports_how_an_interrupted_preparation_without_a_receipt_failed(host, monkeypatch, tmp_path, executor,
+                                                                              receipt_request, generation, evidence,
+                                                                              failed):
     plugin, _, world = host
     unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
     world['executors'][unit] = executor
@@ -2142,6 +2511,9 @@ def test_query_reports_an_interrupted_preparation_refused_before_change(host, mo
             json.dump({'request_id': printed[evidence], 'stage': 'ARCHIVED'}, stream)
         elif evidence == 'corrupt':
             stream.write('{"request_id": "backend-5-')
+    if evidence == 'undecodable':
+        with open(printed_path, 'wb') as stream:
+            stream.write(b'\xff\xfe{"request_id": "backend-5-0123456789abcdef"}')
     if evidence == 'unreadable':
         def guarded_open(path, *args):
             if path == printed_path:
@@ -2168,14 +2540,14 @@ def test_query_reports_an_interrupted_preparation_refused_before_change(host, mo
         result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
 
     assert result['status'] == 'Succeeded' and result['state']['hostUuid'] == HOST
-    expected = {'request_id': 'backend-5-0123456789abcdef', 'stage': 'FAILED_BEFORE_CHANGE',
+    expected = {'request_id': 'backend-5-0123456789abcdef', 'stage': failed,
                 'reason': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED', 'host_boot_id': 'boot'}
-    assert result['state']['maintenance'] == (expected if refused else receipt)
+    assert result['state']['maintenance'] == (expected if failed else receipt)
     # The answer is recorded before it is given, so a later prepare for this request is refused.
-    assert os.path.exists(os.path.join(executors, unit + '.refused')) is refused
+    assert os.path.exists(os.path.join(executors, unit + '.refused')) is bool(failed)
     # Read-only: the exited unit is neither reset nor started again.
     assert world['executors'][unit] == executor and world['started'] == []
-    if evidence in ('unreadable', 'corrupt'):
+    if evidence in ('unreadable', 'corrupt', 'undecodable'):
         message = logger.error.call_args[0][0]
         assert HOST in message and 'backend-5-0123456789abcdef' in message and printed_path in message
     elif evidence == 'unknown':
@@ -2187,27 +2559,44 @@ def test_query_reports_an_interrupted_preparation_refused_before_change(host, mo
         assert not logger.error.called
 
 
-@pytest.mark.parametrize('receipt_request,in_flight,evidence,not_started', [
-    ('backend-4-0123456789abcdef', False, None, True),
-    ('backend-4-0123456789abcdef', True, None, False),
-    ('backend-5-0123456789abcdef', False, None, False),
-    ('backend-4-0123456789abcdef', False, 'request', False),
-    ('backend-4-0123456789abcdef', False, 'state', False),
-    ('backend-4-0123456789abcdef', False, 'unknown', False),
-    ('backend-4-0123456789abcdef', False, 'unreadable', False),
-    ('backend-4-0123456789abcdef', False, 'lock', False),
+NOT_STARTED = ('FAILED_BEFORE_CHANGE', 'BACKEND_PREPARATION_NOT_STARTED')
+
+
+@pytest.mark.parametrize('receipt_request,in_flight,evidence,failed', [
+    ('backend-4-0123456789abcdef', False, None, NOT_STARTED),
+    ('backend-4-0123456789abcdef', True, None, None),
+    ('backend-5-0123456789abcdef', False, None, None),
+    # The Agent wrote the executor's request, but no executor got as far as its request directory:
+    # the launch failed, the Host rebooted first, or the executor was refused and its unit cleared.
+    ('backend-4-0123456789abcdef', False, 'request', NOT_STARTED),
+    ('backend-4-0123456789abcdef', False, 'refused-executor',
+     ('FAILED_BEFORE_CHANGE', 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED')),
+    # An executor got past its checks. Launched in an earlier boot it cannot go on; in this boot it may.
+    ('backend-4-0123456789abcdef', False, 'earlier-boot',
+     ('FAILED_REQUIRES_REVIEW', 'BACKEND_MAINTENANCE_BOOT_ID_MISMATCH')),
+    ('backend-4-0123456789abcdef', False, 'this-boot', None),
+    ('backend-4-0123456789abcdef', False, 'state', None),
+    ('backend-4-0123456789abcdef', False, 'unknown', None),
+    ('backend-4-0123456789abcdef', False, 'unreadable', None),
+    ('backend-4-0123456789abcdef', False, 'lock', None),
 ])
-def test_query_reports_a_preparation_this_host_never_started(host, monkeypatch, tmp_path, receipt_request,
-                                                             in_flight, evidence, not_started):
+def test_query_reports_how_a_preparation_without_an_executor_ended(host, monkeypatch, tmp_path, receipt_request,
+                                                                   in_flight, evidence, failed):
     plugin, _, world = host
     unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
     state_dir = str(tmp_path / 'state')
     monkeypatch.setattr(plugin, '_service_state_dir', lambda: None if evidence == 'unknown' else state_dir)
-    if evidence == 'request':
-        # A launch writes the executor's request before systemd-run; the unit may be gone after a reboot.
+    launched = {'request': 'boot', 'refused-executor': 'boot', 'earlier-boot': 'earlier-boot', 'this-boot': 'boot'}
+    if evidence in launched:
+        # A launch writes the executor's request, with the boot it is made for, before systemd-run.
         os.makedirs(os.path.join(plugin.operation_dir, 'executors'))
-        open(os.path.join(plugin.operation_dir, 'executors', unit + '.request'), 'w').close()
-    elif evidence == 'state':
+        with open(os.path.join(plugin.operation_dir, 'executors', unit + '.request'), 'w') as stream:
+            json.dump({'request_id': 'backend-5-0123456789abcdef', 'expected_host_boot_id': launched[evidence]},
+                      stream)
+    if evidence == 'refused-executor':
+        with open(os.path.join(plugin.operation_dir, 'executors', unit + '.stderr'), 'w') as stream:
+            json.dump({'error': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED: leftover pool evidence'}, stream)
+    if evidence in ('state', 'earlier-boot', 'this-boot'):
         os.makedirs(os.path.join(state_dir, 'backend-maintenance', 'backend-5-0123456789abcdef'))
     elif evidence == 'unreadable':
         # A path that cannot be checked is not proof that nothing was launched.
@@ -2236,12 +2625,11 @@ def test_query_reports_a_preparation_this_host_never_started(host, monkeypatch, 
     else:
         result = query()
 
-    expected = {'request_id': 'backend-5-0123456789abcdef', 'stage': 'FAILED_BEFORE_CHANGE',
-                'reason': 'BACKEND_PREPARATION_NOT_STARTED', 'host_boot_id': 'boot'}
     assert result['status'] == 'Succeeded'
-    assert result['state']['maintenance'] == (expected if not_started else receipt)
+    assert result['state']['maintenance'] == ({'request_id': 'backend-5-0123456789abcdef', 'stage': failed[0],
+                                               'reason': failed[1], 'host_boot_id': 'boot'} if failed else receipt)
     assert world['started'] == []
-    assert os.path.exists(os.path.join(plugin.operation_dir, 'executors', unit + '.refused')) is not_started
+    assert os.path.exists(os.path.join(plugin.operation_dir, 'executors', unit + '.refused')) is bool(failed)
     if evidence in ('lock', 'unreadable'):
         message = logger.error.call_args[0][0]
         assert HOST in message and 'backend-5-0123456789abcdef' in message
@@ -2304,3 +2692,108 @@ def test_an_unreadable_refusal_record_still_refuses_for_the_default_reason(host,
     reply = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(prepare)}))
     assert (reply['success'], reply['reasonCode']) == (False, 'BACKEND_PREPARATION_NOT_STARTED')
     assert world['started'] == []
+    # A query is answered as the prepare is, so the task this request belongs to ends.
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {'hostUuid': host_uuid, 'bootId': 'boot'})
+    query = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({
+        'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 5})}))
+    assert query['state']['maintenance'] == {'request_id': 'backend-5-0123456789abcdef', 'host_boot_id': 'boot',
+                                             'stage': 'FAILED_BEFORE_CHANGE',
+                                             'reason': 'BACKEND_PREPARATION_NOT_STARTED'}
+
+
+@pytest.mark.parametrize('stage, receipt_request, obstacle, finished', [
+    ('AWAITING_SERVICE_READBACK', 'backend-5-0123456789abcdef', None, True),
+    ('FINALIZING', 'backend-5-0123456789abcdef', None, True),
+    # A prepare for the request is on its way to do the same.
+    ('AWAITING_SERVICE_READBACK', 'backend-5-0123456789abcdef', 'in-flight', False),
+    ('AWAITING_SERVICE_READBACK', 'backend-5-0123456789abcdef', 'unstartable', False),
+    # Its executor is still at work.
+    ('RESET_VERIFIED', 'backend-5-0123456789abcdef', None, False),
+    # A preparation the query does not name, and one of an earlier boot, are not the query's to finish.
+    ('AWAITING_SERVICE_READBACK', 'backend-4-0123456789abcdef', None, False),
+    ('AWAITING_SERVICE_READBACK', 'backend-5-0123456789abcdef', 'earlier-boot', False),
+])
+def test_a_takeover_query_finishes_the_preparation_only_the_agent_can_finish(host, monkeypatch, stage,
+                                                                           receipt_request, obstacle, finished):
+    plugin, service, world = host
+    world['unit'] = 'inactive'
+    world['executors']['zstack-memory-backend-backend-5-0123456789abcdef'] = (
+        ('running', None) if stage == 'RESET_VERIFIED' else ('exited', 0))
+    awaiting_readback(service, receipt_request, stage)
+    if obstacle == 'earlier-boot':
+        service.receipts['backend']['host_boot_id'] = 'earlier-boot'
+    elif obstacle == 'unstartable':
+        monkeypatch.setattr(plugin, '_bounded_command_output', staticmethod(lambda argv, timeout: ''))
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'hostUuid': host_uuid, 'bootId': 'boot', 'status': 'AVAILABLE', 'maintenance': plugin._receipt('backend')})
+    command = {'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 5}
+
+    def query():
+        return json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+
+    if obstacle == 'in-flight':
+        with plugin._preparing('backend-5-0123456789abcdef'):
+            result = query()
+    else:
+        result = query()
+    # No prepare is resent after a takeover, so the query starts the service and finalizes; what it reports
+    # is the receipt after that.
+    assert result['status'] == 'Succeeded'
+    assert result['state']['maintenance'] == dict(service.receipts['backend'])
+    assert (service.receipts['backend']['stage'] == 'APPLIED') is finished
+    assert ('backend-maintenance-finalize' in service.actions()) is finished
+    assert (world['unit'] == 'active') is finished and world['started'] == []
+
+
+def test_a_host_without_writeback_still_reports_how_the_named_preparation_ended(host, monkeypatch):
+    plugin, service, world = host
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {'supported': False,
+                                                                  'reasonCode': 'UNSUPPORTED_OS_RELEASE'})
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: pytest.fail('no disk list on this Host'))
+    service.receipts['backend'] = applied_backend_receipt('backend-6-0123456789abcdef')
+
+    def query(generation):
+        return json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({
+            'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': generation})}))['state']
+
+    never_started = query(5)
+    assert (never_started['status'], never_started['bootId']) == ('UNSUPPORTED', 'boot')
+    assert never_started['maintenance'] == {'request_id': 'backend-5-0123456789abcdef', 'host_boot_id': 'boot',
+                                            'stage': 'FAILED_BEFORE_CHANGE',
+                                            'reason': 'BACKEND_PREPARATION_NOT_STARTED'}
+    # A request with a receipt of its own is reported with it.
+    assert query(6)['maintenance'] == service.receipts['backend']
+
+
+@pytest.mark.parametrize('service_state', ['not-installed', 'receipt-unreadable'])
+def test_a_host_without_writeback_answers_the_query_also_without_a_readable_receipt(host, tmp_path, monkeypatch,
+                                                                                   service_state):
+    plugin, service, world = host
+    world['unit'] = 'absent'
+    monkeypatch.setattr(plugin, 'discover_capabilities', lambda: {'supported': False,
+                                                                  'reasonCode': 'UNSUPPORTED_OS_RELEASE'})
+    if service_state == 'not-installed':
+        # An unsupported Host usually has neither the service's unit, its binary nor its configuration.
+        plugin.service_binary = str(tmp_path / 'not-installed' / 'zram-efficiency')
+        os.remove(plugin.zram_config_path)
+        monkeypatch.setattr(plugin, '_managed_service_installed', lambda: False)
+        monkeypatch.setattr(plugin, '_receipt', MemoryOptimizationPlugin._receipt.__get__(plugin))
+    else:
+        def unreadable(kind):
+            raise Converging('%s_MAINTENANCE_STATUS_UNKNOWN' % kind.upper())
+        monkeypatch.setattr(plugin, '_receipt', unreadable)
+    result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({
+        'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 5})}))
+    assert result['status'] == 'Succeeded', result
+    assert (result['state']['status'], result['state']['bootId']) == ('UNSUPPORTED', 'boot')
+    refused = os.path.exists(os.path.join(plugin.operation_dir, 'executors',
+                                          'zstack-memory-backend-backend-5-0123456789abcdef.refused'))
+    if service_state == 'not-installed':
+        # Without the service no executor ran and no receipt exists: the request never started.
+        assert result['state']['maintenance'] == {'request_id': 'backend-5-0123456789abcdef', 'host_boot_id': 'boot',
+                                                  'stage': 'FAILED_BEFORE_CHANGE',
+                                                  'reason': 'BACKEND_PREPARATION_NOT_STARTED'}
+        assert refused
+    else:
+        # Nothing is concluded about the request, but the query itself is answered.
+        assert 'maintenance' not in result['state'] and not refused
