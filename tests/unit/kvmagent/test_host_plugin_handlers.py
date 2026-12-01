@@ -1505,6 +1505,8 @@ class TestHostPluginNetworkState:
         def forbidden(*args, **kwargs):
             raise AssertionError('lightweight state collection must not execute commands or full discovery')
 
+        # Keep the VFIO guard local to this test instead of mutating the shared PCI mock.
+        monkeypatch.setattr(host_plugin, 'pci', MagicMock(getAllVfioPciNic=forbidden))
         for obj, attr in [(host_plugin, 'HostNetworkInterfaceInventory'),
                           (host_plugin, 'HostNetworkBondingInventory'),
                           (host_plugin, 'get_nic_supported_max_speed'),
@@ -1514,7 +1516,6 @@ class TestHostPluginNetworkState:
                           (host_plugin.subprocess, 'Popen'),
                           (host_plugin.shell, 'call'),
                           (host_plugin.ip, 'get_host_physicl_nics'),
-                          (host_plugin.ovn, 'getAllVfioPciNic'),
                           (plugin, 'get_host_networking_bonds'),
                           (plugin, 'get_host_networking_interfaces')]:
             monkeypatch.setattr(obj, attr, forbidden, raising=False)
@@ -1820,7 +1821,8 @@ class TestHostPluginNetworkInventoryDeep:
         thread_facade = MagicMock()
         thread_facade.run_in_thread = MagicMock(side_effect=lambda fn, args: _ThreadStub(fn, args))
 
-        with patch('kvmagent.plugins.host_plugin.os.readlink', return_value='../../../0000:00:10.0'), \
+        with patch.object(host_plugin.ip, 'exclude_ipoib_interfaces', return_value=['eth0']), \
+                patch('kvmagent.plugins.host_plugin.os.readlink', return_value='../../../0000:00:10.0'), \
                 patch('kvmagent.plugins.host_plugin.os.path.exists', side_effect=exists_side_effect), \
                 patch.object(host_plugin, 'bash_roe', return_value=(0, 'Vendor: Intel\nDevice: X520\n', '')), \
                 patch.object(host_plugin, 'bash_o', return_value=''), \
@@ -1828,7 +1830,7 @@ class TestHostPluginNetworkInventoryDeep:
                 patch.object(host_plugin.subprocess, 'check_output', return_value=b'src 10.0.0.1'):
             nics = plugin.get_host_networking_interfaces('10.0.0.1')
 
-        assert nics
+        assert len(nics) == 1
         assert nics[0].interfaceName == 'eth0'
         assert nics[0].interfaceModel is not None
 
@@ -1891,23 +1893,65 @@ class TestHostPluginGetPciInfo:
             '0000:0e:00.1': 'vf',
         }
 
-    def test_get_pci_info_skip_grub(self):
+    @pytest.mark.parametrize('vfio_exists', [False, True])
+    @pytest.mark.parametrize('architecture,groups_exist,groups,expected_status', [
+        ('x86_64', False, [], True),
+        ('x86_64', True, [], True),
+        ('x86_64', True, ['42'], True),
+        ('aarch64', False, [], True),
+        ('aarch64', True, [], True),
+        ('aarch64', True, ['42'], True),
+        ('loongarch64', False, [], True),
+        ('mips64el', False, [], True),
+    ])
+    def test_get_pci_info_skip_grub(self, vfio_exists, architecture,
+                                    groups_exist, groups, expected_status):
         plugin = _make_plugin()
         plugin._collect_format_pci_device_info = MagicMock()
-        from kvmagent.plugins.host_plugin import UpdateConfigration
-        UpdateConfigration.enable_vfio_module = MagicMock()
+        with patch.object(host_plugin, 'UpdateConfigration') as config, \
+                patch.object(host_plugin, 'host_arch', architecture), \
+                patch.object(host_plugin.os.path, 'exists', return_value=vfio_exists), \
+                patch.object(host_plugin.os.path, 'isdir', return_value=groups_exist) as isdir, \
+                patch.object(host_plugin.os, 'listdir', return_value=groups) as listdir:
+            def collect_after_vfio(*args):
+                if not vfio_exists:
+                    config.return_value.enable_vfio_module.assert_called_once_with()
+            plugin._collect_format_pci_device_info.side_effect = collect_after_vfio
+            result = plugin.get_pci_info(_make_req({
+                'skipGrubConfig': True, 'enableIommu': True,
+                'opaque': {}, 'pciDeviceAddresses': [],
+            }))
+        rsp = json.loads(result)
+        assert rsp['success'] is True
+        assert rsp['hostIommuStatus'] is expected_status
+        isdir.assert_not_called()
+        listdir.assert_not_called()
+        plugin._collect_format_pci_device_info.assert_called_once()
+        config.assert_called_once_with()
+        if vfio_exists:
+            config.return_value.enable_vfio_module.assert_not_called()
+        config.return_value.updateHostIommu.assert_not_called()
+        config.return_value.updateGrubConfig.assert_not_called()
 
-        with patch('kvmagent.plugins.host_plugin.os.path.exists', return_value=False):
-            req = _make_req({
-                'skipGrubConfig': True,
-                'enableIommu': True,
-                'opaque': False,
-                'pciDeviceAddresses': [],
-            })
-            result = plugin.get_pci_info(req)
+    def test_get_pci_info_skip_grub_does_not_read_host_groups(self):
+        plugin = _make_plugin()
+        plugin._collect_format_pci_device_info = MagicMock()
+        with patch.object(host_plugin, 'UpdateConfigration') as config, \
+                patch.object(host_plugin, 'host_arch', 'x86_64'), \
+                patch.object(host_plugin.os.path, 'exists', return_value=True), \
+                patch.object(host_plugin.os.path, 'isdir', return_value=True), \
+                patch.object(host_plugin.os, 'listdir', side_effect=OSError('cannot read IOMMU groups')):
+            result = plugin.get_pci_info(_make_req({
+                'skipGrubConfig': True, 'enableIommu': True,
+                'opaque': {}, 'pciDeviceAddresses': [],
+            }))
+
         rsp = json.loads(result)
         assert rsp['success'] is True
         assert rsp['hostIommuStatus'] is True
+        plugin._collect_format_pci_device_info.assert_called_once()
+        config.return_value.updateHostIommu.assert_not_called()
+        config.return_value.updateGrubConfig.assert_not_called()
 
 
 @pytest.mark.kvmagent
@@ -2016,6 +2060,85 @@ class TestHostPluginUpdateVmConsolePasswordLive:
 
 @pytest.mark.kvmagent
 class TestHostPluginGetPciInfoDeep:
+    @pytest.mark.parametrize('device_type', [
+        'IB_Controller', 'Ethernet_Controller', 'GPU_Video_Controller',
+    ])
+    @pytest.mark.parametrize('group_state', ['present', 'missing', 'dangling'])
+    def test_only_ib_requires_an_existing_iommu_group(self, tmp_path, device_type, group_state):
+        plugin = _make_plugin()
+        slot = '0000:17:00.0'
+        group_path = tmp_path / 'iommu_group'
+        target = tmp_path / '42'
+        if group_state == 'present':
+            target.mkdir()
+        if group_state != 'missing':
+            group_path.symlink_to(target)
+        resolved_group = os.path.realpath(str(group_path))
+        group_exists = os.path.isdir(str(group_path))
+
+        # Exercise a real sysfs-style link without changing other device types.
+        with patch.object(host_plugin.pci, 'collect_pci_devices_with_dependencies', return_value=[]), \
+                patch.object(plugin, '_set_generic_pci_device_type',
+                             side_effect=lambda device, *args: setattr(device, 'type', device_type)), \
+                patch.object(host_plugin.os.path, 'realpath', return_value=resolved_group), \
+                patch.object(host_plugin.os.path, 'isdir', return_value=group_exists) as isdir:
+            device = plugin._convert_pci_info_to_to(slot, {}, {slot: {}}, {}, {})
+
+        assert device.type == device_type
+        if device_type == 'IB_Controller' and group_state != 'present':
+            assert device.iommuGroup is None
+        else:
+            assert device.iommuGroup == resolved_group
+        if device_type == 'IB_Controller':
+            isdir.assert_called_once_with('/sys/bus/pci/devices/%s/iommu_group' % slot)
+        else:
+            isdir.assert_not_called()
+
+    @pytest.mark.parametrize('pci_class,class_name,config,expected', [
+        ('0207', 'Infiniband controller', [], 'IB_Controller'),
+        ('0207', 'Network controller', [], 'IB_Controller'),
+        ('0207', 'Class 0207', [], 'IB_Controller'),
+        ('0207', 'Network controller', ['Infiniband controller:'], 'IB_Controller'),
+        ('0207', 'Network controller', ['Ethernet controller:Network controller'], 'IB_Controller'),
+        ('0200', 'Ethernet controller', [], 'Ethernet_Controller'),
+        ('0200', 'Ethernet controller', ['Infiniband controller:'], 'Ethernet_Controller'),
+        ('0403', 'Audio device', ['Infiniband controller:'], 'Audio_Controller'),
+        ('0c03', 'USB controller', ['Infiniband controller:'], 'USB_Controller'),
+        ('0604', 'PCI bridge', ['Infiniband controller:'], 'PCI_Bridge'),
+        ('ffff', 'Unknown device', ['Infiniband controller:   '], 'Generic'),
+        ('ffff', 'Network controller', [], 'Generic'),
+        ('ffff', 'Custom IB controller', ['Infiniband controller:Custom IB'], 'IB_Controller'),
+    ])
+    def test_pci_classification_uses_numeric_ib_class_and_nonempty_alias(
+            self, pci_class, class_name, config, expected):
+        plugin = _make_plugin()
+        slot = '0000:17:00.0'
+        ids_output = 'Slot: %s\nClass: %s\n' % (slot, pci_class)
+        names_output = 'Slot: %s\nClass: %s\n' % (slot, class_name)
+        with patch.object(host_plugin.pci, 'get_pci_device_ids', return_value=(0, ids_output, '')), \
+                patch.object(host_plugin.pci, 'get_pci_device_names', return_value=(0, names_output, '')), \
+                patch.object(host_plugin.pci, 'collect_pci_devices_with_dependencies', return_value=[]), \
+                patch.object(host_plugin.pci, 'PCI_CLASS_INFINIBAND', 0x0207), \
+                patch.object(host_plugin.linux, 'read_file_lines', return_value=config):
+            device_ids, device_names, mapper = plugin._parse_pci_device_info(host_plugin.GetPciDevicesResponse())
+            device = plugin._convert_pci_info_to_to(slot, device_ids[slot], device_names, mapper, {})
+
+        assert device.type == expected
+        assert device.pciDeviceAddress == slot
+        assert device.description == class_name + ': '
+
+    def test_numeric_ib_class_does_not_override_gpu_processor(self):
+        plugin = _make_plugin()
+        device = host_plugin.PciDeviceTO()
+        device.pciDeviceAddress = '0000:17:00.0'
+        device.type = 'GPU_Video_Controller'
+        context = MagicMock(gpu_info_map={device.pciDeviceAddress: object()})
+        with patch.object(host_plugin.pci, 'normalize_pci_address', side_effect=lambda address: address), \
+                patch.object(host_plugin.pci, 'PCI_CLASS_INFINIBAND', 0x0207):
+            plugin._set_generic_pci_device_type(device, {}, context, '0207')
+
+        assert device.type == 'GPU_Video_Controller'
+
     def test_get_pci_info_runs_iommu_update_and_collects_devices(self):
         plugin = _make_plugin()
 
@@ -2747,3 +2870,29 @@ class TestHostPluginHccnNativeFailures:
             {'pciDeviceAddress': '0000:02:00.0', 'serialNumber': 'card-1',
              'address': '172.20.9.81', 'netmask': '255.255.0.0', 'linkStatus': link},
         ]
+
+
+
+def test_pci_collection_reports_occupancy_only_for_ib(monkeypatch):
+    plugin = _make_plugin()
+    devices = {}
+    for slot, kind in [('0000:17:00.0', 'IB_Controller'), ('0000:18:00.0', 'Ethernet_Controller')]:
+        device = host_plugin.PciDeviceTO()
+        device.pciDeviceAddress, device.type = slot, kind
+        device.vendorId, device.deviceId = '15b3', '1017'
+        devices[slot] = device
+    monkeypatch.setattr(plugin, '_parse_pci_device_info', lambda rsp: (devices, {}, {}))
+    monkeypatch.setattr(plugin, '_convert_pci_info_to_to', lambda slot, *args: devices[slot])
+    monkeypatch.setattr(plugin, 'get_all_vm_pci_mappings', lambda: {})
+    monkeypatch.setattr(plugin, 'get_all_vm_mdev_mappings', lambda: [])
+    monkeypatch.setattr(plugin, '_apply_virt_status_fallback', lambda *args: None)
+    evidence = {'domainUuids': ['external'], 'occupancyConfirmed': True}
+    scan = MagicMock(return_value={'0000:17:00.0': evidence})
+    monkeypatch.setattr(host_plugin.pci, 'collect_ib_occupancy', scan, raising=False)
+
+    rsp = MagicMock(pciDevicesInfo=[])
+    plugin._collect_format_pci_device_info(rsp, {})
+    assert list(scan.call_args[0][0]) == ['0000:17:00.0']
+    assert devices['0000:17:00.0'].addonInfo['ib'] == dict(evidence, deviceType='IB_Controller',
+                                                          collectionStatus='Success')
+    assert 'ib' not in devices['0000:18:00.0'].addonInfo

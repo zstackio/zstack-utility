@@ -1,14 +1,119 @@
+import errno
 import os
 import platform
 import re
+import struct
 import time
 
-from zstacklib.utils import log, linux, sizeunit
+from zstacklib.utils import log, linux, sizeunit, bash
 import xml.etree.ElementTree as ET
 
 from zstacklib.utils.bash import bash_roe
 
 logger = log.get_logger(__name__)
+
+# PCI_CLASS_DEVICE contains subclass/base class as a little-endian 16-bit value.
+PCI_CLASS_DEVICE_OFFSET = 0x0A
+PCI_CLASS_DEVICE_SIZE = 2
+PCI_CLASS_INFINIBAND = 0x0207
+DPDK_DEVBIND = "/usr/bin/dpdk-devbind.py"
+
+
+def is_infiniband_device(pci_address):
+    """Return True only when the current PCI config identifies an IB controller."""
+    try:
+        # The cached sysfs class may be stale after a device mode switch.
+        with open(os.path.join('/sys/bus/pci/devices', pci_address, 'config'), 'rb') as stream:
+            stream.seek(PCI_CLASS_DEVICE_OFFSET)
+            pci_class = struct.unpack('<H', stream.read(PCI_CLASS_DEVICE_SIZE))[0]
+        return pci_class == PCI_CLASS_INFINIBAND
+    except (IOError, OSError, struct.error) as err:
+        logger.warn('cannot read PCI class for device[%s], keeping it in NIC collection: %s'
+                    % (pci_address, err))
+        return False
+
+
+def get_bound_driver(pci_address):
+    """Return the bound driver name, or None if this device has no driver.
+
+    Only read sysfs; do not change the device. Raise ValueError for an invalid
+    PCI address and IOError/OSError if the device is missing or cannot be read.
+    """
+    # Validate the whole BDF so a partial match cannot select another device.
+    match = re.match(
+        r'\A(?:(?:0x)?([0-9a-f]+):)?(?:0x)?([0-9a-f]+):'
+        r'(?:0x)?([0-9a-f]+)\.(?:0x)?([0-9a-f]+)\Z',
+        str(pci_address).strip(), re.IGNORECASE)
+    if not match:
+        raise ValueError("invalid PCI address: %s" % pci_address)
+
+    # PCI BDF fields are a 16-bit domain, 8-bit bus, 5-bit slot and 3-bit function.
+    domain, bus, slot, function = [int(part or '0', 16) for part in match.groups()]
+    if domain > 0xffff or bus > 0xff or slot > 0x1f or function > 7:
+        raise ValueError("invalid PCI address: %s" % pci_address)
+
+    address = '%04x:%02x:%02x.%x' % (domain, bus, slot, function)
+    device_path = os.path.join(PCI_DEVICES_ROOT, address)
+    if not os.path.isdir(device_path):
+        raise IOError("PCI device[%s] does not exist" % address)
+
+    try:
+        driver = os.readlink(os.path.join(device_path, 'driver'))
+        return os.path.basename(driver)
+    except OSError as error:
+        # Return no driver only if the device itself still exists.
+        if error.errno == errno.ENOENT and os.path.isdir(device_path):
+            return None
+        raise
+
+
+class PciNetworkDevice:
+    def __init__(self):
+        self.name = ""
+        self.pciAddress = ""
+        self.driver = ""
+        self.oldDriver = ""
+
+
+@bash.in_bash
+def getAllDpdkNic():
+    ret = []
+    r, o, e = bash.bash_roe(DPDK_DEVBIND + " --status-dev net | grep drv= | grep -v 'Virtual Function'")
+    if r != 0:
+        logger.debug(DPDK_DEVBIND + " --status-dev net | grep drv=, failed {err}".format(err=e))
+        return ret
+
+    lines = o.split("\n")
+    for line in lines:
+        line = line.strip()
+        if line == "":
+            continue
+
+        nic = PciNetworkDevice()
+        items = line.split(" ")
+        nic.pciAddress = items[0]
+        for item in items:
+            if item.startswith("if="):
+                nic.name = item.split("=")[1]
+            elif item.startswith("drv="):
+                nic.driver = item.split("=")[1]
+            elif item.startswith("unused="):
+                oldDrivers = item.split("=")[1]
+                nic.oldDriver = oldDrivers.split(",")[0]
+
+        logger.debug("dpdk nic{} name: {}, driver: {}, unused:{}"
+                     .format(nic.pciAddress, nic.name, nic.driver, nic.oldDriver))
+        ret.append(nic)
+
+    return ret
+
+
+def getAllVfioPciNic():
+    """Collect VFIO/UIO network devices, excluding confirmed IB controllers."""
+    return [nic for nic in getAllDpdkNic()
+            if nic.driver in ("vfio-pci", "uio_pci_generic")
+            and not is_infiniband_device(nic.pciAddress)]
+
 
 _pci_device_cache = {}
 
@@ -662,6 +767,51 @@ def get_strict_pci_passthrough_observation(vm_dom):
         raise ValueError('active runtime changed during QMP observation')
     return {'vmUuid': vm_uuid, 'name': vm_name, 'runtimeId': runtime_id,
             'devices': sorted(observed.values(), key=lambda item: item['alias'])}
+
+
+
+def collect_ib_occupancy(addresses):
+    """Read live Host PCI sources, including domains created outside Cloud."""
+    from zstacklib.utils.libvirt_singleton import LibvirtSingleton
+
+    result = {address: {'domainUuids': [], 'occupancyConfirmed': False} for address in addresses}
+    by_bdf = {normalize_pci_address(address): observation for address, observation in result.items()}
+    complete = True
+    try:
+        conn = LibvirtSingleton().conn
+        for domain_id in conn.listDomainsID():
+            try:
+                domain = conn.lookupByID(domain_id)
+                devices = ET.fromstring(domain.XMLDesc(0)).find('devices')
+                passthrough = devices.findall("hostdev[@type='pci']") + devices.findall("interface[@type='hostdev']")
+                for hostdev in passthrough:
+                    source = hostdev.find('source/address')
+                    fields = [int(source.attrib[key], 16) for key in ('domain', 'bus', 'slot', 'function')]
+                    address = '%04x:%02x:%02x.%x' % tuple(fields)
+                    if address in by_bdf:
+                        owner = domain.UUIDString().replace('-', '').lower()
+                        by_bdf[address]['domainUuids'].append(owner)
+            except Exception as error:
+                complete = False
+                logger.warn('cannot inspect PCI sources of libvirt domain[%s]: %s' % (domain_id, error))
+    except Exception as error:
+        complete = False
+        logger.warn('cannot enumerate active libvirt domains for IB collection: %s' % error)
+
+    for address, observation in result.items():
+        if observation['domainUuids'] or not complete:
+            observation['occupancyConfirmed'] = complete
+            continue
+        # A passthrough or unbound driver alone cannot prove an untracked consumer released the card.
+        try:
+            driver = get_bound_driver(address)
+            passthrough_driver = driver and ('vfio' in driver or 'uio' in driver or driver == 'pci-stub')
+            if driver and not passthrough_driver:
+                observation['occupancyConfirmed'] = True
+                observation['nativeDriver'] = driver
+        except (IOError, OSError, ValueError) as error:
+            logger.warn('cannot confirm driver of IB device[%s]: %s' % (address, error))
+    return result
 
 
 def get_pci_passthrough_mapping(vm_dom):
