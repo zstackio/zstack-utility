@@ -45,7 +45,6 @@ from zstacklib.utils.ip import get_nic_driver_type
 from zstacklib.utils.libvirt_singleton import LibvirtSingleton
 from zstacklib.gpu.base import VendorEnum
 from zstacklib.utils.report import Report
-from zstacklib.utils import ovn
 import zstacklib.utils.ip as ip
 import zstacklib.utils.plugin as plugin
 from zstacklib.utils.sizeunit import get_size
@@ -3883,7 +3882,8 @@ done
         if len(nic_names) == 0:
             return nics
 
-        vfioNics = ovn.getAllVfioPciNic()
+        nic_names = ip.exclude_ipoib_interfaces(nic_names)
+        vfioNics = pci.getAllVfioPciNic()
         nics = [None] * (len(nic_names) + len(vfioNics))
         for index, nic in enumerate(nic_names, start=0):
             interfaceName = nic.strip()
@@ -4263,7 +4263,11 @@ done
         # Device-type-specific type refinement (e.g., GPU_Video_Controller) is
         # handled by GPU processor; context is used to skip overwriting type for
         # devices already identified as GPU in gpu_info_map (no hardcoded GPU class list).
-        self._set_generic_pci_device_type(to, pci_device_mapper, context)
+        self._set_generic_pci_device_type(to, pci_device_mapper, context, ids.get('Class'))
+
+        # Missing IB groups must not change the Host-wide status used by GPU sync.
+        if to.type == "IB_Controller" and not os.path.isdir(group_path):
+            to.iommuGroup = None
 
         return to
 
@@ -4444,10 +4448,25 @@ done
         # virtStatus. Restores behavior that previously ran for every PCI device
         # before refactor (ZSTAC-81834).
         self._apply_virt_status_fallback(rsp.pciDevicesInfo, context)
+        self._collect_pci_device_occupancy(rsp.pciDevicesInfo)
 
         pci.update_cache_devices(pci_devices_dict)
         pci.calculate_max_addressable_memory(rsp.pciDevicesInfo)
         rsp.mdevDeviceInfos = self.get_all_vm_mdev_mappings()
+
+    def _collect_pci_device_occupancy(self, pci_devices):
+        """Report live Host occupancy for IB cards in a single domain scan."""
+        ib_devices = {device.pciDeviceAddress: device for device in pci_devices if device.type == 'IB_Controller'}
+        if not ib_devices:
+            return
+
+        for address, observation in pci.collect_ib_occupancy(ib_devices).items():
+            ib_devices[address].addonInfo['ib'] = {
+                'deviceType': 'IB_Controller',
+                'collectionStatus': 'Success',
+                'domainUuids': observation['domainUuids'],
+                'occupancyConfirmed': observation['occupancyConfirmed'],
+            }
 
     def _filter_pci_device_ids_by_addresses(self, device_ids, pci_device_addresses):
         normalized_addresses = set()
@@ -4539,7 +4558,7 @@ done
             mdev_mapping.update(mapping)
         return mdev_mapping
 
-    def _set_generic_pci_device_type(self, to, pci_device_mapper, context=None):
+    def _set_generic_pci_device_type(self, to, pci_device_mapper, context=None, pci_class=None):
         """
         Set generic PCI device type (non-GPU types only).
 
@@ -4553,9 +4572,15 @@ done
                 getattr(to, 'pciDeviceAddress', None) or '')
             if normalized and normalized in context.gpu_info_map:
                 return
-        if 'Ethernet controller' in to.type or (pci_device_mapper.get('Ethernet controller') is not None
+        # Numeric class is independent of the local pci.ids display name.
+        if pci_class == '%04x' % pci.PCI_CLASS_INFINIBAND:
+            to.type = "IB_Controller"
+        elif 'Ethernet controller' in to.type or (pci_device_mapper.get('Ethernet controller') is not None
                                                 and pci_device_mapper.get('Ethernet controller') in to.type):
             to.type = "Ethernet_Controller"
+        elif 'Infiniband controller' in to.type or (pci_device_mapper.get('Infiniband controller')
+                                                  and pci_device_mapper.get('Infiniband controller') in to.type):
+            to.type = "IB_Controller"
         elif 'Audio device' in to.type or (pci_device_mapper.get('Audio device') is not None
                                            and pci_device_mapper.get('Audio device') in to.type):
             to.type = "Audio_Controller"
