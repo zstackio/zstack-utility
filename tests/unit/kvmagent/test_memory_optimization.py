@@ -1841,15 +1841,19 @@ def test_the_drain_refusal_record_is_kept_when_the_agent_starts(tmp_path):
     assert os.listdir(str(operations)) == ['maintenance-block']
 
 
-def test_a_corrupt_drain_refusal_record_is_unknown_not_absent(host, tmp_path):
+def test_a_corrupt_drain_refusal_record_is_unknown_not_absent(host, tmp_path, monkeypatch):
     plugin, service, world = host
     path = os.path.join(plugin.operation_dir, plugin.MAINTENANCE_BLOCK)
     os.makedirs(plugin.operation_dir, exist_ok=True)
     with open(path, 'w') as stream:
         stream.write('{')
+    logger = Mock()
+    monkeypatch.setattr(module, 'logger', logger)
 
     with pytest.raises(Converging, match='MAINTENANCE_BLOCK_STATE_UNKNOWN'):
         plugin._maintenance_block()
+    message = logger.error.call_args[0][0]
+    assert HOST in message and path in message and '(parse)' in message
 
 
 def test_an_unreadable_drain_refusal_record_is_unknown_not_absent(host, monkeypatch):
@@ -1862,17 +1866,27 @@ def test_an_unreadable_drain_refusal_record_is_unknown_not_absent(host, monkeypa
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(module, 'open', unreadable, raising=False)
+    logger = Mock()
+    monkeypatch.setattr(module, 'logger', logger)
 
     with pytest.raises(Converging, match='MAINTENANCE_BLOCK_STATE_UNKNOWN'):
         plugin._maintenance_block()
+    message = logger.error.call_args[0][0]
+    assert HOST in message and '(read)' in message and 'permission denied' in message
+    assert os.path.join(plugin.operation_dir, plugin.MAINTENANCE_BLOCK) in message
 
 
 def test_a_drain_refusal_record_write_failure_is_reported(host, monkeypatch):
     plugin, service, world = host
     monkeypatch.setattr(plugin, '_atomic_write', lambda *args: (_ for _ in ()).throw(IOError('read-only')))
+    logger = Mock()
+    monkeypatch.setattr(module, 'logger', logger)
 
     with pytest.raises(Rejected, match='MAINTENANCE_BLOCK_RECORD_FAILED'):
         plugin._record_maintenance_block(7, 'DRAIN_REFUSED')
+    message = logger.error.call_args[0][0]
+    assert HOST in message and 'generation 7' in message and '(write)' in message and 'read-only' in message
+    assert os.path.join(plugin.operation_dir, plugin.MAINTENANCE_BLOCK) in message
 
 
 def test_a_drain_refusal_record_clear_failure_is_reported(host, tmp_path, monkeypatch):
@@ -1889,9 +1903,13 @@ def test_a_drain_refusal_record_clear_failure_is_reported(host, tmp_path, monkey
         return real_remove(candidate)
 
     monkeypatch.setattr(module.os, 'remove', unremovable)
+    logger = Mock()
+    monkeypatch.setattr(module, 'logger', logger)
 
     with pytest.raises(Rejected, match='MAINTENANCE_BLOCK_RECORD_FAILED'):
-        plugin._clear_maintenance_block()
+        plugin._clear_maintenance_block(7)
+    message = logger.error.call_args[0][0]
+    assert HOST in message and path in message and 'generation 7' in message and '(clear)' in message
 
 
 def test_a_failed_maintenance_block_clear_does_not_advance_applied_generation(host, monkeypatch):
@@ -1970,3 +1988,57 @@ def test_query_reports_an_interrupted_preparation_refused_before_change(host, mo
     assert result['state']['maintenance'] == (expected if refused else receipt)
     # Read-only: the exited unit is neither reset nor started again.
     assert world['executors'][unit] == executor and world['started'] == []
+
+
+@pytest.mark.parametrize('receipt_request,in_flight,evidence,not_started', [
+    ('backend-4-0123456789abcdef', False, None, True),
+    ('backend-4-0123456789abcdef', True, None, False),
+    ('backend-5-0123456789abcdef', False, None, False),
+    ('backend-4-0123456789abcdef', False, 'request', False),
+    ('backend-4-0123456789abcdef', False, 'state', False),
+    ('backend-4-0123456789abcdef', False, 'unknown', False),
+    ('backend-4-0123456789abcdef', False, 'unreadable', False),
+    ('backend-4-0123456789abcdef', False, 'lock', False),
+])
+def test_query_reports_a_preparation_this_host_never_started(host, monkeypatch, tmp_path, receipt_request,
+                                                             in_flight, evidence, not_started):
+    plugin, _, world = host
+    unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
+    state_dir = str(tmp_path / 'state')
+    monkeypatch.setattr(plugin, '_service_state_dir', lambda: None if evidence == 'unknown' else state_dir)
+    if evidence == 'request':
+        # A launch writes the executor's request before systemd-run; the unit may be gone after a reboot.
+        os.makedirs(os.path.join(plugin.operation_dir, 'executors'))
+        open(os.path.join(plugin.operation_dir, 'executors', unit + '.request'), 'w').close()
+    elif evidence == 'state':
+        os.makedirs(os.path.join(state_dir, 'backend-maintenance', 'backend-5-0123456789abcdef'))
+    elif evidence == 'unreadable':
+        # A path that cannot be checked is not proof that nothing was launched.
+        def lstat(path):
+            raise OSError(errno.EACCES, 'denied', path)
+        monkeypatch.setattr(module.os, 'lstat', lstat)
+    elif evidence == 'lock':
+        def host_lock(wait_seconds=None):
+            raise OSError(errno.EROFS, 'read-only', 'lock')
+        monkeypatch.setattr(plugin, '_host_lock', host_lock)
+    receipt = {'request_id': receipt_request, 'stage': 'APPLIED', 'host_boot_id': 'boot'}
+    monkeypatch.setattr(plugin, '_receipt', lambda kind: dict(receipt))
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'hostUuid': host_uuid, 'bootId': 'boot', 'status': 'AVAILABLE', 'maintenance': dict(receipt)})
+    command = {'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 5}
+
+    def query():
+        return json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+
+    if in_flight:
+        # A prepare for this request already reached the Agent and waits for the host lock.
+        with plugin._preparing('backend-5-0123456789abcdef'):
+            result = query()
+    else:
+        result = query()
+
+    expected = {'request_id': 'backend-5-0123456789abcdef', 'stage': 'FAILED_BEFORE_CHANGE',
+                'reason': 'BACKEND_PREPARATION_NOT_STARTED', 'host_boot_id': 'boot'}
+    assert result['status'] == 'Succeeded'
+    assert result['state']['maintenance'] == (expected if not_started else receipt)
+    assert world['started'] == []
