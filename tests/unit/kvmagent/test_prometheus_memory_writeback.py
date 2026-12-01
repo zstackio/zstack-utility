@@ -129,10 +129,11 @@ def collect():
                  collect_memory_optimization_vm_accounting=lambda value, quality: accounted.append(quality) or [])
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), 'exec'), scope)
 
-    def run(before, after, quality='partial_vm_attribution', missing=(), unread=(), epoch_changed=False):
+    def run(before, after, quality='partial_vm_attribution', missing=(), unread=(), epoch_changed=False,
+            epoch='epoch-a'):
         reads[:] = [before, after]
         state['quality'], state['unread'] = quality, set(unread)
-        state['epoch'], state['change_epoch_during_quality'] = 'epoch-a', epoch_changed
+        state['epoch'], state['change_epoch_during_quality'] = epoch, epoch_changed
         absent.clear(); absent.update(missing)
         del accounted[:]
         samples = [s for family in scope['collect_memory_optimization_statistics'](report()) for s in family.samples]
@@ -150,6 +151,13 @@ def test_a_stable_zram_pool_is_split_by_the_report(collect):
     assert value('host_zram_ordinary_saved_bytes') == (70 << 30) - 4096
 
 
+def test_a_pool_without_an_epoch_before_the_report_is_not_split(collect):
+    # Two pools were active at the first read (no epoch); one pool has an epoch by the second read.
+    value = collect(70 << 30, 70 << 30, epoch=None, epoch_changed=True)
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') == 70 << 30
+    assert value('host_zram_writeback_saved_bytes') is None
+
+
 def test_a_zram_pool_that_moved_keeps_its_total_without_the_split(collect):
     # The pool changed between the reads around the report: the split is not this sample's, the native total is.
     value = collect(70 << 30, 71 << 30)
@@ -158,6 +166,15 @@ def test_a_zram_pool_that_moved_keeps_its_total_without_the_split(collect):
     assert value('host_memory_saved_estimate_bytes', mechanism='total') == 71 << 30
     assert value('host_memory_optimization_metric_quality', metric='zram', quality='observed') == 1
     assert value('host_zram_writeback_saved_bytes') is None and value('host_zram_ordinary_saved_bytes') is None
+
+
+def test_a_second_active_zram_pool_keeps_the_total_without_the_split(collect):
+    # The pool epoch is unknown while more than one device is active; the report counts only one of them.
+    value = collect(70 << 30, 70 << 30, epoch=None)
+    assert value('host_zram_saved_estimate_bytes') == 70 << 30
+    assert value('host_memory_optimization_metric_quality', metric='zram', quality='observed') == 1
+    assert value('host_zram_writeback_saved_bytes') is None and value('host_zram_ordinary_saved_bytes') is None
+    assert value('host_memory_optimization_metric_quality', metric='zram_writeback', quality='missing') == 0
 
 
 def test_a_failed_zram_read_gives_no_total(collect):

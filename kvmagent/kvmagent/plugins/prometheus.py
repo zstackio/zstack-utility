@@ -2013,7 +2013,9 @@ def collect_memory_optimization_statistics(vm_accounting_report=None):
     if epoch_before is not None and epoch_after != epoch_before:
         # A service snapshot from the previous pool epoch cannot be attributed to this scrape.
         report_quality = 'stale'
-    if (zram_values_before == zram_values_after and
+    # The report counts one pool; a second active device's bytes are not split by it, and the
+    # epoch exists only for a single active pool the service owns (or for none).
+    if (zram_values_before == zram_values_after and epoch_after is not None and epoch_after == epoch_before and
             isinstance(vm_accounting_report, dict) and
             vm_accounting_report.get('schema_version') == 2 and
             isinstance(vm_accounting_report.get('inventory'), dict) and

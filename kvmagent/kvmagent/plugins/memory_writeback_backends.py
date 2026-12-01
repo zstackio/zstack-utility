@@ -294,6 +294,16 @@ def _sysfs_entries(fs, path):
         return None
 
 
+def _held_only_by_zram(fs, sys_path, row_type):
+    """Whether an active backend's holders are its own ZRAM devices, and a partition's disk has none."""
+    if not sys_path:
+        return False
+    holders = _sysfs_entries(fs, os.path.join(sys_path, 'holders'))
+    if not holders or not all(re.match(r'^zram[0-9]+$', name) for name in holders):
+        return False
+    return row_type != 'part' or _sysfs_entries(fs, os.path.join(os.path.dirname(sys_path), 'holders')) == []
+
+
 def _nvme_controller_transport(fs, sys_path):
     """Read the kernel's transport classification for an NVMe controller."""
     match = re.search(r'(?:^|/)(nvme\d+)(?:/|$)', str(sys_path or ''))
@@ -350,9 +360,13 @@ def _candidate_fingerprint(boot_id, row, device, by_id, serial, sys_path, sys_in
     return hashlib.sha256(raw.encode('utf-8')).hexdigest(), identity
 
 
-def _by_id_matches_serial(path, serial):
-    """Match a serial as a complete by-id suffix, not an arbitrary substring."""
+def _by_id_matches_serial(path, serial, partition=False):
+    """Match a serial as a complete by-id suffix, not an arbitrary substring.
+
+    udev names a partition's alias after its disk's, with the partition number appended."""
     basename = os.path.basename(path).lower()
+    if partition:
+        basename = re.sub(r'-part[0-9]+$', '', basename)
     serial = str(serial).strip().lower()
     return bool(serial and (basename.endswith('-' + serial) or
                             basename.endswith('_' + serial)))
@@ -404,6 +418,10 @@ def _candidate_reasons(row, parent, by_id, serial, duplicate_serial,
     else:
         holders = _sysfs_entries(fs, os.path.join(sys_path, 'holders'))
         slaves = _sysfs_entries(fs, os.path.join(sys_path, 'slaves'))
+        if holders is not None and row_type == 'part':
+            # A mapping over the whole disk is held by the parent, not by this partition.
+            parent_holders = _sysfs_entries(fs, os.path.join(os.path.dirname(sys_path), 'holders'))
+            holders = None if parent_holders is None else holders + parent_holders
         if holders is None or slaves is None:
             reasons.append('SYSFS_DEPENDENCY_STATE_UNAVAILABLE')
         elif holders:
@@ -631,7 +649,7 @@ def probe_writeback_backends(host_uuid=None, service_backend=None, service_confi
                 pass
         # Require a by-id alias that actually carries the hardware serial.
         by_id_path = next((path for path in links
-                           if serial and _by_id_matches_serial(path, serial)), '')
+                           if serial and _by_id_matches_serial(path, serial, row_type == 'part')), '')
         sys_path = _sysfs_path(filesystem, row.get('major_minor'))
         sys_stat = None
         if sys_path:
@@ -708,7 +726,7 @@ def probe_writeback_backends(host_uuid=None, service_backend=None, service_confi
                 permitted_existing_reasons.update((
                     'UNSUPPORTED_BLOCK_TYPE', 'LOCAL_EXCLUSIVITY_NOT_PROVEN',
                     'SERIAL_IDENTITY_MISSING', 'BY_ID_IDENTITY_MISSING'))
-            if prepared['active']:
+            if prepared['active'] and _held_only_by_zram(filesystem, sys_path, row_type):
                 permitted_existing_reasons.add('ACTIVE_BLOCK_HOLDERS')
             local_risks = set(reasons) - permitted_existing_reasons
             if matches and not local_risks:

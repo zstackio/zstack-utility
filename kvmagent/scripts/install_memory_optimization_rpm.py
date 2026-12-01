@@ -577,13 +577,20 @@ def _install_locked(root, inventory_path, rpm_path, runner=subprocess.check_outp
             raise InstallError('UPGRADE_RECOVERY_OLD_CONTROLLER_STILL_RUNNING')
     config_backup = None
     if os.path.exists(config):
-        config_backup = os.path.join(root, 'var/lib/zstack-zram/upgrade-config-archive', _hash(config))
+        config_backup = os.path.join(root, 'var/lib/zstack-zram/upgrade-config-archive', config_sha)
         config_backup_parent = os.path.dirname(config_backup)
         _makedirs(config_backup_parent, 0o700)
-        if os.path.islink(config_backup) or (os.path.exists(config_backup) and _hash(config_backup) != _hash(config)):
+        if os.path.islink(config_backup) or (os.path.exists(config_backup) and _hash(config_backup) != config_sha):
             raise InstallError('CONFIG_ARCHIVE_CONFLICT')
         if not os.path.exists(config_backup):
-            shutil.copy2(config, config_backup)
+            # Published whole, as the recovery record is, so an interrupted copy cannot block a retry.
+            with _TemporaryFile(config_backup_parent, '.config-archive-') as temporary:
+                temporary.stream.close()
+                shutil.copy2(config, temporary.path)
+                if _hash(temporary.path) != config_sha:
+                    raise InstallError('CONFIG_ARCHIVE_CONFLICT')
+                _sync_path(temporary.path)
+                os.rename(temporary.path, config_backup)
         _sync_path(config_backup)
         _sync_path(config_backup_parent)
     previous_controller = recovery['previousController'] if recovery else None

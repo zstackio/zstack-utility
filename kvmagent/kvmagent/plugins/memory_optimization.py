@@ -371,39 +371,57 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         with self._preparing_lock:
             return request_id in self._preparing_requests
 
-    def _backend_launch_evidence(self, unit, request_id, exited=False):
-        """Whether this request may have got past the executor's checks; what cannot be read counts as evidence.
+    @staticmethod
+    def _unreadable_evidence(host_uuid, request_id, path, exc):
+        """Evidence that cannot be read may exist, so the request stays for a later check."""
+        logger.error('Host[%s] writeback request %s: checking whether it changed nothing failed (evidence read %s): %s'
+                     % (host_uuid, request_id, path, exc))
+        return True
+
+    def _backend_request_evidence(self, host_uuid, request_id, paths):
+        """Whether the executor's request directory or one of these records exists.
 
         The executor creates the request directory before it archives anything or writes this request's
-        receipt. An exited executor has left its own records, so then only the directory and a receipt it
-        printed for this request count."""
+        receipt. What cannot be checked counts as existing."""
         state_dir = self._service_state_dir()
         if state_dir is None:
+            logger.error('host %s writeback request %s: the ZRAM service state directory in %s is unreadable or '
+                         'unset; the request stays unconfirmed' % (host_uuid, request_id, self.zram_config_path))
             return True
-        executor = os.path.join(self.operation_dir, 'executors', unit)
-        paths = [os.path.join(state_dir, 'backend-maintenance', request_id)]
-        if not exited:
-            paths += ['%s.%s' % (executor, kind) for kind in ('request', 'receipt', 'stderr')]
-        for path in paths:
+        for path in [os.path.join(state_dir, 'backend-maintenance', request_id)] + paths:
             try:
                 os.lstat(path)
                 return True
             except OSError as exc:
                 if exc.errno != errno.ENOENT:
-                    return True
-        if not exited:
-            return False
+                    return self._unreadable_evidence(host_uuid, request_id, path, exc)
+        return False
+
+    def _backend_launch_evidence(self, host_uuid, unit, request_id):
+        """Whether a request without an executor unit may have been launched; any record of it counts."""
+        executor = os.path.join(self.operation_dir, 'executors', unit)
+        return self._backend_request_evidence(
+            host_uuid, request_id, ['%s.%s' % (executor, kind) for kind in ('request', 'receipt', 'stderr')])
+
+    def _backend_exit_evidence(self, host_uuid, unit, request_id):
+        """Whether an executor that exited non-zero may have got past its checks.
+
+        It has left its own records, so only its request directory and a receipt it printed for this
+        request count."""
+        if self._backend_request_evidence(host_uuid, request_id, []):
+            return True
+        path = os.path.join(self.operation_dir, 'executors', '%s.receipt' % unit)
         try:
-            with open('%s.receipt' % executor, 'r') as stream:
+            with open(path, 'r') as stream:
                 printed = stream.read()
         except (IOError, OSError) as exc:
-            return exc.errno != errno.ENOENT
+            return exc.errno != errno.ENOENT and self._unreadable_evidence(host_uuid, request_id, path, exc)
         if not printed.strip():
             return False
         try:
             printed = json.loads(printed)
-        except ValueError:
-            return True
+        except ValueError as exc:
+            return self._unreadable_evidence(host_uuid, request_id, path, exc)
         # A refusal prints the zero receipt or the earlier request's receipt.
         return not isinstance(printed, dict) or (printed.get('request_id') == request_id and bool(printed.get('stage')))
 
@@ -413,43 +431,45 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     def _backend_failed_before_change(self, host_uuid, request_id):
         """FAILED_BEFORE_CHANGE for a request without a receipt of its own that provably changed nothing.
 
-        A request that never started is refused for good under the host lock, so its prepare arriving after
-        this answer cannot start it. A request whose executor exited non-zero changed nothing only while
-        neither the executor's request directory nor a receipt it printed for this request exists."""
+        A request that never started changed nothing. A request whose executor exited non-zero changed
+        nothing only while neither the executor's request directory nor a receipt it printed for this request
+        exists. Neither is decided while a prepare for it is in flight, and the answer is recorded under the
+        host lock before it is given, so a prepare for this request arriving later cannot start it."""
         unit = 'zstack-memory-backend-%s' % request_id
-        step = 'not-started record read'
+        step = 'refusal record read'
         try:
             try:
                 with open(self._backend_refusal_path(request_id), 'r') as stream:
                     refusal = json.load(stream)
                 if not isinstance(refusal, dict):
                     raise ValueError('invalid record %r' % refusal)
-                return refusal
+                # The record keeps refusing this request after a reboot, so it holds in the current boot.
+                return dict(refusal, host_boot_id=self._current_boot_id())
             except (IOError, OSError) as exc:
                 if exc.errno != errno.ENOENT:
                     raise
             executor, status = self._executor_state(unit)
             failed = executor == 'exited' and isinstance(status, INTEGER_TYPES) and status != 0
-            if not failed and (executor != 'absent' or self._preparation_received(request_id)):
+            if (not failed and executor != 'absent') or self._preparation_received(request_id):
                 return None
             step = 'host lock'
             with self._host_lock(wait_seconds=0):
                 receipt = self._receipt('backend')
-                if isinstance(receipt, dict) and receipt.get('request_id') == request_id:
+                if ((isinstance(receipt, dict) and receipt.get('request_id') == request_id)
+                        or self._preparation_received(request_id)):
                     return None
                 executor, status = self._executor_state(unit)
                 if executor == 'exited' and isinstance(status, INTEGER_TYPES) and status != 0:
-                    if self._backend_launch_evidence(unit, request_id, exited=True):
+                    if self._backend_exit_evidence(host_uuid, unit, request_id):
                         return None
-                    return {'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
-                            'reason': self._executor_error(unit, 'BACKEND_MAINTENANCE_FAILED'),
-                            'host_boot_id': self._current_boot_id()}
-                if (executor != 'absent' or self._preparation_received(request_id)
-                        or self._backend_launch_evidence(unit, request_id)):
+                    reason = self._executor_error(unit, 'BACKEND_MAINTENANCE_FAILED')
+                elif executor == 'absent' and not self._backend_launch_evidence(host_uuid, unit, request_id):
+                    reason = 'BACKEND_PREPARATION_NOT_STARTED'
+                else:
                     return None
-                refusal = {'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
-                           'reason': 'BACKEND_PREPARATION_NOT_STARTED', 'host_boot_id': self._current_boot_id()}
-                step = 'not-started record write'
+                refusal = {'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE', 'reason': reason,
+                           'host_boot_id': self._current_boot_id()}
+                step = 'refusal record write'
                 self._atomic_write(self._backend_refusal_path(request_id), json.dumps(refusal).encode('utf-8'))
                 return refusal
         except Converging:
@@ -1067,7 +1087,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     def _service_state_dir(self):
         try:
             state_dir = self._read_service_config().get('state_dir')
-        except (IOError, OSError, ValueError):
+        except (IOError, OSError, ValueError) as exc:
+            logger.warn('the ZRAM service configuration %s cannot be read: %s' % (self.zram_config_path, exc))
             return None
         return state_dir if isinstance(state_dir, STRING_TYPES) and os.path.isabs(state_dir) else None
 
@@ -2216,12 +2237,25 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             request_id = 'backend-%d-%s' % (generation, operation[:16])
             with self._preparing(request_id), self._host_lock(self._lock_wait(command)):
                 try:
-                    os.lstat(self._backend_refusal_path(request_id))
-                    # A takeover query already reported this request as never started.
-                    raise Rejected('BACKEND_PREPARATION_NOT_STARTED')
-                except OSError as exc:
+                    with open(self._backend_refusal_path(request_id), 'rb') as stream:
+                        recorded = stream.read()
+                    try:
+                        recorded = recorded.decode('utf-8')
+                    except UnicodeDecodeError:
+                        recorded = ''
+                except (IOError, OSError) as exc:
                     if exc.errno != errno.ENOENT:
                         raise
+                else:
+                    # A takeover query already answered this request as failed before any change, for this reason.
+                    try:
+                        refusal = json.loads(recorded)
+                    except ValueError:
+                        # Includes a record whose bytes do not decode; it still refuses the request.
+                        refusal = None
+                    reason = refusal.get('reason') if isinstance(refusal, dict) else None
+                    raise Rejected(reason if isinstance(reason, STRING_TYPES) and reason
+                                   else 'BACKEND_PREPARATION_NOT_STARTED')
                 self._finish_recorded_maintenance()
                 receipt = self._receipt('backend')
                 if not (receipt.get('request_id') == request_id and receipt.get('stage') == 'APPLIED'):
