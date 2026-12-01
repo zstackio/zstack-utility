@@ -1119,6 +1119,113 @@ def test_only_a_possible_candidate_is_probed_for_signatures():
     assert len([path for path in probed if path.startswith('/dev/mapper/')]) == 0
 
 
+def test_a_partition_is_identified_by_its_disk_alias_with_the_partition_number():
+    lsblk = {'blockdevices': [{'name': '/dev/vdb', 'kname': 'vdb', 'type': 'disk', 'size': 1 << 30,
+                               'maj:min': '252:16', 'serial': 'disk-a', 'tran': 'virtio', 'children': [
+        {'name': '/dev/vdb%d' % number, 'kname': 'vdb%d' % number, 'pkname': 'vdb', 'type': 'part',
+         'size': 1 << 28, 'maj:min': '252:%d' % (16 + number)} for number in (1, 2)]}]}
+    # udev's names; an alias of the same form for another device is not this partition's.
+    links = {'/dev/disk/by-id/virtio-disk-a': '/dev/vdb', '/dev/disk/by-id/virtio-disk-a-part1': '/dev/vdb1',
+             '/dev/disk/by-id/virtio-disk-a-part2': '/dev/vdc2'}
+
+    def runner(argv, timeout=5):
+        if argv[0] == 'lsblk':
+            return {'returncode': 0, 'stdout': json.dumps(lsblk), 'stderr': ''}
+        return {'returncode': 2, 'stdout': '', 'stderr': ''}
+
+    class Filesystem(object):
+        def read(self, path):
+            if path == '/proc/sys/kernel/random/boot_id':
+                return 'boot'
+            raise IOError(2, path)
+
+        def exists(self, path):
+            return False
+
+        def listdir(self, path):
+            if path == '/dev/disk/by-id':
+                return [os.path.basename(link) for link in links]
+            raise OSError(2, path)
+
+        def realpath(self, path):
+            return links.get(path, path)
+
+        def stat(self, path):
+            raise OSError(2, path)
+
+        lstat = stat
+    inventory = backends.probe_writeback_backends(HOST, runner=runner, filesystem=Filesystem())
+    candidates = dict((item['device'], item) for item in inventory['candidates'])
+    assert candidates['/dev/vdb1']['byIdPath'] == '/dev/disk/by-id/virtio-disk-a-part1'
+    assert 'BY_ID_IDENTITY_MISSING' not in candidates['/dev/vdb1']['reasons']
+    assert 'BY_ID_IDENTITY_MISSING' in candidates['/dev/vdb2']['reasons']
+
+
+def test_a_partition_on_a_disk_held_by_a_mapping_is_not_a_candidate():
+    lsblk = {'blockdevices': [{'name': '/dev/vdb', 'kname': 'vdb', 'type': 'disk', 'size': 1 << 30,
+                               'maj:min': '252:16', 'serial': 'disk-a', 'tran': 'virtio', 'children': [
+        {'name': '/dev/vdb1', 'kname': 'vdb1', 'pkname': 'vdb', 'type': 'part', 'size': 1 << 28,
+         'maj:min': '252:17'}]}]}
+    links = {'/dev/disk/by-id/virtio-disk-a': '/dev/vdb', '/dev/disk/by-id/virtio-disk-a-part1': '/dev/vdb1',
+             '/sys/dev/block/252:16': '/sys/devices/virtio/block/vdb',
+             '/sys/dev/block/252:17': '/sys/devices/virtio/block/vdb/vdb1'}
+    # A device-mapper target over the whole disk is listed under the disk, not under its partition.
+    entries = {'/dev/disk/by-id': ['virtio-disk-a', 'virtio-disk-a-part1'],
+               '/sys/devices/virtio/block/vdb/holders': ['dm-0'],
+               '/sys/devices/virtio/block/vdb/vdb1/holders': [], '/sys/devices/virtio/block/vdb/vdb1/slaves': []}
+
+    def runner(argv, timeout=5):
+        if argv[0] == 'lsblk':
+            return {'returncode': 0, 'stdout': json.dumps(lsblk), 'stderr': ''}
+        return {'returncode': 2, 'stdout': '', 'stderr': ''}
+
+    class Filesystem(object):
+        def read(self, path):
+            if path == '/proc/sys/kernel/random/boot_id':
+                return 'boot'
+            raise IOError(2, path)
+
+        def exists(self, path):
+            return False
+
+        def listdir(self, path):
+            if path in entries:
+                return list(entries[path])
+            raise OSError(2, path)
+
+        def realpath(self, path):
+            return links.get(path, path)
+
+        def stat(self, path):
+            raise OSError(2, path)
+
+        lstat = stat
+    inventory = backends.probe_writeback_backends(HOST, runner=runner, filesystem=Filesystem())
+    candidates = dict((item['device'], item) for item in inventory['candidates'])
+    assert 'ACTIVE_BLOCK_HOLDERS' in candidates['/dev/vdb1']['reasons']
+    assert candidates['/dev/vdb1']['state'] != 'Available'
+
+
+@pytest.mark.parametrize('own,parent,row_type,exempt', [
+    (['zram0'], [], 'part', True),
+    (['zram0'], ['dm-0'], 'part', False),
+    (['zram0', 'dm-1'], [], 'part', False),
+    (['zram0'], None, 'part', False),
+    (['zram0'], ['dm-0'], 'disk', True),
+    ([], [], 'part', False),
+])
+def test_an_active_backend_is_exempt_only_for_its_own_zram_holder(own, parent, row_type, exempt):
+    # An active backend is held by its ZRAM device; a holder on the partition's disk is never its own.
+    entries = {'/sys/block/vdb/vdb1/holders': own, '/sys/block/vdb/holders': parent}
+
+    class Filesystem(object):
+        def listdir(self, path):
+            if entries.get(path) is None:
+                raise OSError(2, path)
+            return list(entries[path])
+    assert backends._held_only_by_zram(Filesystem(), '/sys/block/vdb/vdb1', row_type) is exempt
+
+
 def test_the_active_backend_disk_is_recorded_by_its_persistent_identity(host, monkeypatch):
     plugin, service, world = host
     monkeypatch.setattr(plugin, '_previous_backend_device', lambda: '/dev/vdb')
@@ -1602,12 +1709,15 @@ def test_a_stopped_host_without_a_pool_says_why_it_cannot_prepare(host, monkeypa
     assert inventory['preparationReasons'] == [reason], inventory
 
 
-def _record_reboot_reclaim_state(tmp_path, world, pool_record=False):
+CAPACITY_RECORD_ONLY = ('capacity-effective.json',)
+CAPACITY_AND_POOL_RECORDS = ('capacity-effective.json', 'stock-pool.json')
+
+
+def _record_reboot_reclaim_state(tmp_path, world, records):
     state_dir = tmp_path / 'service-state'
     state_dir.mkdir(exist_ok=True)
-    (state_dir / 'capacity-effective.json').write_text('{}')
-    if pool_record:
-        (state_dir / 'stock-pool.json').write_text('{}')
+    for name in records:
+        (state_dir / name).write_text('{}')
     config = {'managed': True, 'mode': 'reclaim', 'resource_authorized': True,
               'device': '/dev/zram0', 'state_dir': str(state_dir)}
     (tmp_path / 'config.json').write_text(json.dumps(config))
@@ -1616,7 +1726,7 @@ def _record_reboot_reclaim_state(tmp_path, world, pool_record=False):
 
 def test_a_leftover_capacity_record_blocks_backend_preflight(host, tmp_path, monkeypatch):
     plugin, service, world = host
-    _record_reboot_reclaim_state(tmp_path, world)
+    _record_reboot_reclaim_state(tmp_path, world, CAPACITY_RECORD_ONLY)
     monkeypatch.setattr(plugin, '_previous_backend_device', lambda: None)
     monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: {
         'candidates': [{'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',
@@ -1631,7 +1741,7 @@ def test_a_leftover_capacity_record_blocks_backend_preflight(host, tmp_path, mon
 
 def test_capacity_record_does_not_block_reboot_reclaim_while_pool_record_exists(host, tmp_path, monkeypatch):
     plugin, service, world = host
-    _record_reboot_reclaim_state(tmp_path, world, pool_record=True)
+    _record_reboot_reclaim_state(tmp_path, world, CAPACITY_AND_POOL_RECORDS)
     monkeypatch.setattr(plugin, '_previous_backend_device', lambda: None)
     monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: {
         'candidates': [{'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdb',
@@ -2001,6 +2111,11 @@ def test_a_host_with_writeback_still_lists_its_disks(host, monkeypatch):
     (('exited', 1), 'backend-4-0123456789abcdef', 5, 'unknown', False),
     # The receipt changed after the inventory snapshot; the decision re-reads it under the host lock.
     (('exited', 1), 'backend-4-0123456789abcdef', 5, 'receipt-changed', False),
+    # A resent prepare for this request waits for the host lock.
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'in-flight', False),
+    # A printed receipt that cannot be read or parsed may be this request's.
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'unreadable', False),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'corrupt', False),
 ])
 def test_query_reports_an_interrupted_preparation_refused_before_change(host, monkeypatch, tmp_path, executor,
                                                                        receipt_request, generation, evidence,
@@ -2009,15 +2124,32 @@ def test_query_reports_an_interrupted_preparation_refused_before_change(host, mo
     unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
     world['executors'][unit] = executor
     state_dir = str(tmp_path / 'state')
-    monkeypatch.setattr(plugin, '_service_state_dir', lambda: None if evidence == 'unknown' else state_dir)
+    if evidence == 'unknown':
+        # A damaged service configuration leaves the state directory unknown.
+        def unreadable_config():
+            raise ValueError('config is not JSON')
+        monkeypatch.setattr(plugin, '_read_service_config', unreadable_config)
+    else:
+        monkeypatch.setattr(plugin, '_service_state_dir', lambda: state_dir)
     executors = os.path.join(plugin.operation_dir, 'executors')
     os.makedirs(executors)
     with open(os.path.join(executors, '%s.stderr' % unit), 'w') as stream:
         json.dump({'error': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED: leftover pool evidence'}, stream)
     printed = {'printed': 'backend-5-0123456789abcdef', 'other-printed': 'backend-4-0123456789abcdef'}
-    with open(os.path.join(executors, '%s.receipt' % unit), 'w') as stream:
+    printed_path = os.path.join(executors, '%s.receipt' % unit)
+    with open(printed_path, 'w') as stream:
         if evidence in printed:
             json.dump({'request_id': printed[evidence], 'stage': 'ARCHIVED'}, stream)
+        elif evidence == 'corrupt':
+            stream.write('{"request_id": "backend-5-')
+    if evidence == 'unreadable':
+        def guarded_open(path, *args):
+            if path == printed_path:
+                raise IOError(errno.EACCES, 'denied', path)
+            return open(path, *args)
+        monkeypatch.setattr(module, 'open', guarded_open, raising=False)
+    logger = Mock()
+    monkeypatch.setattr(module, 'logger', logger)
     if evidence == 'state':
         os.makedirs(os.path.join(state_dir, 'backend-maintenance', 'backend-5-0123456789abcdef'))
     receipt = {'request_id': receipt_request, 'stage': 'APPLIED', 'host_boot_id': 'boot'}
@@ -2029,14 +2161,30 @@ def test_query_reports_an_interrupted_preparation_refused_before_change(host, mo
     if generation is not None:
         command['generation'] = generation
 
-    result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+    if evidence == 'in-flight':
+        with plugin._preparing('backend-5-0123456789abcdef'):
+            result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
+    else:
+        result = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(command)}))
 
     assert result['status'] == 'Succeeded' and result['state']['hostUuid'] == HOST
     expected = {'request_id': 'backend-5-0123456789abcdef', 'stage': 'FAILED_BEFORE_CHANGE',
                 'reason': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED', 'host_boot_id': 'boot'}
     assert result['state']['maintenance'] == (expected if refused else receipt)
+    # The answer is recorded before it is given, so a later prepare for this request is refused.
+    assert os.path.exists(os.path.join(executors, unit + '.refused')) is refused
     # Read-only: the exited unit is neither reset nor started again.
     assert world['executors'][unit] == executor and world['started'] == []
+    if evidence in ('unreadable', 'corrupt'):
+        message = logger.error.call_args[0][0]
+        assert HOST in message and 'backend-5-0123456789abcdef' in message and printed_path in message
+    elif evidence == 'unknown':
+        # Without the service state directory nothing is concluded, and the log says why.
+        message = logger.error.call_args[0][0]
+        assert HOST in message and 'backend-5-0123456789abcdef' in message and plugin.zram_config_path in message
+        assert 'config is not JSON' in logger.warn.call_args[0][0]
+    else:
+        assert not logger.error.called
 
 
 @pytest.mark.parametrize('receipt_request,in_flight,evidence,not_started', [
@@ -2094,32 +2242,65 @@ def test_query_reports_a_preparation_this_host_never_started(host, monkeypatch, 
     assert result['state']['maintenance'] == (expected if not_started else receipt)
     assert world['started'] == []
     assert os.path.exists(os.path.join(plugin.operation_dir, 'executors', unit + '.refused')) is not_started
-    if evidence == 'lock':
+    if evidence in ('lock', 'unreadable'):
         message = logger.error.call_args[0][0]
         assert HOST in message and 'backend-5-0123456789abcdef' in message
-        assert '(host lock)' in message and 'read-only' in message
+        assert ('(host lock)' in message and 'read-only' in message if evidence == 'lock'
+                else '(evidence read %s' % state_dir in message and 'denied' in message)
 
 
-def test_a_prepare_arriving_after_the_not_started_answer_never_starts(host, monkeypatch, tmp_path):
+@pytest.mark.parametrize('executor,reason', [
+    (None, 'BACKEND_PREPARATION_NOT_STARTED'),
+    (('exited', 1), 'BACKEND_MAINTENANCE_FAILED'),
+])
+def test_a_prepare_arriving_after_the_failed_before_change_answer_never_starts(host, monkeypatch, tmp_path,
+                                                                             executor, reason):
     plugin, _, world = host
+    unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
+    if executor:
+        world['executors'][unit] = executor
     monkeypatch.setattr(plugin, '_service_state_dir', lambda: str(tmp_path / 'state'))
     receipt = {'request_id': 'backend-4-0123456789abcdef', 'stage': 'APPLIED', 'host_boot_id': 'boot'}
     monkeypatch.setattr(plugin, '_receipt', lambda kind: dict(receipt))
     monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
-        'hostUuid': host_uuid, 'bootId': 'boot', 'status': 'AVAILABLE', 'maintenance': dict(receipt)})
+        'hostUuid': host_uuid, 'bootId': plugin._current_boot_id(), 'status': 'AVAILABLE',
+        'maintenance': dict(receipt)})
     command = {'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 5}
 
     def call(body):
         return json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(body)}))
 
-    first = call(command)['state']['maintenance']
-    assert first['reason'] == 'BACKEND_PREPARATION_NOT_STARTED'
-    monkeypatch.setattr(plugin, '_current_boot_id', lambda: 'later-boot')
-    # The answer is recorded, so asking again gives the same one.
-    assert call(command)['state']['maintenance'] == first
+    prepare = dict(command, action='prepare', candidateId='candidate:' + 'a' * 64, expectedHostBootId='boot',
+                   expectedPoolGeneration='none', backendCapacityBytes=1 << 30, resetConfirmed=True)
 
-    prepare = call(dict(command, action='prepare', candidateId='candidate:' + 'a' * 64,
-                        expectedHostBootId='boot', expectedPoolGeneration='none',
-                        backendCapacityBytes=1 << 30, resetConfirmed=True))
-    assert (prepare['success'], prepare['reasonCode']) == (False, 'BACKEND_PREPARATION_NOT_STARTED')
+    first = call(command)['state']['maintenance']
+    assert (first['stage'], first['reason'], first['host_boot_id']) == ('FAILED_BEFORE_CHANGE', reason, 'boot')
+    for _ in range(2):
+        # A late or resent prepare is refused for the recorded reason; it neither retires the exited unit
+        # nor starts a new one.
+        assert (call(prepare)['success'], call(prepare)['reasonCode']) == (False, reason)
+        assert world['executors'].get(unit) == executor and world['started'] == []
+    # The Host reboots before the management node closes the task; the exited unit is gone with it.
+    monkeypatch.setattr(plugin, '_current_boot_id', lambda: 'later-boot')
+    world['executors'].pop(unit, None)
+    # The record still refuses this request, so the answer holds in the boot the query is made in.
+    again = call(command)['state']
+    assert again['maintenance'] == dict(first, host_boot_id='later-boot')
+    assert again['maintenance']['host_boot_id'] == again['bootId']
+    assert call(prepare)['reasonCode'] == reason and world['started'] == []
+
+
+def test_an_unreadable_refusal_record_still_refuses_for_the_default_reason(host, monkeypatch, tmp_path):
+    plugin, _, world = host
+    unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
+    executors = os.path.join(plugin.operation_dir, 'executors')
+    if not os.path.isdir(executors):
+        os.makedirs(executors)
+    with open(os.path.join(executors, unit + '.refused'), 'wb') as stream:
+        stream.write(b'\xff\xfe{')
+    prepare = {'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 5, 'action': 'prepare',
+               'candidateId': 'candidate:' + 'a' * 64, 'expectedHostBootId': 'boot',
+               'expectedPoolGeneration': 'none', 'backendCapacityBytes': 1 << 30, 'resetConfirmed': True}
+    reply = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(prepare)}))
+    assert (reply['success'], reply['reasonCode']) == (False, 'BACKEND_PREPARATION_NOT_STARTED')
     assert world['started'] == []
