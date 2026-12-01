@@ -1,5 +1,6 @@
 import mock
 import os
+from oslo_concurrency import processutils
 
 from bm_instance_agent.common import utils as bm_utils
 from bm_instance_agent import exception
@@ -34,6 +35,15 @@ class TestCentOSDriver(base.TestCase):
 
         cmd = ['shutdown', '-h', 'now']
         mock_execute.assert_called_once_with(*cmd)
+
+    @mock.patch('oslo_concurrency.processutils.execute')
+    def test_power_commands_propagate_shutdown_error(self, mock_execute):
+        driver = centos.CentOSDriver()
+        for action, flag in [(driver.stop, '-h'), (driver.reboot, '-r')]:
+            error = processutils.ProcessExecutionError(cmd='shutdown %s now' % flag, exit_code=1, stderr='denied')
+            mock_execute.side_effect = error
+            raised = self.assertRaises(processutils.ProcessExecutionError, action, None)
+            self.assertIs(error, raised)
 
     @mock.patch('bm_instance_agent.systems.linux.driver.open')
     @mock.patch('oslo_concurrency.processutils.execute')
