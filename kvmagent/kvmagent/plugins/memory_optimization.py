@@ -371,23 +371,94 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         with self._preparing_lock:
             return request_id in self._preparing_requests
 
-    def _backend_launch_evidence(self, unit, request_id):
-        """Whether a launch of this request left files; an unknown state directory counts as evidence."""
+    def _backend_launch_evidence(self, unit, request_id, exited=False):
+        """Whether this request may have got past the executor's checks; what cannot be read counts as evidence.
+
+        The executor creates the request directory before it archives anything or writes this request's
+        receipt. An exited executor has left its own records, so then only the directory and a receipt it
+        printed for this request count."""
         state_dir = self._service_state_dir()
         if state_dir is None:
             return True
-        paths = [os.path.join(self.operation_dir, 'executors', '%s.%s' % (unit, kind))
-                 for kind in ('request', 'receipt', 'stderr')]
-        paths.append(os.path.join(state_dir, 'backend-maintenance', request_id))
+        executor = os.path.join(self.operation_dir, 'executors', unit)
+        paths = [os.path.join(state_dir, 'backend-maintenance', request_id)]
+        if not exited:
+            paths += ['%s.%s' % (executor, kind) for kind in ('request', 'receipt', 'stderr')]
         for path in paths:
             try:
                 os.lstat(path)
                 return True
             except OSError as exc:
                 if exc.errno != errno.ENOENT:
-                    # A path that cannot be read is not proof that nothing was launched.
                     return True
-        return False
+        if not exited:
+            return False
+        try:
+            with open('%s.receipt' % executor, 'r') as stream:
+                printed = stream.read()
+        except (IOError, OSError) as exc:
+            return exc.errno != errno.ENOENT
+        if not printed.strip():
+            return False
+        try:
+            printed = json.loads(printed)
+        except ValueError:
+            return True
+        # A refusal prints the zero receipt or the earlier request's receipt.
+        return not isinstance(printed, dict) or (printed.get('request_id') == request_id and bool(printed.get('stage')))
+
+    def _backend_refusal_path(self, request_id):
+        return os.path.join(self.operation_dir, 'executors', 'zstack-memory-backend-%s.refused' % request_id)
+
+    def _backend_failed_before_change(self, host_uuid, request_id):
+        """FAILED_BEFORE_CHANGE for a request without a receipt of its own that provably changed nothing.
+
+        A request that never started is refused for good under the host lock, so its prepare arriving after
+        this answer cannot start it. A request whose executor exited non-zero changed nothing only while
+        neither the executor's request directory nor a receipt it printed for this request exists."""
+        unit = 'zstack-memory-backend-%s' % request_id
+        step = 'not-started record read'
+        try:
+            try:
+                with open(self._backend_refusal_path(request_id), 'r') as stream:
+                    refusal = json.load(stream)
+                if not isinstance(refusal, dict):
+                    raise ValueError('invalid record %r' % refusal)
+                return refusal
+            except (IOError, OSError) as exc:
+                if exc.errno != errno.ENOENT:
+                    raise
+            executor, status = self._executor_state(unit)
+            failed = executor == 'exited' and isinstance(status, INTEGER_TYPES) and status != 0
+            if not failed and (executor != 'absent' or self._preparation_received(request_id)):
+                return None
+            step = 'host lock'
+            with self._host_lock(wait_seconds=0):
+                receipt = self._receipt('backend')
+                if isinstance(receipt, dict) and receipt.get('request_id') == request_id:
+                    return None
+                executor, status = self._executor_state(unit)
+                if executor == 'exited' and isinstance(status, INTEGER_TYPES) and status != 0:
+                    if self._backend_launch_evidence(unit, request_id, exited=True):
+                        return None
+                    return {'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
+                            'reason': self._executor_error(unit, 'BACKEND_MAINTENANCE_FAILED'),
+                            'host_boot_id': self._current_boot_id()}
+                if (executor != 'absent' or self._preparation_received(request_id)
+                        or self._backend_launch_evidence(unit, request_id)):
+                    return None
+                refusal = {'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
+                           'reason': 'BACKEND_PREPARATION_NOT_STARTED', 'host_boot_id': self._current_boot_id()}
+                step = 'not-started record write'
+                self._atomic_write(self._backend_refusal_path(request_id), json.dumps(refusal).encode('utf-8'))
+                return refusal
+        except Converging:
+            # A busy Host is checked again on a later query.
+            return None
+        except (IOError, OSError, ValueError) as exc:
+            logger.error('Host[%s] writeback request %s: checking whether it changed nothing failed (%s): %s'
+                         % (host_uuid, request_id, step, exc))
+            return None
 
     @staticmethod
     def _atomic_write(path, data, mode=0o600):
@@ -516,12 +587,12 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if reason != 'MAINTENANCE_BLOCKS_ACTIVATION':
             return reason
         try:
-            block = self._maintenance_block()
+            block = self._maintenance_block(generation)
         except Converging:
             return reason
         return block['reason'] if block and block.get('generation') == generation else reason
 
-    def _maintenance_block(self):
+    def _maintenance_block(self, generation):
         path = os.path.join(self.operation_dir, self.MAINTENANCE_BLOCK)
         try:
             with open(path, 'r') as stream:
@@ -529,18 +600,18 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         except (IOError, OSError) as exc:
             if exc.errno == errno.ENOENT:
                 return None
-            logger.error('Host[%s] reading the drain refusal record %s failed (read): %s'
-                         % (self._load_host_uuid(), path, exc))
+            logger.error('Host[%s] reading the drain refusal record %s for generation %s failed (read): %s'
+                         % (self._load_host_uuid(), path, generation, exc))
             raise Converging('MAINTENANCE_BLOCK_STATE_UNKNOWN')
         except ValueError as exc:
-            logger.error('Host[%s] reading the drain refusal record %s failed (parse): %s'
-                         % (self._load_host_uuid(), path, exc))
+            logger.error('Host[%s] reading the drain refusal record %s for generation %s failed (parse): %s'
+                         % (self._load_host_uuid(), path, generation, exc))
             raise Converging('MAINTENANCE_BLOCK_STATE_UNKNOWN')
         valid = isinstance(block, dict) and isinstance(block.get('reason'), STRING_TYPES) \
             and isinstance(block.get('generation'), INTEGER_TYPES) and not isinstance(block.get('generation'), bool)
         if not valid:
-            logger.error('Host[%s] reading the drain refusal record %s failed (content): invalid record %r'
-                         % (self._load_host_uuid(), path, block))
+            logger.error('Host[%s] reading the drain refusal record %s for generation %s failed (content): '
+                         'invalid record %r' % (self._load_host_uuid(), path, generation, block))
             raise Converging('MAINTENANCE_BLOCK_STATE_UNKNOWN')
         return block
 
@@ -619,7 +690,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 if known and generation < max(known):
                     raise Rejected('STALE_GENERATION')
                 self._record_applied_generation(generation, 'accepted-generation')
-                block = self._maintenance_block()
+                block = self._maintenance_block(generation)
                 if block and block.get('generation') != generation:
                     self._clear_maintenance_block(generation)
                 self._converge(desired, generation)
@@ -771,40 +842,12 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                         and re.match(r'^[0-9a-f]{32}\Z', operation)
                         and isinstance(generation, INTEGER_TYPES) and not isinstance(generation, bool)
                         and generation > 0):
-                    # The service executor writes this request's receipt before it changes the zram device
-                    # or disk, so a non-zero exit without that receipt refused before any change, and an
-                    # absent unit without that receipt, with no such request in this Agent and with none of the
-                    # files a launch leaves (executor records, the executor's request directory) never started.
                     request_id = 'backend-%d-%s' % (generation, operation[:16])
-                    unit = 'zstack-memory-backend-%s' % request_id
                     receipt = state.get('maintenance')
-                    executor, status = self._executor_state(unit)
-                    other = not isinstance(receipt, dict) or receipt.get('request_id') != request_id
-                    # A later request may rewrite the global receipt; only a failed exit proves a refusal.
-                    if other and executor == 'exited' and isinstance(status, INTEGER_TYPES) and status != 0:
-                        state['maintenance'] = {
-                            'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
-                            'reason': self._executor_error(unit, 'BACKEND_MAINTENANCE_FAILED'),
-                            'host_boot_id': self._current_boot_id()}
-                    elif other and executor == 'absent' and not self._preparation_received(request_id):
-                        try:
-                            # Under the host lock no executor launch interleaves; a busy Host is checked later.
-                            with self._host_lock(wait_seconds=0):
-                                receipt = self._receipt('backend')
-                                if (not self._preparation_received(request_id)
-                                        and (not isinstance(receipt, dict) or receipt.get('request_id') != request_id)
-                                        and self._executor_state(unit)[0] == 'absent'
-                                        and not self._backend_launch_evidence(unit, request_id)):
-                                    state['maintenance'] = {
-                                        'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
-                                        'reason': 'BACKEND_PREPARATION_NOT_STARTED',
-                                        'host_boot_id': self._current_boot_id()}
-                        except Converging:
-                            pass
-                        except (IOError, OSError) as exc:
-                            # Without the host lock the request is left for a later check.
-                            logger.warn('host %s writeback request %s: host lock unavailable for the '
-                                        'not-started check: %s' % (host_uuid, request_id, exc))
+                    if not isinstance(receipt, dict) or receipt.get('request_id') != request_id:
+                        stage = self._backend_failed_before_change(host_uuid, request_id)
+                        if stage:
+                            state['maintenance'] = stage
             result = {'success': True, 'status': 'Succeeded', 'hostUuid': host_uuid, 'state': state}
         except Rejected as exc:
             result = {'success': False, 'status': 'Failed', 'reasonCode': exc.reason,
@@ -1323,8 +1366,12 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 content = render_config(existing, 1, pages, native_sleep_msec(sleep, memtotal_kb))
             except NativeKsmConfigError as exc:
                 raise Rejected(str(exc))
+            restart = os.path.join(os.path.dirname(self.KSM_LOCK), self.KSM_TUNED_RESTART)
             if enabled:
                 if content != existing:
+                    if current_tuned == 'active':
+                        # As in _release_ksm_config, the restart is recorded before the file changes.
+                        self._atomic_write(restart, b'')
                     self._publish_ksm_config(content)
                 subprocess.check_call(['systemctl', 'start', self.KSM_UNIT])
                 # ksmtuned waits for its first monitor interval; apply the values now.
@@ -1333,14 +1380,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 self._write_ksm_sysfs('run', '1')
                 if current_tuned != 'active':
                     subprocess.check_call(['systemctl', 'start', self.KSM_TUNED_UNIT])
-                elif content != existing:
+                elif os.path.exists(restart):
                     # ksmtuned reads its configuration when it starts.
                     subprocess.check_call(['systemctl', 'restart', self.KSM_TUNED_UNIT])
+                if os.path.exists(restart):
+                    os.remove(restart)
             else:
                 subprocess.check_call(['systemctl', 'stop', self.KSM_TUNED_UNIT])
                 subprocess.check_call(['systemctl', 'stop', self.KSM_UNIT])
-                # Stopping ksmtuned on purpose replaces a restart still owed from releasing KSM.
-                restart = os.path.join(os.path.dirname(self.KSM_LOCK), self.KSM_TUNED_RESTART)
+                # Stopping ksmtuned on purpose replaces a restart still owed.
                 if os.path.exists(restart):
                     os.remove(restart)
                 if content != existing:
@@ -2167,6 +2215,13 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             # Each preparation the management node starts is its own request; its resends advance it.
             request_id = 'backend-%d-%s' % (generation, operation[:16])
             with self._preparing(request_id), self._host_lock(self._lock_wait(command)):
+                try:
+                    os.lstat(self._backend_refusal_path(request_id))
+                    # A takeover query already reported this request as never started.
+                    raise Rejected('BACKEND_PREPARATION_NOT_STARTED')
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT:
+                        raise
                 self._finish_recorded_maintenance()
                 receipt = self._receipt('backend')
                 if not (receipt.get('request_id') == request_id and receipt.get('stage') == 'APPLIED'):

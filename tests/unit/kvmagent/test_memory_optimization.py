@@ -273,6 +273,36 @@ def test_unmanaged_ksm_keeps_restarting_a_ksmtuned_left_failed_until_it_runs(hos
     assert commands == [['systemctl', 'restart', plugin.KSM_TUNED_UNIT]] * 3
 
 
+def test_an_enabled_ksm_still_restarts_ksmtuned_after_a_pass_that_stopped_past_the_new_settings(
+        host, tmp_path, monkeypatch):
+    plugin, service, world = host
+    conf = tmp_path / 'ksmtuned.conf'
+    conf.write_text('KSM_MONITOR_INTERVAL=60\n')
+    monkeypatch.setattr(plugin, 'KSM_CONF', str(conf))
+    monkeypatch.setattr(plugin, 'KSM_LOCK', str(tmp_path / 'lock' / 'ksm.lock'))
+    monkeypatch.setattr(plugin, 'NATIVE_KSM_FILES', [str(conf)])
+    monkeypatch.setattr(plugin, '_native_service_state', lambda unit, default: 'active')
+    monkeypatch.setattr(plugin, '_read_ksm_zero_pages', lambda: 'unsupported')
+    monkeypatch.setattr(plugin, '_read_ksm_sysfs', lambda name: '1')
+    monkeypatch.setattr(plugin, '_write_ksm_sysfs', lambda name, value: None)
+    record = tmp_path / 'lock' / plugin.KSM_TUNED_RESTART
+    commands = []
+
+    def systemctl(argv):
+        commands.append(argv)
+        if len(commands) == 1:
+            # The pass stops after the new settings are in the file, before ksmtuned is restarted.
+            raise module.subprocess.CalledProcessError(1, argv)
+    monkeypatch.setattr(module.subprocess, 'check_call', systemctl)
+    with pytest.raises(module.subprocess.CalledProcessError):
+        MemoryOptimizationPlugin._converge_ksm(plugin, {'enabled': True, 'zeroPagesEnabled': None}, 'active')
+    assert ksm_native.MANAGED_BEGIN in conf.read_text() and record.exists()
+    MemoryOptimizationPlugin._converge_ksm(plugin, {'enabled': True, 'zeroPagesEnabled': None}, 'active')
+    assert commands[-1] == ['systemctl', 'restart', plugin.KSM_TUNED_UNIT] and not record.exists()
+    MemoryOptimizationPlugin._converge_ksm(plugin, {'enabled': True, 'zeroPagesEnabled': None}, 'active')
+    assert commands.count(['systemctl', 'restart', plugin.KSM_TUNED_UNIT]) == 1
+
+
 def test_a_disabled_ksm_drops_a_restart_still_owed_and_ksmtuned_stays_stopped(host, tmp_path, monkeypatch):
     plugin, service, world = host
     conf = tmp_path / 'ksmtuned.conf'
@@ -1824,11 +1854,11 @@ def test_a_newer_configuration_does_not_inherit_an_older_drain_refusal(host, mon
     service.pool = None
     result = apply(plugin, 8, desired())
     assert result['reasonCode'] == 'WAITING_FOR_POOL', result
-    assert plugin._maintenance_block() is None
+    assert plugin._maintenance_block(7) is None
     plugin._record_maintenance_block(8, 'X_REASON')
     service.pool = POOL
     assert apply(plugin, 8, desired())['status'] == 'Succeeded'
-    assert plugin._maintenance_block() is None
+    assert plugin._maintenance_block(7) is None
 
 
 def test_the_drain_refusal_record_is_kept_when_the_agent_starts(tmp_path):
@@ -1851,9 +1881,9 @@ def test_a_corrupt_drain_refusal_record_is_unknown_not_absent(host, tmp_path, mo
     monkeypatch.setattr(module, 'logger', logger)
 
     with pytest.raises(Converging, match='MAINTENANCE_BLOCK_STATE_UNKNOWN'):
-        plugin._maintenance_block()
+        plugin._maintenance_block(7)
     message = logger.error.call_args[0][0]
-    assert HOST in message and path in message and '(parse)' in message
+    assert HOST in message and path in message and '(parse)' in message and 'generation 7' in message
 
 
 def test_an_unreadable_drain_refusal_record_is_unknown_not_absent(host, monkeypatch):
@@ -1870,9 +1900,9 @@ def test_an_unreadable_drain_refusal_record_is_unknown_not_absent(host, monkeypa
     monkeypatch.setattr(module, 'logger', logger)
 
     with pytest.raises(Converging, match='MAINTENANCE_BLOCK_STATE_UNKNOWN'):
-        plugin._maintenance_block()
+        plugin._maintenance_block(7)
     message = logger.error.call_args[0][0]
-    assert HOST in message and '(read)' in message and 'permission denied' in message
+    assert HOST in message and '(read)' in message and 'permission denied' in message and 'generation 7' in message
     assert os.path.join(plugin.operation_dir, plugin.MAINTENANCE_BLOCK) in message
 
 
@@ -1958,22 +1988,41 @@ def test_a_host_with_writeback_still_lists_its_disks(host, monkeypatch):
     assert result['state'] == {'hostUuid': HOST, 'status': 'AVAILABLE'}
 
 
-@pytest.mark.parametrize('executor,receipt_request,generation,refused', [
-    (('exited', 1), 'backend-4-0123456789abcdef', 5, True),
-    (('running', None), 'backend-4-0123456789abcdef', 5, False),
-    (('exited', 1), 'backend-5-0123456789abcdef', 5, False),
-    (('exited', 1), 'backend-4-0123456789abcdef', None, False),
-    (('exited', 0), 'backend-4-0123456789abcdef', 5, False),
+@pytest.mark.parametrize('executor,receipt_request,generation,evidence,refused', [
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, None, True),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'other-printed', True),
+    (('running', None), 'backend-4-0123456789abcdef', 5, None, False),
+    (('exited', 1), 'backend-5-0123456789abcdef', 5, None, False),
+    (('exited', 1), 'backend-4-0123456789abcdef', None, None, False),
+    (('exited', 0), 'backend-4-0123456789abcdef', 5, None, False),
+    # The global receipt was rewritten by a later request after this one got past its checks.
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'state', False),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'printed', False),
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'unknown', False),
+    # The receipt changed after the inventory snapshot; the decision re-reads it under the host lock.
+    (('exited', 1), 'backend-4-0123456789abcdef', 5, 'receipt-changed', False),
 ])
-def test_query_reports_an_interrupted_preparation_refused_before_change(host, monkeypatch, executor,
-                                                                       receipt_request, generation, refused):
+def test_query_reports_an_interrupted_preparation_refused_before_change(host, monkeypatch, tmp_path, executor,
+                                                                       receipt_request, generation, evidence,
+                                                                       refused):
     plugin, _, world = host
     unit = 'zstack-memory-backend-backend-5-0123456789abcdef'
     world['executors'][unit] = executor
-    os.makedirs(os.path.join(plugin.operation_dir, 'executors'))
-    with open(os.path.join(plugin.operation_dir, 'executors', '%s.stderr' % unit), 'w') as stream:
+    state_dir = str(tmp_path / 'state')
+    monkeypatch.setattr(plugin, '_service_state_dir', lambda: None if evidence == 'unknown' else state_dir)
+    executors = os.path.join(plugin.operation_dir, 'executors')
+    os.makedirs(executors)
+    with open(os.path.join(executors, '%s.stderr' % unit), 'w') as stream:
         json.dump({'error': 'BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED: leftover pool evidence'}, stream)
+    printed = {'printed': 'backend-5-0123456789abcdef', 'other-printed': 'backend-4-0123456789abcdef'}
+    with open(os.path.join(executors, '%s.receipt' % unit), 'w') as stream:
+        if evidence in printed:
+            json.dump({'request_id': printed[evidence], 'stage': 'ARCHIVED'}, stream)
+    if evidence == 'state':
+        os.makedirs(os.path.join(state_dir, 'backend-maintenance', 'backend-5-0123456789abcdef'))
     receipt = {'request_id': receipt_request, 'stage': 'APPLIED', 'host_boot_id': 'boot'}
+    current = dict(receipt, request_id='backend-5-0123456789abcdef') if evidence == 'receipt-changed' else receipt
+    monkeypatch.setattr(plugin, '_receipt', lambda kind: dict(current))
     monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
         'hostUuid': host_uuid, 'bootId': 'boot', 'status': 'AVAILABLE', 'maintenance': dict(receipt)})
     command = {'hostUuid': HOST, 'operationUuid': OPERATION}
@@ -2021,6 +2070,8 @@ def test_query_reports_a_preparation_this_host_never_started(host, monkeypatch, 
         def host_lock(wait_seconds=None):
             raise OSError(errno.EROFS, 'read-only', 'lock')
         monkeypatch.setattr(plugin, '_host_lock', host_lock)
+    logger = Mock()
+    monkeypatch.setattr(module, 'logger', logger)
     receipt = {'request_id': receipt_request, 'stage': 'APPLIED', 'host_boot_id': 'boot'}
     monkeypatch.setattr(plugin, '_receipt', lambda kind: dict(receipt))
     monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
@@ -2041,4 +2092,34 @@ def test_query_reports_a_preparation_this_host_never_started(host, monkeypatch, 
                 'reason': 'BACKEND_PREPARATION_NOT_STARTED', 'host_boot_id': 'boot'}
     assert result['status'] == 'Succeeded'
     assert result['state']['maintenance'] == (expected if not_started else receipt)
+    assert world['started'] == []
+    assert os.path.exists(os.path.join(plugin.operation_dir, 'executors', unit + '.refused')) is not_started
+    if evidence == 'lock':
+        message = logger.error.call_args[0][0]
+        assert HOST in message and 'backend-5-0123456789abcdef' in message
+        assert '(host lock)' in message and 'read-only' in message
+
+
+def test_a_prepare_arriving_after_the_not_started_answer_never_starts(host, monkeypatch, tmp_path):
+    plugin, _, world = host
+    monkeypatch.setattr(plugin, '_service_state_dir', lambda: str(tmp_path / 'state'))
+    receipt = {'request_id': 'backend-4-0123456789abcdef', 'stage': 'APPLIED', 'host_boot_id': 'boot'}
+    monkeypatch.setattr(plugin, '_receipt', lambda kind: dict(receipt))
+    monkeypatch.setattr(plugin, '_writeback_inventory', lambda host_uuid: {
+        'hostUuid': host_uuid, 'bootId': 'boot', 'status': 'AVAILABLE', 'maintenance': dict(receipt)})
+    command = {'hostUuid': HOST, 'operationUuid': OPERATION, 'generation': 5}
+
+    def call(body):
+        return json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps(body)}))
+
+    first = call(command)['state']['maintenance']
+    assert first['reason'] == 'BACKEND_PREPARATION_NOT_STARTED'
+    monkeypatch.setattr(plugin, '_current_boot_id', lambda: 'later-boot')
+    # The answer is recorded, so asking again gives the same one.
+    assert call(command)['state']['maintenance'] == first
+
+    prepare = call(dict(command, action='prepare', candidateId='candidate:' + 'a' * 64,
+                        expectedHostBootId='boot', expectedPoolGeneration='none',
+                        backendCapacityBytes=1 << 30, resetConfirmed=True))
+    assert (prepare['success'], prepare['reasonCode']) == (False, 'BACKEND_PREPARATION_NOT_STARTED')
     assert world['started'] == []
