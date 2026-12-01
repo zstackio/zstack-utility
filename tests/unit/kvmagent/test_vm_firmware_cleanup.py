@@ -10,7 +10,7 @@ import weakref
 import tempfile
 import unittest
 from unittest.mock import Mock
-from lxml import etree
+import xml.etree.ElementTree as etree
 
 SOURCE = pathlib.Path(__file__).parents[3] / "kvmagent" / "kvmagent" / "plugins" / "vm_plugin.py"
 TREE = ast.parse(SOURCE.read_text())
