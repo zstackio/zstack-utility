@@ -40,12 +40,13 @@ class FakeService(object):
         self.pool_reason = 'NO_QUALIFIED_MANAGED_POOL: VM_INVENTORY_EMPTY'
         self.backend_resource = {}
         self.backend_view = {'claimed': True}
+        self.mode = 'reclaim'
 
     def __call__(self, action, payload):
         self.calls.append((action, dict(payload)))
         if action == 'status':
             return {'host_zram': {'pool_generation': self.pool, 'reason': None if self.pool else self.pool_reason},
-                    'mode': 'reclaim',
+                    'mode': self.mode,
                     'lifecycle': {'paused': self.paused}, 'maintenance_blocks_activation': self.maintenance,
                     'pending_operations': None, 'backend_resource': dict(self.backend_resource)}
         if action == 'host-cpu-state':
@@ -667,9 +668,19 @@ def test_a_pool_reconciling_unknown_operations_is_not_drained(host):
 
 def test_first_enable_authorizes_the_packaged_config_then_waits_for_the_pool(host, tmp_path):
     plugin, service, world = host
+    service.mode = 'observe'
     (tmp_path / 'config.json').write_text(json.dumps({'managed': True, 'mode': 'observe',
                                                       'resource_authorized': False}))
     service.pool = None
+    run_command = plugin._bounded_command_output
+
+    def restart(argv, timeout):
+        result = run_command(argv, timeout)
+        if argv[:2] == ['systemctl', 'restart']:
+            service.mode = 'reclaim'
+        return result
+
+    plugin._bounded_command_output = restart
     first = apply(plugin, 1, desired())
     assert first['status'] == 'Converging' and first['reasonCode'] == 'SERVICE_STARTING'
     config = json.loads((tmp_path / 'config.json').read_text())
@@ -680,6 +691,118 @@ def test_first_enable_authorizes_the_packaged_config_then_waits_for_the_pool(hos
     assert service.efficiency is True
     service.pool = POOL
     assert apply(plugin, 1, desired())['status'] == 'Succeeded'
+
+
+def test_first_enable_retries_reclaim_restart_after_config_write(host, tmp_path, monkeypatch):
+    plugin, service, world = host
+    service.mode = 'observe'
+    config_path = tmp_path / 'config.json'
+    config_path.write_text(json.dumps({'managed': True, 'mode': 'observe',
+                                       'resource_authorized': False, 'device': '/dev/zram0'}))
+    restarts = []
+    errors = []
+    monkeypatch.setattr(module.logger, 'error', errors.append)
+
+    def restart(argv, timeout):
+        if argv[:2] == ['systemctl', 'restart']:
+            restarts.append(argv)
+            if len(restarts) == 1:
+                raise module.subprocess.CalledProcessError(1, argv)
+            service.mode = 'reclaim'
+        return ''
+
+    monkeypatch.setattr(plugin, '_bounded_command_output', restart)
+    first = apply(plugin, 1, desired())
+    assert first['status'] == 'Converging' and first['reasonCode'] == 'SERVICE_STARTING', first
+    assert json.loads(config_path.read_text())['resource_authorized'] is True
+    second = apply(plugin, 1, desired())
+    assert len(restarts) == 2
+    assert service.mode == 'reclaim'
+    assert second['status'] == 'Succeeded', second
+    assert len(errors) == 1
+    assert 'Host[%s]' % HOST in errors[0]
+    assert 'zram-memory.service' in errors[0] and 'exit status 1' in errors[0]
+
+
+def test_reclaim_restart_waits_for_status_after_service_recovers(host, tmp_path, monkeypatch):
+    plugin, service, world = host
+    service.mode = 'observe'
+    (tmp_path / 'config.json').write_text(json.dumps({'managed': True, 'mode': 'reclaim',
+                                                      'resource_authorized': True}))
+    status_unavailable = {'remaining': 2}
+    restarts = []
+    original_service = plugin._service
+
+    def service_call(action, payload=None, resource=None):
+        if action == 'status':
+            if status_unavailable['remaining']:
+                status_unavailable['remaining'] -= 1
+                raise Rejected('SERVICE_STATUS_TEMPORARILY_UNAVAILABLE')
+            return {'mode': service.mode}
+        return original_service(action, payload, resource)
+
+    def restart(argv, timeout):
+        if argv[:2] == ['systemctl', 'restart']:
+            restarts.append(argv)
+            service.mode = 'reclaim'
+        return ''
+
+    monkeypatch.setattr(plugin, '_service', service_call)
+    monkeypatch.setattr(plugin, '_bounded_command_output', restart)
+    with pytest.raises(Converging):
+        plugin._authorize_reclaim()
+    assert not restarts
+    with pytest.raises(Converging):
+        plugin._authorize_reclaim()
+    plugin._authorize_reclaim()
+    assert len(restarts) == 1 and service.mode == 'reclaim'
+
+
+@pytest.mark.parametrize('status', [{}, {'mode': 'starting'}])
+def test_reclaim_restart_waits_for_unknown_service_mode(host, tmp_path, monkeypatch, status):
+    plugin, service, world = host
+    (tmp_path / 'config.json').write_text(json.dumps({'managed': True, 'mode': 'reclaim',
+                                                      'resource_authorized': True}))
+    restarts = []
+
+    def service_call(action, payload=None, resource=None):
+        if action == 'status':
+            return status
+        return service(action, payload or {})
+
+    monkeypatch.setattr(plugin, '_service', service_call)
+    monkeypatch.setattr(plugin, '_bounded_command_output', lambda argv, timeout: restarts.append(argv))
+    with pytest.raises(Converging):
+        plugin._authorize_reclaim()
+    assert not restarts
+
+
+def test_host_lock_accepts_a_directory_created_concurrently(host, monkeypatch):
+    plugin, service, world = host
+    makedirs = os.makedirs
+
+    def race(pathname, mode=0o777):
+        makedirs(pathname, mode)
+        raise OSError(errno.EEXIST, 'already created', pathname)
+
+    monkeypatch.setattr(module.os, 'makedirs', race)
+    with plugin._host_lock():
+        pass
+    assert os.path.exists(os.path.join(plugin.operation_dir, plugin.HOST_LOCK))
+
+
+@pytest.mark.parametrize('trailing_blank_lines', [0, 1, 2])
+def test_ksmtuned_config_round_trip_preserves_customer_trailing_blank_lines(trailing_blank_lines):
+    customer = 'KSM_MONITOR_INTERVAL=60\n' + ('\n' * trailing_blank_lines)
+    rendered = ksm_native.render_config(customer, 1, 2000, 20)
+    assert ksm_native.render_config(rendered, 1, 2000, 20) == rendered
+    assert ksm_native.remove_config(rendered) == customer
+
+
+def test_removing_a_legacy_ksmtuned_block_preserves_the_blank_line_outside_it():
+    legacy = ('KSM_MONITOR_INTERVAL=60\n\n' + ksm_native.MANAGED_BEGIN + '\n'
+              '# CONFIG_REVISION=1\nKSM_NPAGES_MIN=2000\n' + ksm_native.MANAGED_END + '\n')
+    assert ksm_native.remove_config(legacy) == 'KSM_MONITOR_INTERVAL=60\n\n'
 
 
 def test_drain_runs_once_and_completes_from_the_native_check(host):

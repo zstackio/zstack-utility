@@ -344,7 +344,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     def _host_lock(self, wait_seconds=None):
         """Serialize host changes between concurrent requests to this Agent."""
         if not os.path.isdir(self.operation_dir):
-            os.makedirs(self.operation_dir, 0o700)
+            try:
+                os.makedirs(self.operation_dir, 0o700)
+            except OSError as exc:
+                if exc.errno != errno.EEXIST or not os.path.isdir(self.operation_dir):
+                    raise
         deadline = linux.monotime() + (self.communication_seconds if wait_seconds is None else wait_seconds)
         with open(os.path.join(self.operation_dir, self.HOST_LOCK), 'a') as lock:
             while True:
@@ -1909,21 +1913,42 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     def _authorize_reclaim(self):
         """The packaged config starts in observe mode; the first ZRAM enable authorizes reclaim."""
         config = self._read_service_config()
+        config_changed = False
         if config.get('managed') is not True:
             raise Rejected('SERVICE_CONFIG_NOT_MANAGED')
+
+        def running_mode():
+            try:
+                status = self._service('status')
+            except (IOError, OSError, RuntimeError, Rejected, ValueError, stdlib_http.HTTPException):
+                raise Converging('SERVICE_STARTING')
+            return status.get('mode')
+
         if config.get('mode') == 'reclaim' and config.get('resource_authorized') is True:
-            return
-        if config.get('mode') != 'observe' or config.get('resource_authorized') is not False:
+            service_mode = running_mode()
+            if service_mode == 'reclaim':
+                return
+            if service_mode != 'observe':
+                raise Converging('SERVICE_STARTING')
+        elif config.get('mode') == 'observe' and config.get('resource_authorized') is False:
+            config['mode'] = 'reclaim'
+            config['resource_authorized'] = True
+            self._atomic_write(self.zram_config_path,
+                               json.dumps(config, sort_keys=True, indent=2).encode('utf-8') + b'\n')
+            config_changed = True
+        else:
             raise Rejected('SERVICE_CONFIG_UNEXPECTED')
-        config['mode'] = 'reclaim'
-        config['resource_authorized'] = True
-        self._atomic_write(self.zram_config_path,
-                           json.dumps(config, sort_keys=True, indent=2).encode('utf-8') + b'\n')
+        command = ['systemctl', 'restart', self.MANAGED_ZRAM_UNIT]
         try:
-            self._bounded_command_output(['systemctl', 'restart', self.MANAGED_ZRAM_UNIT], 30)
-        except (IOError, OSError, RuntimeError, subprocess.CalledProcessError):
-            pass
-        raise Converging('SERVICE_STARTING')
+            self._bounded_command_output(command, 30)
+        except (IOError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            logger.error('Host[%s] failed to restart unit[%s] with command[%s]: %s' %
+                         (self._load_host_uuid(), self.MANAGED_ZRAM_UNIT, command, exc))
+            raise Converging('SERVICE_STARTING')
+        if config_changed:
+            raise Converging('SERVICE_STARTING')
+        if running_mode() != 'reclaim':
+            raise Converging('SERVICE_STARTING')
 
     def _converge_service(self, desired, generation, control, capabilities):
         zram, writeback = desired['zram'], desired['writeback']
