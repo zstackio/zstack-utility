@@ -595,12 +595,15 @@ class RestoreMysqlPacketTest(unittest.TestCase):
 
             def execute(command):
                 self.assertEqual(128 << 20, current[0])
+                arguments = shlex.split(command)
+                self.assertNotIn("--abort-source-on-error", arguments)
                 if "show databases" in command:
+                    self.assertIn("-e", arguments)
                     return 0, "zstack\n", ""
                 return (
                     0,
                     "volume-uuid\tvolume\told-path"
-                    if "source " in command
+                    if "<" in arguments
                     else "",
                     "",
                 )
@@ -681,7 +684,7 @@ class RestoreMysqlPacketTest(unittest.TestCase):
             self.assertEqual(4 << 20, current[0])
             self.assertEqual([backup], list(Path(directory).iterdir()))
 
-    def test_precheck_preserves_source_error_when_limit_restore_fails(self):
+    def test_precheck_preserves_sql_file_error_when_limit_restore_fails(self):
         tree = ast.parse(SOURCE.read_text())
         helpers = packet_helpers(tree)
         cls = next(
@@ -707,7 +710,7 @@ class RestoreMysqlPacketTest(unittest.TestCase):
             "shell_return_stdout_stderr": lambda command: (
                 1,
                 "",
-                "original source SQL error",
+                "original SQL file error",
             ),
             "shell_quote": shlex.quote,
             "contextmanager": contextmanager,
@@ -723,8 +726,8 @@ class RestoreMysqlPacketTest(unittest.TestCase):
             packet_namespace(namespace),
         )
         obj = SimpleNamespace(hostname="localhost", port=3306)
-        with self.assertRaisesRegex(ValueError, "original source SQL error"):
-            namespace["execute_sql"](obj, "", "source /tmp/backup.sql")
+        with self.assertRaisesRegex(ValueError, "original SQL file error"):
+            namespace["execute_sql"](obj, "", sql_file="/tmp/backup.sql")
         self.assertEqual(1, len(warnings))
 
     def test_precheck_cleans_table_and_file_after_failures(self):
@@ -751,13 +754,14 @@ class RestoreMysqlPacketTest(unittest.TestCase):
                     created.append(result[1])
                     return result
 
-                def execute(password, sql):
-                    if sql.startswith("show databases"):
-                        return 0, "zstack\n", ""
-                    if "source " in sql:
+                def execute(password, sql=None, *, sql_file=None):
+                    if sql_file is not None:
+                        self.assertEqual(created[-1], sql_file)
                         if raises:
                             raise RuntimeError("packet setup failed")
-                        return 1, "", "invalid source SQL"
+                        return 1, "", "invalid SQL file"
+                    if sql.startswith("show databases"):
+                        return 0, "zstack\n", ""
                     if "drop table if exists `TempVolumeEO`" in sql:
                         cleaned.append(sql)
                     return 0, "", ""
@@ -799,7 +803,7 @@ class RestoreMysqlPacketTest(unittest.TestCase):
                 check.check_fail_list = []
                 with self.assertRaisesRegex(
                     RuntimeError,
-                    "packet setup failed" if raises else "invalid source SQL",
+                    "packet setup failed" if raises else "invalid SQL file",
                 ):
                     check.run(
                         SimpleNamespace(
@@ -809,7 +813,7 @@ class RestoreMysqlPacketTest(unittest.TestCase):
                 self.assertEqual(
                     1,
                     len(cleaned),
-                    "precheck must remove TempVolumeEO after a failed source",
+                    "precheck must remove TempVolumeEO after a failed import",
                 )
                 self.assertTrue(
                     created and all(not Path(p).exists() for p in created),
@@ -865,7 +869,7 @@ class RestoreMysqlPacketTest(unittest.TestCase):
                     )
                 self.assertEqual(1 if import_fails else 0, len(warnings))
 
-    def test_precheck_uses_same_limit_and_keeps_source_errors(self):
+    def test_precheck_runs_sql_file_in_batch_and_keeps_errors(self):
         tree = ast.parse(SOURCE.read_text())
         helpers = packet_helpers(tree)
         cls = next(
@@ -880,15 +884,22 @@ class RestoreMysqlPacketTest(unittest.TestCase):
             if isinstance(n, ast.FunctionDef) and n.name == "execute_sql"
         )
         current = [4 << 20]
+        sql_file = "/tmp/precheck file's.sql"
 
         def set_limit(command):
             set_packet_value(command, current)
 
         def execute(command):
             self.assertGreaterEqual(current[0], 128 << 20)
-            self.assertIn("--abort-source-on-error", command)
-            self.assertIn("--max-allowed-packet=1G", command)
-            return 1, "", "source failed"
+            arguments = shlex.split(command)
+            self.assertIn("--max-allowed-packet=1G", arguments)
+            self.assertIn("--batch", arguments)
+            self.assertIn("--skip-force", arguments)
+            self.assertIn("--database=zstack", arguments)
+            self.assertNotIn("--abort-source-on-error", arguments)
+            self.assertNotIn("-e", arguments)
+            self.assertEqual(["<", sql_file], arguments[-2:])
+            return 1, "", "SQL file failed"
 
         def prepare(command):
             snapshot = current[0]
@@ -912,8 +923,8 @@ class RestoreMysqlPacketTest(unittest.TestCase):
             packet_namespace(namespace),
         )
         obj = type("Precheck", (), {"port": 3306, "hostname": "localhost"})()
-        with self.assertRaisesRegex(RuntimeError, "source failed"):
-            namespace["execute_sql"](obj, "", "source /tmp/backup.sql")
+        with self.assertRaisesRegex(RuntimeError, "SQL file failed"):
+            namespace["execute_sql"](obj, "", sql_file=sql_file)
         self.assertEqual(4 << 20, current[0])
 
     def test_restore_preserves_packet_limit_and_import_result(self):
