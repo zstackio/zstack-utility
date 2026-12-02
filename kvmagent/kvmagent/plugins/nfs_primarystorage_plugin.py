@@ -10,6 +10,7 @@ import traceback
 
 import zstacklib.utils.uuidhelper as uuidhelper
 from kvmagent import kvmagent
+from kvmagent.volume import download_verifier, driver_factory, imagestore_commands
 from kvmagent.plugins.imagestore import ImageStoreClient
 from zstacklib.utils import jsonobject
 from zstacklib.utils import lock
@@ -703,13 +704,18 @@ class NfsPrimaryStoragePlugin(kvmagent.KvmAgent):
     @kvmagent.replyerror
     def download_from_imagestore(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
+        encryption = imagestore_commands.resolve_pull_encryption(cmd, cmd.sourceImageUuid)
         mount_path = self.mount_path.get(cmd.uuid)
         self.check_nfs_mounted(mount_path)
         cachedir = None if cmd.isData else mount_path
-        self.imagestore_client.download_from_imagestore(cachedir, cmd.hostname, cmd.backupStorageInstallPath, cmd.primaryStorageInstallPath, cmd.concurrency, task_spec=cmd)
+        self.imagestore_client.download_from_imagestore(cachedir, cmd.hostname, cmd.backupStorageInstallPath,
+                                                         cmd.primaryStorageInstallPath, cmd.concurrency,
+                                                         task_spec=cmd, encryption=encryption)
         if cmd.isData:
             self.imagestore_client.clean_meta(cmd.primaryStorageInstallPath)
         rsp = NfsResponse()
+        rsp.luksVerified = bool(download_verifier.verify_downloaded_volume(
+            cmd, cmd.sourceImageUuid, cmd.primaryStorageInstallPath))
         self._set_capacity_to_response(cmd.uuid, rsp)
         return jsonobject.dumps(rsp)
 
@@ -875,15 +881,9 @@ class NfsPrimaryStoragePlugin(kvmagent.KvmAgent):
             if not os.path.exists(dirname):
                 os.makedirs(dirname)
 
-            if cmd.volumeFormat == "raw":
-                linux.raw_create(cmd.installUrl, cmd.size)
-            else:  # default: cmd.volumeFormat == "qcow2"
-                if cmd.backingFile:
-                    linux.qcow2_create_with_backing_file_and_cmd(cmd.backingFile, cmd.installUrl, cmd)
-                else:
-                    linux.qcow2_create_with_cmd(cmd.installUrl, cmd.size, cmd)
+            return driver_factory.get_file_driver(cmd).create_empty()
         try:
-            _create_dir_and_file()
+            rsp.luksVerified = _create_dir_and_file() is True
         except Exception as e:
             logger.warn(linux.get_exception_stacktrace())
             rsp.error = 'unable to create empty volume[uuid:%s, name:%s], %s' % (cmd.uuid, cmd.name, str(e))
@@ -955,7 +955,7 @@ class NfsPrimaryStoragePlugin(kvmagent.KvmAgent):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         rsp = CreateVolumeWithBackingRsp()
 
-        self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installUrl, cmd)
+        rsp.luksVerified = self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installUrl, cmd) is True
         self.create_meta_file(cmd, size=os.path.getsize(cmd.templatePathInCache))
         rsp.size = linux.qcow2_get_virtual_size(cmd.installUrl)
         rsp.actualSize = os.path.getsize(cmd.installUrl)
@@ -972,7 +972,7 @@ class NfsPrimaryStoragePlugin(kvmagent.KvmAgent):
             return jsonobject.dumps(rsp)
 
         try:
-            self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installUrl, cmd)
+            rsp.luksVerified = self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installUrl, cmd) is True
             logger.debug('successfully create root volume[%s] from template in cache[%s]' % (cmd.installUrl, cmd.templatePathInCache))
             self.create_meta_file(cmd, size=os.path.getsize(cmd.templatePathInCache))
             self._set_capacity_to_response(cmd.uuid, rsp)
@@ -993,7 +993,7 @@ class NfsPrimaryStoragePlugin(kvmagent.KvmAgent):
         if not os.path.exists(dirname):
             os.makedirs(dirname, 0o775)
 
-        linux.qcow2_clone_with_cmd(backing_path, vol_path, cmd)
+        return driver_factory.get_file_driver(cmd).create_with_backing(backing_path, vol_path)
 
     def create_meta_file(self, cmd, **kwargs):
         meta = VolumeMeta()

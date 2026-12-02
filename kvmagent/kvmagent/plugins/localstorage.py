@@ -6,11 +6,12 @@ import traceback
 
 import zstacklib.utils.uuidhelper as uuidhelper
 from kvmagent import kvmagent
+from kvmagent.volume import download_verifier, driver_factory, imagestore_commands
 from kvmagent.plugins.imagestore import ImageStoreClient
 from kvmagent.plugins.nvram import nvram
 from zstacklib.utils import jsonobject
-from zstacklib.utils import qcow2
 from zstacklib.utils import linux
+from zstacklib.utils import qcow2
 from zstacklib.utils import shell
 from zstacklib.utils import traceable_shell
 from zstacklib.utils import rollback
@@ -882,7 +883,7 @@ class LocalStoragePlugin(kvmagent.KvmAgent):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         rsp = CreateEmptyVolumeRsp()
         try:
-            self.do_create_empty_volume(cmd)
+            rsp.luksVerified = self.do_create_empty_volume(cmd) is True
         except Exception as e:
             logger.warn(linux.get_exception_stacktrace())
             rsp.error = 'unable to create empty volume[uuid:%s, name:%s], %s' % (cmd.volumeUuid, cmd.name, str(e))
@@ -899,20 +900,14 @@ class LocalStoragePlugin(kvmagent.KvmAgent):
         if not os.path.exists(dirname):
             os.makedirs(dirname)
 
-        if cmd.volumeFormat == "raw":
-            linux.raw_create(cmd.installUrl, cmd.size)
-        else:  # default: cmd.volumeFormat == "qcow2"
-            if cmd.backingFile:
-                linux.qcow2_create_with_backing_file_and_cmd(cmd.backingFile, cmd.installUrl, cmd, cmd.size)
-            else:
-                linux.qcow2_create_with_cmd(cmd.installUrl, cmd.size, cmd)
+        return driver_factory.get_file_driver(cmd).create_empty(volume_size=cmd.size)
 
     @kvmagent.replyerror
     def create_volume_with_backing(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         rsp = CreateVolumeWithBackingRsp()
 
-        self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installPath, cmd)
+        rsp.luksVerified = self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installPath, cmd) is True
         rsp.size = linux.qcow2_get_virtual_size(cmd.installPath)
         rsp.actualSize = os.path.getsize(cmd.installPath)
         rsp.totalCapacity, rsp.availableCapacity = self._get_disk_capacity(cmd.storagePath)
@@ -929,7 +924,7 @@ class LocalStoragePlugin(kvmagent.KvmAgent):
             logger.debug('error: %s: %s' % (rsp.error, cmd.templatePathInCache))
             return jsonobject.dumps(rsp)
 
-        self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installUrl, cmd)
+        rsp.luksVerified = self.do_create_volume_with_backing(cmd.templatePathInCache, cmd.installUrl, cmd) is True
         rsp.totalCapacity, rsp.availableCapacity = self._get_disk_capacity(cmd.storagePath)
         rsp.size, rsp.actualSize = linux.qcow2_size_and_actual_size(cmd.installUrl)
         return jsonobject.dumps(rsp)
@@ -940,7 +935,7 @@ class LocalStoragePlugin(kvmagent.KvmAgent):
         if not os.path.exists(dirname):
             os.makedirs(dirname, 0o775)
 
-        linux.qcow2_clone_with_cmd(backing_path, vol_path, cmd)
+        return driver_factory.get_file_driver(cmd).create_with_backing(backing_path, vol_path)
 
     @kvmagent.replyerror
     def delete(self, req):
@@ -1050,11 +1045,16 @@ class LocalStoragePlugin(kvmagent.KvmAgent):
     @kvmagent.replyerror
     def download_from_imagestore(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
+        encryption = imagestore_commands.resolve_pull_encryption(cmd, cmd.sourceImageUuid)
         cachedir = None if cmd.isData else cmd.storagePath
-        self.imagestore_client.download_from_imagestore(cachedir, cmd.hostname, cmd.backupStorageInstallPath, cmd.primaryStorageInstallPath, cmd.concurrency, task_spec=cmd)
+        self.imagestore_client.download_from_imagestore(cachedir, cmd.hostname, cmd.backupStorageInstallPath,
+                                                         cmd.primaryStorageInstallPath, cmd.concurrency,
+                                                         task_spec=cmd, encryption=encryption)
         if cmd.isData:
             self.imagestore_client.clean_meta(cmd.primaryStorageInstallPath)
         rsp = AgentResponse()
+        rsp.luksVerified = bool(download_verifier.verify_downloaded_volume(
+            cmd, cmd.sourceImageUuid, cmd.primaryStorageInstallPath))
         rsp.totalCapacity, rsp.availableCapacity = self._get_disk_capacity(cmd.storagePath)
         return jsonobject.dumps(rsp)
 
@@ -1097,7 +1097,3 @@ class LocalStoragePlugin(kvmagent.KvmAgent):
 
         rsp.hashValue = secret.get_image_hash(cmd.installPath)
         return jsonobject.dumps(rsp)
-
-
-
-

@@ -12,6 +12,9 @@ from kvmagent.plugins import vm_plugin
 from tests.unit.kvmagent.test_vm_plugin_handlers import TestVmStartCmdXmlBuild as _XmlBuilder
 
 
+pytestmark = pytest.mark.usefixtures('configured_volume_extensions', 'plain_volume_metadata')
+
+
 @pytest.fixture(autouse=True)
 def default_emulator_version(monkeypatch):
     monkeypatch.setattr(vm_plugin.qemu, 'get_version_from_exe_file2',

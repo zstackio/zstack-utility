@@ -24,7 +24,7 @@ imagestore = _load_imagestore_module()
 
 
 @pytest.fixture
-def backup(monkeypatch):
+def backup(monkeypatch, configured_volume_extensions):
     client = imagestore.ImageStoreClient()
     linux = MagicMock()
     linux.create_temp_file.return_value = '/tmp/backup-progress'
