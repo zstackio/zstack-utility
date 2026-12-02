@@ -389,44 +389,61 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         the directory it only sets aside records of an earlier preparation (an unreset failed receipt, the
         pool record of an earlier boot) and touches no disk."""
         state_dir = self._service_state_dir()
-        if state_dir is None:
-            if not self._managed_service_installed() and not os.path.exists(self.service_binary):
-                # The executor is the service's binary; a Host without the service ran none.
-                return False
-            logger.error('host %s writeback request %s: the ZRAM service state directory in %s is unreadable or '
-                         'unset; the request stays unconfirmed' % (host_uuid, request_id, self.zram_config_path))
-            return None
-        path = os.path.join(state_dir, 'backend-maintenance', request_id)
-        try:
-            os.lstat(path)
-            return True
-        except OSError as exc:
-            if exc.errno != errno.ENOENT:
-                return self._unreadable_evidence(host_uuid, request_id, path, exc)
+        if state_dir is not None:
+            path = os.path.join(state_dir, 'backend-maintenance', request_id)
+            try:
+                os.lstat(path)
+                return True
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    return self._unreadable_evidence(host_uuid, request_id, path, exc)
+        # The printed receipt is the Agent's own file; it is kept when the service is removed.
         path = os.path.join(self.operation_dir, 'executors', '%s.receipt' % unit)
+        printed = b''
         try:
             with open(path, 'rb') as stream:
                 printed = stream.read()
         except (IOError, OSError) as exc:
-            return False if exc.errno == errno.ENOENT else self._unreadable_evidence(host_uuid, request_id, path, exc)
-        if not printed.strip():
-            return False
-        try:
-            printed = json.loads(printed.decode('utf-8'))
-            if not isinstance(printed, dict):
-                raise ValueError('invalid receipt %r' % (printed,))
-        except ValueError as exc:
-            # Includes a receipt whose bytes do not decode.
-            return self._unreadable_evidence(host_uuid, request_id, path, exc)
-        # A refusal prints the zero receipt or the earlier request's receipt.
-        return printed.get('request_id') == request_id and bool(printed.get('stage'))
+            if exc.errno != errno.ENOENT:
+                return self._unreadable_evidence(host_uuid, request_id, path, exc)
+        if printed.strip():
+            try:
+                printed = json.loads(printed.decode('utf-8'))
+                if not isinstance(printed, dict):
+                    raise ValueError('invalid receipt %r' % (printed,))
+            except ValueError as exc:
+                # Includes a receipt whose bytes do not decode.
+                return self._unreadable_evidence(host_uuid, request_id, path, exc)
+            # A refusal prints the zero receipt or the earlier request's receipt.
+            if printed.get('request_id') == request_id and printed.get('stage'):
+                return True
+        if state_dir is None:
+            if self._managed_service_installed() or os.path.exists(self.service_binary):
+                logger.error('host %s writeback request %s: the ZRAM service state directory in %s is unreadable or '
+                             'unset; the request stays unconfirmed' % (host_uuid, request_id, self.zram_config_path))
+                return None
+            # The executor is the service's binary. Without the service its request directory cannot be
+            # read, so only a request this Agent never launched is known to have changed nothing.
+            path = os.path.join(self.operation_dir, 'executors', '%s.request' % unit)
+            if os.path.lexists(path):
+                logger.error('host %s writeback request %s: it was launched (%s) and the service that ran it is '
+                             'gone with its state directory; the request stays unconfirmed'
+                             % (host_uuid, request_id, path))
+                return None
+        return False
 
-    def _launched_in_earlier_boot(self, unit):
+    def _launched_in_earlier_boot(self, unit, request_id):
         """Whether the request the Agent wrote for this executor names a boot other than the current one."""
+        path = os.path.join(self.operation_dir, 'executors', '%s.request' % unit)
         try:
-            with open(os.path.join(self.operation_dir, 'executors', '%s.request' % unit), 'r') as stream:
+            with open(path, 'r') as stream:
                 boot = json.load(stream).get('expected_host_boot_id')
-        except (IOError, OSError, ValueError, AttributeError):
+        except (IOError, OSError) as exc:
+            if exc.errno != errno.ENOENT:
+                self._unreadable_evidence(self._load_host_uuid(), request_id, path, exc)
+            return False
+        except (ValueError, AttributeError) as exc:
+            self._unreadable_evidence(self._load_host_uuid(), request_id, path, exc)
             return False
         current = self._current_boot_id()
         return bool(current) and isinstance(boot, STRING_TYPES) and boot not in ('', current)
@@ -435,7 +452,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         return os.path.join(self.operation_dir, 'executors', 'zstack-memory-backend-%s.refused' % request_id)
 
     def _backend_refusal(self, request_id):
-        """The recorded answer that this request failed, or None; a record that cannot be parsed still refuses it."""
+        """The recorded answer that this request failed, or None.
+
+        A record that cannot be parsed still refuses the request, but it no longer shows how the request
+        ended, so what it returns names no stage."""
         path = self._backend_refusal_path(request_id)
         try:
             with open(path, 'rb') as stream:
@@ -453,8 +473,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             # Includes a record whose bytes do not decode.
             logger.error('Host[%s] writeback request %s: its refusal record %s cannot be parsed and refuses it for '
                          'the default reason: %s' % (self._load_host_uuid(), request_id, path, exc))
-            refusal = {'request_id': request_id, 'stage': 'FAILED_BEFORE_CHANGE',
-                       'reason': 'BACKEND_PREPARATION_NOT_STARTED'}
+            refusal = {'request_id': request_id, 'reason': 'BACKEND_MAINTENANCE_FAILED'}
         return refusal
 
     def _record_backend_refusal(self, request_id, stage, reason):
@@ -477,6 +496,13 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         try:
             refusal = self._backend_refusal(request_id)
             if refusal:
+                if (refusal.get('request_id') != request_id or
+                        refusal.get('stage') not in ('FAILED_BEFORE_CHANGE', 'FAILED_REQUIRES_REVIEW')):
+                    # It still refuses the request, but cannot show how the request ended.
+                    logger.error('Host[%s] writeback request %s: its refusal record %s does not show how it ended '
+                                 '(%r); the request stays unconfirmed'
+                                 % (host_uuid, request_id, self._backend_refusal_path(request_id), refusal))
+                    return None
                 # The record keeps refusing this request after a reboot, so it holds in the current boot.
                 return dict(refusal, host_boot_id=self._current_boot_id())
             executor, status = self._executor_state(unit)
@@ -502,7 +528,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                                                   else 'BACKEND_PREPARATION_NOT_STARTED')
                 elif failed:
                     stage, reason = 'FAILED_REQUIRES_REVIEW', self._executor_error(unit, 'BACKEND_MAINTENANCE_FAILED')
-                elif self._launched_in_earlier_boot(unit):
+                elif self._launched_in_earlier_boot(unit, request_id):
                     stage, reason = 'FAILED_REQUIRES_REVIEW', 'BACKEND_MAINTENANCE_BOOT_ID_MISMATCH'
                 else:
                     return None
@@ -520,22 +546,43 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         """Finish the request a takeover query names once its executor left only the Agent's steps.
 
         No prepare is resent for an interrupted preparation, and the management node holds the Host's
-        configuration back while its outcome is unknown, so nothing else starts the service and finalizes."""
+        configuration back while its outcome is unknown, so nothing else starts the service and finalizes.
+        A request whose executor exited at a step only it advances is over for good: as a prepare would
+        find, it is left for review. That is recorded before it is answered, so a later prepare for this
+        request cannot start it. Returns True once the request is recorded as failed."""
+        step = 'host lock'
         try:
             if self._preparation_received(request_id):
-                return
+                return False
             with self._host_lock(wait_seconds=0):
+                step = 'receipt read'
                 receipt = self._receipt('backend')
-                if (receipt.get('request_id') == request_id and receipt.get('stage') in self.FINALIZE_STAGES and
-                        receipt.get('host_boot_id') in (None, '', self._current_boot_id()) and
-                        not self._preparation_received(request_id)):
+                if (receipt.get('request_id') != request_id or
+                        receipt.get('host_boot_id') not in (None, '', self._current_boot_id()) or
+                        self._preparation_received(request_id)):
+                    return False
+                if receipt.get('stage') in self.FINALIZE_STAGES:
+                    step = 'finalize'
                     self._finish_recorded_maintenance()
+                    return False
+                if not self._maintenance_abandoned('backend', receipt):
+                    return False
+                step = 'refusal record write'
+                if self._backend_refusal(request_id) is None:
+                    unit = 'zstack-memory-backend-%s' % request_id
+                    reason = self._executor_error(unit, 'BACKEND_MAINTENANCE_REQUIRES_REVIEW')
+                    logger.error('Host[%s] writeback request %s: its executor exited at stage %s, which only it '
+                                 'advances; the request failed (%s) and is left for review'
+                                 % (host_uuid, request_id, receipt.get('stage'), reason))
+                    self._record_backend_refusal(request_id, 'FAILED_REQUIRES_REVIEW', reason)
+                return True
         except Converging as exc:
             logger.info('Host[%s] writeback request %s is not finished yet (%s); a later query tries again'
                         % (host_uuid, request_id, exc.reason))
         except (IOError, OSError, ValueError, RuntimeError, Rejected, stdlib_http.HTTPException) as exc:
-            logger.error('Host[%s] writeback request %s: finishing its preparation failed, a later query tries '
-                         'again: %s\n%s' % (host_uuid, request_id, exc, traceback.format_exc()))
+            logger.error('Host[%s] writeback request %s: finishing its preparation failed (%s), a later query '
+                         'tries again: %s\n%s' % (host_uuid, request_id, step, exc, traceback.format_exc()))
+        return False
 
     @staticmethod
     def _atomic_write(path, data, mode=0o600):
@@ -907,12 +954,12 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 return self._reply(self._prepare_writeback(command))
             operation, generation = command.get('operationUuid'), command.get('generation')
             # A management node that took over a preparation names it to learn how it ended.
-            request_id = None
+            request_id, ended = None, False
             if (isinstance(operation, STRING_TYPES) and re.match(r'^[0-9a-f]{32}\Z', operation)
                     and isinstance(generation, INTEGER_TYPES) and not isinstance(generation, bool)
                     and generation > 0):
                 request_id = 'backend-%d-%s' % (generation, operation[:16])
-                self._finish_interrupted_backend_request(host_uuid, request_id)
+                ended = self._finish_interrupted_backend_request(host_uuid, request_id)
             capabilities = self.discover_capabilities()
             unit_state = self._service_unit_state() if self._reclaim_capability_unknown(capabilities) else None
             unknown = self._writeback_capability_unknown_during_stop(capabilities, unit_state)
@@ -927,8 +974,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     try:
                         state['maintenance'] = self._receipt('backend')
                     except Converging as exc:
-                        logger.warn('Host[%s] writeback request %s: its receipt cannot be read (%s); a later query '
-                                    'reads it again' % (host_uuid, request_id, exc.reason))
+                        logger.error('Host[%s] writeback request %s: its receipt cannot be read (%s); the request '
+                                     'stays unconfirmed and a later query reads it again'
+                                     % (host_uuid, request_id, exc.reason))
             else:
                 state = self._writeback_inventory(host_uuid)
                 if unknown and not self._writeback_capability_proven(capabilities, state):
@@ -938,7 +986,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     state.update({'canPrepare': False, 'preparationReasons': reasons})
             if request_id and isinstance(state, dict):
                 receipt = state.get('maintenance')
-                if not isinstance(receipt, dict) or receipt.get('request_id') != request_id:
+                if ended or not isinstance(receipt, dict) or receipt.get('request_id') != request_id:
                     failed = self._failed_backend_request(host_uuid, request_id)
                     if failed:
                         state['maintenance'] = failed
@@ -1626,6 +1674,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                         if self._managed_zram_swap_active():
                             return 'unknown'
                         return 'drained'
+                    if isinstance(native, dict) and str(native.get('error') or '').startswith(
+                            'BACKEND_RECLAIM_REQUIRED_AFTER_REBOOT'):
+                        # After a reboot the service stays down until the next apply reclaims its backend.
+                        return 'unknown'
             except Converging:
                 return 'unknown'
             except (IOError, OSError, ValueError, AttributeError):
@@ -1738,6 +1790,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if unit == 'active' and unknown and (zram_wanted or writeback_wanted) and control == 'active':
             raise Converging('SERVICE_RECLAIM_CAPABILITY_UNKNOWN')
         if unit == 'active' and self._drained_while_running():
+            if self._observing_after_start():
+                # Still observing after its start, the service sets aside an earlier boot's pool and fence itself.
+                raise Converging('WAITING_FOR_POOL', self.WAIT_RETRY_SECONDS)
             # Started over a drained pool (by hand, or at boot): rebuild it stopped, as any drained pool.
             self._bounded_command_output(['systemctl', 'stop', self.MANAGED_ZRAM_UNIT], 60)
             unit = self._service_unit_state()
@@ -1745,12 +1800,14 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 raise Converging('SERVICE_STOPPING')
             if not self._is_drained():
                 raise Rejected('MAINTENANCE_BLOCKS_ACTIVATION')
-        if unit in ('inactive', 'failed') and zram_wanted and self._backend_reclaim_required():
-            if desired['writeback']['enabled'] is not False:
+        if (unit in ('inactive', 'failed') and (zram_wanted or desired['zram']['enabled'] is False)
+                and self._backend_reclaim_required()):
+            if zram_wanted and desired['writeback']['enabled'] is not False:
                 # A reboot left the backend claimed in the earlier boot; prepare the same disk again.
                 self._start_backend_maintenance(self._reboot_backend_request(generation))
             else:
-                # Without writeback the Host runs RAM-only instead of claiming the disk again.
+                # Without writeback, or without ZRAM, the Host does not claim the disk again; a later
+                # writeback needs the disk prepared again.
                 self._release_backend_config()
         drained = unit in ('inactive', 'failed') and self._is_drained()
         if drained:
@@ -1795,6 +1852,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             return not self._managed_zram_swap_active()
         except (IOError, OSError, ValueError, AttributeError):
             return False
+
+    def _observing_after_start(self):
+        reason = str((self._service('status').get('host_zram') or {}).get('reason') or '')
+        return reason.endswith('STARTUP_OBSERVATION_IN_PROGRESS')
 
     def _drained_while_running(self):
         """The service waits behind a drain fence no preparation has lifted, with no pool."""
@@ -1924,6 +1985,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if zram['enabled'] is True and not pool_generation:
             pool = self._service('status').get('host_zram') or {}
             if not pool.get('pool_generation'):
+                state, exit_status = self._executor_state('zstack-memory-drain-%d' % generation)
+                if state == 'exited' and exit_status != 0:
+                    # The drain of this generation was refused before the service started again without its
+                    # pool; record and report why, as the drain step does.
+                    self._drain(generation)
                 raise Converging(self._waiting_for_pool(pool), self.WAIT_RETRY_SECONDS)
 
     # Pool waits that end by themselves: no VM to reclaim yet, or the service still observing.
@@ -2006,13 +2072,19 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             raise Rejected(reason)
         if state == 'unknown':
             raise Converging('DRAIN_EXECUTOR_STATE_UNKNOWN')
+        if self._service_unit_state() in ('inactive', 'failed') and not self._is_drained():
+            # Only the running service keeps the Host disabled for the drain and sets aside an earlier
+            # boot's pool; the drain step refuses both while it is stopped.
+            self._start_service()
         if self._service_unit_state() == 'active':
             status = self._service('status')
             pool = (status.get('host_zram') or {}).get('pool_generation')
-            if not pool and not self._no_recorded_pool():
-                raise Rejected('DRAIN_POOL_IDENTITY_UNKNOWN')
             self._service('lifecycle-pause', {'action': 'pause'})
             self._set_efficiency(self._service('host-cpu-state'), EfficiencyMode.DISABLED)
+            if not pool and not self._no_recorded_pool():
+                if self._observing_after_start():
+                    raise Converging('WAITING_FOR_POOL', self.WAIT_RETRY_SECONDS)
+                raise Rejected('DRAIN_POOL_IDENTITY_UNKNOWN')
             if not pool and self._zram_device_reset():
                 # No pool (e.g. a reboot emptied a RAM-only one) has nothing to drain;
                 # held paused, as the management node holds such a Host, none forms.
@@ -2210,14 +2282,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     'BACKEND_RECLAIM_REQUIRED_AFTER_REBOOT'):
                 # A check that failed proves nothing: the pool may still be recorded.
                 pool_generation = 'none'
-                state_dir = self._service_state_dir()
-                if state_dir is None:
+                if self._service_state_dir() is None:
                     reasons.append('POOL_GENERATION_UNKNOWN')
-                elif no_recorded_pool and os.path.lexists(os.path.join(state_dir, 'capacity-effective.json')):
-                    # The native prepare safety check rejects this leftover
-                    # pool evidence when no pool record exists. Report it in
-                    # inventory before the user submits a destructive action.
-                    reasons.append('BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED')
                 if 'BACKEND_IDENTITY_CHANGED_REQUIRES_MAINTENANCE' in str(native.get('error') or ''):
                     # The prepared disk came back under another device in this boot; a reboot reclaims it.
                     reasons.append('PREPARED_BACKEND_IDENTITY_MISMATCH')
@@ -2226,6 +2292,16 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     reasons.append('BACKEND_MAINTENANCE_FIRST_USE_NOT_EMPTY')
         if not pool_generation and 'POOL_GENERATION_UNKNOWN' not in reasons:
             reasons.append('POOL_GENERATION_UNKNOWN')
+        state_dir = self._service_state_dir()
+        if pool_generation == 'none' and no_recorded_pool and state_dir is not None:
+            # The native prepare safety check rejects this leftover pool evidence when no pool record exists.
+            # Report it in inventory before the user submits a destructive action. Preparing again the disk
+            # an earlier boot claimed sets aside the other records first.
+            owner = self._backend_owner(state_dir)
+            names = (('zram-ownership.json', 'maintenance') if owner and self._reclaimable_claim(owner)
+                     else self.LEFTOVER_POOL_RECORDS)
+            if any(os.path.lexists(os.path.join(state_dir, name)) for name in names):
+                reasons.append('BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED')
         receipt = self._receipt('backend')
         # A preparation left unfinished before a reboot is set aside by the next one.
         if (receipt.get('stage') not in ('NOT_STARTED', 'APPLIED') and
@@ -2239,6 +2315,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 # The drained pool's own backend: the service re-verifies its identity.
                 candidate.update({'state': 'NEEDS_OFFLINE_PREPARATION',
                                   'reasons': ['NEEDS_OFFLINE_PREPARATION']})
+        self._refuse_candidates_for_the_claim(inventory, pool_generation, receipt)
         if not any(isinstance(item, dict) and item.get('state') == 'NEEDS_OFFLINE_PREPARATION'
                    for item in inventory.get('candidates') or []):
             reasons.append('NO_ELIGIBLE_WRITEBACK_CANDIDATE')
@@ -2261,21 +2338,102 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             inventory.setdefault('reasons', []).append('BACKEND_IDENTITY_NOT_RECORDED')
         return inventory
 
+    # Pool records a preparation without a pool refuses, as the executor checks them.
+    LEFTOVER_POOL_RECORDS = ('zram-ownership.json', 'capacity-effective.json', 'ram-admission.json',
+                             'maintenance', 'writeback-schedule.json')
+
+    def _backend_owner(self, state_dir):
+        """The service's backend claim, {} when it cannot be read, or None without one."""
+        if state_dir is None:
+            return None
+        path = os.path.join(state_dir, 'backend-ownership.json')
+        try:
+            with open(path, 'r') as stream:
+                owner = json.load(stream)
+        except (IOError, OSError) as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            owner = exc
+        except ValueError as exc:
+            owner = exc
+        if not isinstance(owner, dict):
+            # The executor refuses a claim it cannot read, as one of another disk.
+            logger.error('Host[%s] the writeback backend claim %s cannot be read: %s'
+                         % (self._load_host_uuid(), path, owner))
+            return {}
+        return owner
+
+    def _reclaimable_claim(self, owner, device=None):
+        """A claim of an earlier boot, without a reserve, that a preparation of its disk takes over."""
+        configured = owner.get('configured') or {}
+        return (bool(configured.get('device')) and device in (None, configured.get('device')) and
+                configured.get('minimum_filesystem_free_bytes') == 0 and not configured.get('file_path') and
+                (owner.get('identity') or {}).get('boot_id') not in (None, '', self._current_boot_id()))
+
+    def _refuse_candidates_for_the_claim(self, inventory, pool_generation, receipt):
+        """Mark the disks the executor refuses to prepare because of the backend claim it has on record.
+
+        Without a pool only the disk an earlier boot claimed is prepared again, or, in the boot of the claim,
+        another disk replaces the prepared one. A drained pool without a backend takes only the claimed disk."""
+        if pool_generation in (None, '') or (pool_generation != 'none' and self._previous_backend_device()):
+            return
+        owner = self._backend_owner(self._service_state_dir())
+        if owner is None:
+            return
+        no_pool = pool_generation == 'none'
+        code = ('BACKEND_MAINTENANCE_POOL_ABSENCE_UNQUALIFIED' if no_pool
+                else 'BACKEND_MAINTENANCE_EXISTING_OWNER_MISMATCH')
+        configured = owner.get('configured') or {}
+        for candidate in inventory.get('candidates') or []:
+            if not isinstance(candidate, dict) or candidate.get('state') != 'NEEDS_OFFLINE_PREPARATION':
+                continue
+            device = candidate.get('device')
+            if no_pool:
+                allowed = self._reclaimable_claim(owner, device) or (
+                    (owner.get('identity') or {}).get('boot_id') == self._current_boot_id() and
+                    configured.get('device') != device and self._prepared_backend_switch(configured, receipt))
+            else:
+                allowed = (configured.get('device') == device and not configured.get('file_path') and
+                           configured.get('minimum_filesystem_free_bytes') == 0)
+            if not allowed:
+                candidate.update({'state': 'INELIGIBLE', 'reasons': [code]})
+
+    def _prepared_backend_switch(self, configured, receipt):
+        """The claimed disk is the backend a preparation without a pool applied in this boot."""
+        device = configured.get('device')
+        # The executor checks the earlier preparation as one made without a pool.
+        if (not device or self._previous_backend_device() != device or receipt.get('stage') != 'APPLIED' or
+                receipt.get('host_boot_id') != self._current_boot_id() or
+                receipt.get('pool_generation') not in (None, '', 'none')):
+            return False
+        records = {}
+        for name in ('backend-settings.json', 'backend-setup.json'):
+            try:
+                with open(os.path.join(self._service_state_dir(), name), 'r') as stream:
+                    records[name] = json.load(stream)
+            except (IOError, OSError, ValueError):
+                return False
+        settings, setup = records['backend-settings.json'], records['backend-setup.json']
+        return (isinstance(settings, dict) and isinstance(setup, dict) and settings.get('apply_state') == 'APPLIED'
+                and (settings.get('desired') or {}).get('device') == device and setup.get('state') == 'APPLIED'
+                and (setup.get('plan') or {}).get('device') == device)
+
     def _remember_backend_identity(self, inventory):
-        """Keep the persistent identifiers of the active backend disk; a reboot changes all the others.
+        """Keep the persistent identifiers of the backend disk once prepared; a reboot changes all the others.
 
         Returns False when an active backend disk is left without that record: its configured device
         is unknown or another one, or the disk has no persistent identifier."""
         device = self._previous_backend_device()
         active = [candidate for candidate in inventory.get('candidates') or []
                   if isinstance(candidate, dict) and candidate.get('state') == 'ACTIVE']
-        for candidate in active:
+        # A disk prepared to replace the backend is recorded before its pool makes it active.
+        for candidate in [item for item in inventory.get('candidates') or [] if writeback_ready(item)]:
             if not (device and candidate.get('device') == device):
                 continue
             stable = candidate.get('stableIdentity') or {}
             identity = dict((key, stable.get(key) or '') for key in ('serial', 'wwn', 'byIdPath'))
             if not any(identity.values()):
-                return False
+                break
             identity['device'] = device
             if identity != self._backend_identity():
                 self._atomic_write(os.path.join(self.operation_dir, self.BACKEND_IDENTITY),
