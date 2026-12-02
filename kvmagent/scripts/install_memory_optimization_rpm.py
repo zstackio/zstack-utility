@@ -370,6 +370,20 @@ def _sync_path(path):
         os.fsync(fd)
 
 
+def _publish_copy(source, target, sha, prefix, conflict):
+    """Copy source over target whole, so an interrupted copy leaves target as it was and cannot block a retry."""
+    parent = os.path.dirname(target)
+    with _TemporaryFile(parent, prefix) as temporary:
+        temporary.stream.close()
+        shutil.copy2(source, temporary.path)
+        if _hash(temporary.path) != sha:
+            raise InstallError(conflict)
+        _sync_path(temporary.path)
+        os.rename(temporary.path, target)
+    _sync_path(target)
+    _sync_path(parent)
+
+
 def _rpm_file_digest(runner, path):
     """RPM-owned predecessors must match RPM database bytes, not just version."""
     try:
@@ -583,14 +597,8 @@ def _install_locked(root, inventory_path, rpm_path, runner=subprocess.check_outp
         if os.path.islink(config_backup) or (os.path.exists(config_backup) and _hash(config_backup) != config_sha):
             raise InstallError('CONFIG_ARCHIVE_CONFLICT')
         if not os.path.exists(config_backup):
-            # Published whole, as the recovery record is, so an interrupted copy cannot block a retry.
-            with _TemporaryFile(config_backup_parent, '.config-archive-') as temporary:
-                temporary.stream.close()
-                shutil.copy2(config, temporary.path)
-                if _hash(temporary.path) != config_sha:
-                    raise InstallError('CONFIG_ARCHIVE_CONFLICT')
-                _sync_path(temporary.path)
-                os.rename(temporary.path, config_backup)
+            # Published whole, as the recovery record is.
+            _publish_copy(config, config_backup, config_sha, '.config-archive-', 'CONFIG_ARCHIVE_CONFLICT')
         _sync_path(config_backup)
         _sync_path(config_backup_parent)
     previous_controller = recovery['previousController'] if recovery else None
@@ -625,9 +633,7 @@ def _install_locked(root, inventory_path, rpm_path, runner=subprocess.check_outp
         if config_backup and (not os.path.exists(config) or _hash(config) != _hash(config_backup)):
             if os.path.islink(config):
                 raise InstallError('CONFIG_CHANGED_TO_SYMLINK')
-            shutil.copy2(config_backup, config)
-            _sync_path(config)
-            _sync_path(os.path.dirname(config))
+            _publish_copy(config_backup, config, config_sha, '.config-restore-', 'CONFIG_RESTORE_CONFLICT')
         if root == os.path.abspath('/'):
             _run(['systemctl', 'daemon-reload'], runner)
         properties = _systemd_properties(runner)
@@ -671,9 +677,7 @@ def _install_locked(root, inventory_path, rpm_path, runner=subprocess.check_outp
             if config_backup:
                 if os.path.islink(config) or (os.path.exists(config) and not os.path.isfile(config)):
                     raise InstallError('CONFIG_RESTORE_CONFLICT')
-                shutil.copy2(config_backup, config)
-                _sync_path(config)
-                _sync_path(os.path.dirname(config))
+                _publish_copy(config_backup, config, config_sha, '.config-restore-', 'CONFIG_RESTORE_CONFLICT')
         except (IOError, OSError, InstallError) as exc:
             rollback_failures.append(str(exc))
         if rollback_failures:

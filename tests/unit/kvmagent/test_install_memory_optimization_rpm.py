@@ -182,3 +182,30 @@ def test_an_interrupted_config_archive_does_not_block_the_retry(installer, root,
     monkeypatch.setattr(installer.shutil, 'copy2', copy)
     assert host.install(host.upgrade)['status'] == 'UPGRADED_ACTIVE'
     assert [path.read_bytes() for path in archive.iterdir()] == [b'{"managed": true, "mode": "reclaim"}\n']
+
+
+def test_an_interrupted_config_restore_does_not_block_the_retry(installer, root, monkeypatch):
+    host = Host(installer, root)
+    config = (root / 'etc/zram-memory/config.json').read_bytes()
+    copy = installer.shutil.copy2
+
+    def interrupted(source, target):
+        with open(target, 'w') as stream:
+            stream.write('{"man')
+        raise OSError(errno.ENOSPC, 'No space left on device', target)
+
+    def fail():
+        # The restore after the failed transaction runs out of space half way.
+        monkeypatch.setattr(installer.shutil, 'copy2', interrupted)
+        raise RuntimeError('RPM transaction failed')
+    with pytest.raises(installer.InstallError, match='UPGRADE_ROLLBACK_INCOMPLETE'):
+        host.install(fail)
+    assert host.pid == 0 and record(root).exists()
+    assert (root / 'etc/zram-memory/config.json').read_bytes() == config
+    assert [path.name for path in (root / 'etc/zram-memory').iterdir()] == ['config.json']
+
+    monkeypatch.setattr(installer.shutil, 'copy2', copy)
+    result = host.install(host.upgrade)
+    assert result['status'] == 'UPGRADED_ACTIVE' and result['previousController']['pid'] == 4242
+    assert host.started_with_recovery and not record(root).exists()
+    assert (root / 'etc/zram-memory/config.json').read_bytes() == config
