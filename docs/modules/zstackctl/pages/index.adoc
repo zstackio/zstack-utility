@@ -50,7 +50,7 @@ zstack-ctl configured_collect_log::
 
 == 为物理机准备 cgroup v2 启动参数
 
-ISO 默认使用 cgroup v1。在管理节点执行以下命令，为指定集群内的 KVM 物理机设置下次启动使用 cgroup v2。
+ISO 默认使用 cgroup v1。在管理节点执行以下命令，为指定集群内的 KVM 物理机设置下次启动使用 cgroup v2 并启用 PSI（`psi=1`）。
 必须指定集群 UUID；可选指定多个 Host UUID，缩小到这些物理机：
 
 [source,bash]
@@ -66,7 +66,9 @@ UUID 必须是 32 位十六进制字符。未指定 Host UUID 时，处理该集
 命令使用数据库中的物理机 SSH 信息和管理节点已有的 SSH 密钥连接，检查内核 cgroup v2 支持；
 安装了 Docker 的物理机还要求 Docker 20.10 或更新版本。命令不会安装或升级这些组件。
 
-通过 `grubby --update-kernel=ALL --args="systemd.unified_cgroup_hierarchy=1"` 更新启动项并读回验证，
+通过 `grubby --update-kernel=ALL --args="systemd.unified_cgroup_hierarchy=1 psi=1"` 更新启动项，
+并写入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX` 及 `/boot` 下 grubenv 的 `kernelopts`，
+使之后安装的内核沿用这两个参数；三处均读回验证，
 保留其他启动参数，允许重复执行。逐台输出物理机 UUID、管理 IP 和结果；机型不支持的物理机拒绝写入并报错。
 某台失败后继续处理其余物理机，存在失败时返回非零退出码；不会回滚已成功设置的物理机。
 

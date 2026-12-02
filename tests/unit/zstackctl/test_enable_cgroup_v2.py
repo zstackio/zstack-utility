@@ -17,6 +17,9 @@ import pytest
 
 CTL_PATH = Path(__file__).resolve().parents[3] / 'zstackctl/zstackctl/ctl.py'
 CLUSTER_UUID = 'a' * 32
+VERIFIED_STDOUT = ('kernelopts=root=/dev/zstack/root systemd.unified_cgroup_hierarchy=1 psi=1\n'
+                   'args="ro systemd.unified_cgroup_hierarchy=1 psi=1"\n'
+                   'GRUB_CMDLINE_LINUX="quiet systemd.unified_cgroup_hierarchy=1 psi=1"')
 
 
 @pytest.fixture
@@ -78,7 +81,7 @@ def test_batch_queries_once_continues_after_failure_and_cleans_inventory(command
         inventory = Path(host.host_inventory).read_text()
         assert inventory == '%s ansible_host=%s\n' % (host.host, hosts[len(calls) - 1]['managementIp'])
         assert 'secret' not in inventory
-        result = {'rc': 0, 'stdout': 'args="ro systemd.unified_cgroup_hierarchy=1"'}
+        result = {'rc': 0, 'stdout': VERIFIED_STDOUT}
         if host.host == hosts[1]['uuid']:
             result = {'failed': True, 'msg': 'Host unreachable'}
         return SimpleNamespace(run=lambda: {'contacted': {host.host: result}})
@@ -119,7 +122,7 @@ def test_selected_hosts_are_scoped_and_deduplicated(command_module, command_args
     query.query.return_value = [dict(uuid=host_uuid, managementIp='192.0.2.1', username='root', port='22')]
     runner = Mock()
     runner.return_value.run.return_value = {
-        'contacted': {host_uuid: {'rc': 0, 'stdout': 'args="ro systemd.unified_cgroup_hierarchy=1"'}}}
+        'contacted': {host_uuid: {'rc': 0, 'stdout': VERIFIED_STDOUT}}}
     command_module['ZstackRunner'] = runner
     command_module['EnableCgroupV2Cmd']()(command_args)
     query.query.assert_called_once()
@@ -156,7 +159,12 @@ def test_invalid_uuid_is_rejected_before_query(command_module, command_args, fie
 def boot_script(command_module, tmp_path):
     script = command_module['EnableCgroupV2Cmd'].boot_script
     state = tmp_path / 'entries.json'
-    state.write_text(json.dumps(['ro quiet systemd.unified_cgroup_hierarchy=0', 'ro console=ttyS0']))
+    state.write_text(json.dumps(['ro quiet systemd.unified_cgroup_hierarchy=0', 'ro console=ttyS0 psi=0']))
+    grub_default = tmp_path / 'default_grub'
+    grub_default.write_text('GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX="crashkernel=auto psi=0 rhgb quiet"\n')
+    grubenvs = [tmp_path / 'grubenv', tmp_path / 'grubenv-without-kernelopts']
+    grubenvs[0].write_text('saved_entry=old\nkernelopts=root=/dev/zstack/root psi=0 ro\n')
+    grubenvs[1].write_text('saved_entry=old\n')
     log = tmp_path / 'commands'
     commands = {
         'uname': '#!/bin/sh\necho "${HOST_ARCH:-x86_64}"\n',
@@ -167,7 +175,36 @@ else
     exec /usr/bin/awk "$@"
 fi
 ''',
-        'grep': '#!/bin/sh\nexit "${CGROUP_CHECK_RC:-0}"\n',
+        'grep': '''#!/bin/sh
+if [ "$2" = /etc/default/grub ]; then
+    exec /usr/bin/grep "$1" "$GRUB_DEFAULT"
+fi
+exit "${CGROUP_CHECK_RC:-0}"
+''',
+        'sed': '''#!/bin/sh
+if [ "$3" = /etc/default/grub ]; then
+    exec /usr/bin/sed "$1" "$2" "$GRUB_DEFAULT"
+fi
+exec /usr/bin/sed "$@"
+''',
+        'find': '''#!/bin/sh
+if [ "$1" = /boot ]; then
+    printf '%s\\n' $GRUB_ENVS
+else
+    exec /usr/bin/find "$@"
+fi
+''',
+        'grub2-editenv': '''#!%s
+import sys
+path, action = sys.argv[1:3]
+lines = open(path).read().splitlines()
+if action == 'set':
+    key = sys.argv[3].split('=', 1)[0] + '='
+    lines = [line for line in lines if not line.startswith(key)] + [sys.argv[3]]
+    open(path, 'w').write(''.join(line + '\\n' for line in lines))
+else:
+    print('\\n'.join(lines))
+''' % sys.executable,
         'docker': '#!/bin/sh\necho "Docker version ${DOCKER_VERSION:-20.10.0}, build example"\n',
         'grubby': '''#!%s
 import json, os, sys
@@ -181,8 +218,9 @@ if '--update-kernel=ALL' in args:
     if os.environ.get('WRITE_FAIL'):
         sys.exit(1)
     if not os.environ.get('IGNORE_UPDATE'):
-        flag = args[1].split('=', 1)[1]
-        entries = [' '.join([v for v in entry.split() if not v.startswith(flag.split('=')[0] + '=')] + [flag])
+        flags = args[1].split('=', 1)[1].split()
+        keys = [flag.split('=')[0] + '=' for flag in flags]
+        entries = [' '.join([v for v in entry.split() if not any(v.startswith(key) for key in keys)] + flags)
                    for entry in entries]
         state.write_text(json.dumps(entries))
 else:
@@ -194,23 +232,32 @@ else:
         path = tmp_path / name
         path.write_text(content)
         path.chmod(0o755)
-    environment = dict(os.environ, PATH=str(tmp_path) + ':/usr/bin:/bin', BOOT_STATE=str(state), COMMAND_LOG=str(log))
-    return script, environment, state, log
+    environment = dict(os.environ, PATH=str(tmp_path) + ':/usr/bin:/bin', BOOT_STATE=str(state), COMMAND_LOG=str(log),
+                       GRUB_DEFAULT=str(grub_default), GRUB_ENVS=' '.join(str(env) for env in grubenvs))
+    return script, environment, state, log, grub_default, grubenvs
 
 
 def test_boot_update_is_idempotent_and_does_not_reboot(boot_script):
-    script, environment, state, log = boot_script
+    script, environment, state, log, grub_default, grubenvs = boot_script
     first = subprocess.run(['/bin/sh', '-c', script], env=environment, capture_output=True, text=True)
     assert first.returncode == 0, first.stderr
     entries = json.loads(state.read_text())
-    assert entries == ['ro quiet systemd.unified_cgroup_hierarchy=1',
-                       'ro console=ttyS0 systemd.unified_cgroup_hierarchy=1']
+    assert entries == ['ro quiet systemd.unified_cgroup_hierarchy=1 psi=1',
+                       'ro console=ttyS0 systemd.unified_cgroup_hierarchy=1 psi=1']
+    grub_line = 'GRUB_CMDLINE_LINUX="crashkernel=auto rhgb quiet systemd.unified_cgroup_hierarchy=1 psi=1"'
+    assert grub_default.read_text() == 'GRUB_TIMEOUT=5\n%s\n' % grub_line
+    kernelopts = 'kernelopts=root=/dev/zstack/root ro systemd.unified_cgroup_hierarchy=1 psi=1'
+    assert grubenvs[0].read_text() == 'saved_entry=old\n%s\n' % kernelopts
+    assert grubenvs[1].read_text() == 'saved_entry=old\n'
     second = subprocess.run(['/bin/sh', '-c', script], env=environment, capture_output=True, text=True)
     assert second.returncode == 0, second.stderr
     assert json.loads(state.read_text()) == entries
+    assert grub_default.read_text() == 'GRUB_TIMEOUT=5\n%s\n' % grub_line
+    assert grubenvs[0].read_text() == 'saved_entry=old\n%s\n' % kernelopts
     assert 'reboot' not in log.read_text()
     assert 'restart' not in script and '/sys/fs/cgroup' not in script
-    assert first.stdout == second.stdout and 'args="ro quiet systemd.unified_cgroup_hierarchy=1"' in first.stdout
+    assert first.stdout == second.stdout and grub_line in first.stdout and kernelopts in first.stdout.splitlines()
+    assert 'args="ro quiet systemd.unified_cgroup_hierarchy=1 psi=1"' in first.stdout
 
 
 @pytest.mark.parametrize('overrides', [
@@ -218,17 +265,17 @@ def test_boot_update_is_idempotent_and_does_not_reboot(boot_script):
     {'HOST_ARCH': 'aarch64'}, {'HOST_RELEASE': 'rl84'}, {'HOST_RELEASE': ''},
 ])
 def test_unsupported_hosts_are_rejected_before_writing(boot_script, overrides):
-    script, environment, state, log = boot_script
-    original = state.read_text()
+    script, environment, state, log, grub_default, grubenvs = boot_script
+    original = [path.read_text() for path in [state, grub_default] + grubenvs]
     result = subprocess.run(['/bin/sh', '-c', script], env=dict(environment, **overrides), capture_output=True)
     assert result.returncode != 0
-    assert state.read_text() == original
+    assert [path.read_text() for path in [state, grub_default] + grubenvs] == original
     assert not log.exists()
 
 
 @pytest.mark.parametrize('overrides', [{'WRITE_FAIL': '1'}, {'IGNORE_UPDATE': '1'}])
 def test_boot_write_or_verification_failure_is_not_success(boot_script, command_module, command_args, overrides):
-    script, environment, state, log = boot_script
+    script, environment, state, log, grub_default, grubenvs = boot_script
     host_uuid = '1' * 32
     command_module['MySqlCommandLineQuery'].return_value.query.return_value = [
         dict(uuid=host_uuid, managementIp='192.0.2.1', username='root', port='22')]
@@ -253,6 +300,15 @@ def test_boot_write_or_verification_failure_is_not_success(boot_script, command_
     'args="systemd.unified_cgroup_hierarchy=1 systemd.unified_cgroup_hierarchy=1"',
     'args="systemd.unified_cgroup_hierarchy=1 systemd.unified_cgroup_hierarchy=0"',
     'args="systemd.unified_cgroup_hierarchy=1"\nargs="ro quiet"',
+    'args="systemd.unified_cgroup_hierarchy=1"\nGRUB_CMDLINE_LINUX="systemd.unified_cgroup_hierarchy=1 psi=1"',
+    'args="systemd.unified_cgroup_hierarchy=1 psi=0"\nGRUB_CMDLINE_LINUX="systemd.unified_cgroup_hierarchy=1 psi=1"',
+    'args="systemd.unified_cgroup_hierarchy=1 psi=1"',
+    'args="systemd.unified_cgroup_hierarchy=1 psi=1"\nGRUB_CMDLINE_LINUX="quiet systemd.unified_cgroup_hierarchy=1"',
+    'args="systemd.unified_cgroup_hierarchy=1 psi=1"\nGRUB_CMDLINE_LINUX="systemd.unified_cgroup_hierarchy=1 psi=1"',
+    'kernelopts=root=/dev/zstack/root\n'
+    'args="systemd.unified_cgroup_hierarchy=1 psi=1"\nGRUB_CMDLINE_LINUX="systemd.unified_cgroup_hierarchy=1 psi=1"',
+    'kernelopts=root=/dev/zstack/root systemd.unified_cgroup_hierarchy=1 psi=1 psi=0\n'
+    'args="systemd.unified_cgroup_hierarchy=1 psi=1"\nGRUB_CMDLINE_LINUX="systemd.unified_cgroup_hierarchy=1 psi=1"',
 ])
 def test_incomplete_or_conflicting_boot_entries_are_not_success(command_module, command_args, boot_args):
     host_uuid = '1' * 32

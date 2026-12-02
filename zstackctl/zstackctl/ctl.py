@@ -2518,8 +2518,27 @@ if command -v docker >/dev/null 2>&1; then
         END { if (NR == 0) exit 1 }
     ' || { echo 'Docker 20.10 or newer is required for cgroup v2' >&2; exit 1; }
 fi
-grubby --update-kernel=ALL --args="systemd.unified_cgroup_hierarchy=1"
+grubby --update-kernel=ALL --args="systemd.unified_cgroup_hierarchy=1 psi=1"
+for arg in systemd.unified_cgroup_hierarchy=1 psi=1; do
+    key=$(printf '%s' "${arg%%=*}" | sed 's/\./\\./g')
+    sed -i "/^GRUB_CMDLINE_LINUX=/{s/[[:blank:]]\+$key=[^\"[:blank:]]*//g;s/\"$key=[^\"[:blank:]]*[[:blank:]]*/\"/;s/[[:blank:]]*\"\$/ $arg\"/}" /etc/default/grub
+done
+set -f
+for env in $(find /boot -name grubenv); do
+    opts=$(grub2-editenv "$env" list | sed -n 's/^kernelopts=//p')
+    [ -n "$opts" ] || continue
+    new_opts=''
+    for v in $opts; do
+        case "$v" in
+            systemd.unified_cgroup_hierarchy=*|psi=*) ;;
+            *) new_opts="$new_opts $v" ;;
+        esac
+    done
+    grub2-editenv "$env" set "kernelopts=${new_opts# } systemd.unified_cgroup_hierarchy=1 psi=1"
+    grub2-editenv "$env" list | sed -n '/^kernelopts=/p'
+done
 grubby --info=ALL
+grep '^GRUB_CMDLINE_LINUX=' /etc/default/grub
 '''
 
     def __init__(self):
@@ -2583,19 +2602,23 @@ grubby --info=ALL
             if result.get('failed') or result.get('rc') != 0:
                 reason = result.get('stderr') or result.get('msg') or result.get('stdout') or 'No command result'
             else:
-                entries = [line[5:].strip('"').split() for line in result.get('stdout', '').splitlines()
-                           if line.startswith('args=')]
-                option = 'systemd.unified_cgroup_hierarchy='
-                if not entries or any([v for v in entry if v.startswith(option)] != [option + '1'] for entry in entries):
-                    reason = 'Failed to verify cgroup v2 boot arguments'
+                lines = result.get('stdout', '').splitlines()
+                entries = [line[5:].strip('"').split() for line in lines if line.startswith('args=')]
+                defaults = [line[19:].strip('"').split() for line in lines if line.startswith('GRUB_CMDLINE_LINUX=')]
+                kernelopts = [line[11:].split() for line in lines if line.startswith('kernelopts=')]
+                options = ['systemd.unified_cgroup_hierarchy=1', 'psi=1']
+                if not entries or len(defaults) != 1 or not kernelopts or any(
+                        [v for v in entry if v.startswith(option.split('=')[0] + '=')] != [option]
+                        for entry in entries + defaults + kernelopts for option in options):
+                    reason = 'Failed to verify cgroup v2 and PSI boot arguments'
             if reason:
                 failures += 1
                 warn('%s: %s' % (identity, reason))
             else:
-                info('%s: cgroup v2 boot arguments verified; running system unchanged, reboot manually to apply' % identity)
+                info('%s: cgroup v2 and PSI boot arguments verified; running system unchanged, reboot manually to apply' % identity)
 
         if failures:
-            error('Failed to configure cgroup v2 boot arguments on %d of %d hosts' % (failures, len(hosts)))
+            error('Failed to configure cgroup v2 and PSI boot arguments on %d of %d hosts' % (failures, len(hosts)))
 
 
 class ShowGrayscaleUpgradeStatusCmd(Command):
