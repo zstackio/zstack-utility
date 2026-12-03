@@ -995,6 +995,11 @@ class RestoreMysqlPacketTest(unittest.TestCase):
                 self.assertEqual(2 if original >= 128 << 20 else 3, len(calls))
                 for command in calls:
                     if command != "import database":
+                        sql = shlex.split(command)[-1]
+                        self.assertRegex(
+                            sql.split(";", 1)[0],
+                            r"^SET GLOBAL max_allowed_packet=CAST\(.* AS UNSIGNED\)$",
+                        )
                         self.assertIn(shlex.quote("pass';&"), command)
                         self.assertIn("-P 3307", command)
                         self.assertIn("--host=192.0.2.1", command)

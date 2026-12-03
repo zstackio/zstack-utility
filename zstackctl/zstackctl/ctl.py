@@ -7643,8 +7643,8 @@ def mysql_restore_packet_limit(db_password, db_port, db_hostname):
 
         prepare_sql = (
             "SET GLOBAL max_allowed_packet="
-            "GREATEST((@original_packet_size:="
-            "@@GLOBAL.max_allowed_packet),%s); "
+            "CAST(GREATEST((@original_packet_size:="
+            "@@GLOBAL.max_allowed_packet),%s) AS UNSIGNED); "
             "SELECT @original_packet_size" % min_packet_size
         )
         prepare_command = on_database_host(
@@ -7653,7 +7653,8 @@ def mysql_restore_packet_limit(db_password, db_port, db_hostname):
         original_packet_size = int(shell(prepare_command).strip())
         restore_sql = (
             "SET GLOBAL max_allowed_packet="
-            "IF(@@GLOBAL.max_allowed_packet=%s,%s,@@GLOBAL.max_allowed_packet)"
+            "CAST(IF(@@GLOBAL.max_allowed_packet=%s,%s,"
+            "@@GLOBAL.max_allowed_packet) AS UNSIGNED)"
             % (min_packet_size, original_packet_size)
         )
         restore_command = on_database_host(
