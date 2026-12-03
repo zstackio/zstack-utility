@@ -51,7 +51,7 @@ def native_sleep_msec(policy_msec, memtotal_kb):
 
 
 def _customer_lines(existing_text):
-    """The lines of the file outside the managed block, without the blank line added before it."""
+    """Return customer lines, preserving all whitespace outside the managed block."""
     lines = (existing_text or '').splitlines()
     if sum(1 for line in lines if line == MANAGED_BEGIN) > 1:
         raise NativeKsmConfigError('KSM_CONFIG_MULTIPLE_MANAGED_BLOCKS')
@@ -62,8 +62,6 @@ def _customer_lines(existing_text):
             if in_managed:
                 raise NativeKsmConfigError('KSM_CONFIG_NESTED_MANAGED_BLOCK')
             in_managed = True
-            if output and output[-1] == '':
-                output.pop()
             continue
         if line == MANAGED_END:
             if not in_managed:
@@ -114,7 +112,5 @@ def render_config(existing_text, revision, pages_to_scan, native_sleep):
         'KSM_THRES_CONST=2048',
         MANAGED_END,
     ]
-    if output and output[-1] != '':
-        output.append('')
     output.extend(block)
     return '\n'.join(output) + '\n'
