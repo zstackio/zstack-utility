@@ -739,6 +739,9 @@ def probe_writeback_backends(host_uuid=None, service_backend=None, service_confi
                     'reasons': [],
                 })
             else:
+                # The prepared backend's path is here but it is not the same disk: report it once, under
+                # its UUID and not selectable, so no extra DISCONNECTED entry is added for it below.
+                candidate['resource_uuid'] = prepared['resource_uuid']
                 candidate['state'] = 'IDENTITY_MISMATCH'
                 candidate['reasons'] = sorted(local_risks | set(
                     [] if matches else ['PREPARED_BACKEND_IDENTITY_MISMATCH']))

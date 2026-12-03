@@ -1,5 +1,6 @@
 """Exercise the Alinux ZRAM installer branch without running the agent playbook."""
 import ast
+import hashlib
 import json
 import os
 import re
@@ -244,3 +245,47 @@ def test_zram_rpm_installation_is_independent_of_the_ksm_driver_probe():
     scope['install_memory_optimization_materials']()
 
     assert installed == [{'rpm': 'published-package'}]
+
+
+def _rpm_inventory_validator():
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/ansible/kvm.py'
+    tree = ast.parse(path.read_text())
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == '_validate_memory_rpm_inventory')
+    scope = {'re': re, 'hashlib': hashlib}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])), str(path), 'exec'), scope)
+    return scope['_validate_memory_rpm_inventory']
+
+
+def _rpm_inventory(extra_files=()):
+    required = sorted([
+        '/etc/zram-memory/config.json', '/usr/lib/systemd/system/zram-memory.service',
+        '/usr/local/libexec/zram-efficiency', '/usr/local/bin/zram-efficiencyctl',
+        '/usr/local/libexec/zstack-zram/zramctl', '/usr/local/libexec/zstack-zram/bootstrap-config',
+        '/usr/local/libexec/zstack/memory-optimization-bundle/bin/load-zram-module',
+        '/usr/local/libexec/zstack/memory-optimization-bundle/bin/check-qualification',
+        '/usr/share/zstack-zram/config.json'])
+    files = sorted(set(required) | set(extra_files))
+    digest = 'a' * 64
+    return {
+        'schemaVersion': 3, 'trustModel': 'content-hash-pinned-not-signed',
+        'package': {'name': 'zstack-zram', 'architecture': 'x86_64', 'version': '1.0.0', 'release': '1',
+                    'filename': 'zstack-zram-1.0.0-1.x86_64.rpm', 'sha256': digest, 'bytes': 1},
+        'source': {'sourceRevision': 'b' * 40, 'dirtyPatchSha256': digest, 'sourceSnapshotSha256': digest,
+                   'buildManifestSha256': digest},
+        'kernelOrModuleIncluded': False, 'configNoreplace': True, 'scriptletsEmpty': True,
+        'requiredFiles': required, 'systemdUnitSha256': digest,
+        'installer': {'filename': 'install_memory_optimization_rpm.py', 'bytes': 1, 'sha256': digest},
+        'runtimeBinaries': {path: {'bytes': 1, 'sha256': digest} for path in
+                            ('/usr/local/libexec/zram-efficiency', '/usr/local/bin/zram-efficiencyctl')},
+        'rpmFiles': files,
+        'rpmFilesSha256': hashlib.sha256(''.join(path + '\n' for path in files).encode()).hexdigest(),
+        'supportedHostProfiles': ['alinux4'],
+    }
+
+
+def test_an_rpm_file_list_with_a_parent_directory_component_is_refused():
+    validate = _rpm_inventory_validator()
+    validate(_rpm_inventory(['/usr/share/zstack-zram/..data']))
+    with pytest.raises(ValueError, match='RPM_FILE_INVENTORY_INVALID'):
+        validate(_rpm_inventory(['/usr/share/zstack-zram/../escaped']))

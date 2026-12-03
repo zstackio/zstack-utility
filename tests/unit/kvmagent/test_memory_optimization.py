@@ -583,6 +583,24 @@ def test_unknown_capability_starts_stopped_service_before_deciding_reclaim_autho
         assert json.loads(config_path.read_text())['resource_authorized'] is True
 
 
+def test_a_pause_stops_reclaim_and_leaves_a_pending_capacity_to_resume(host):
+    plugin, service, world = host
+    service.efficiency = True
+    service.capacity_state = 'PENDING_MAINTENANCE'
+
+    paused = apply(plugin, 8, desired(control='paused'))
+
+    assert paused.get('reasonCode') != 'CAPACITY_MAINTENANCE', paused
+    assert service.paused is True and service.efficiency is False
+    assert world['started'] == []
+
+    resumed = apply(plugin, 9, desired())
+
+    # Resume drains to rebuild the pool with the new capacity.
+    assert resumed['reasonCode'] == 'DRAINING', resumed
+    assert len(world['started']) == 1
+
+
 def test_an_unknown_capability_pauses_before_pending_maintenance_with_unchanged_capacity(host, monkeypatch):
     plugin, service, world = host
     service.capacity_state = 'PENDING_MAINTENANCE'
@@ -747,13 +765,19 @@ def test_reclaim_restart_waits_for_status_after_service_recovers(host, tmp_path,
             service.mode = 'reclaim'
         return ''
 
+    errors = []
+    monkeypatch.setattr(module.logger, 'error', errors.append)
     monkeypatch.setattr(plugin, '_service', service_call)
     monkeypatch.setattr(plugin, '_bounded_command_output', restart)
-    with pytest.raises(Converging):
-        plugin._authorize_reclaim()
+    for _ in range(2):
+        with pytest.raises(Converging) as unavailable:
+            plugin._authorize_reclaim()
+        # An unreadable status is told apart from a starting service, and its cause is logged.
+        assert unavailable.value.reason == 'SERVICE_STATUS_UNAVAILABLE'
     assert not restarts
-    with pytest.raises(Converging):
-        plugin._authorize_reclaim()
+    assert len(errors) == 2
+    assert all('Host[%s]' % HOST in error and 'zram-memory.service' in error
+               and 'SERVICE_STATUS_TEMPORARILY_UNAVAILABLE' in error for error in errors)
     plugin._authorize_reclaim()
     assert len(restarts) == 1 and service.mode == 'reclaim'
 
@@ -797,6 +821,70 @@ def test_ksmtuned_config_round_trip_preserves_customer_trailing_blank_lines(trai
     rendered = ksm_native.render_config(customer, 1, 2000, 20)
     assert ksm_native.render_config(rendered, 1, 2000, 20) == rendered
     assert ksm_native.remove_config(rendered) == customer
+
+
+@pytest.mark.parametrize('customer', [
+    'KSM_MONITOR_INTERVAL=60\r\nKSM_SLEEP_MSEC=10\r\n',  # CRLF line ends
+    'KSM_MONITOR_INTERVAL=60',  # no line end after the last line
+    'KSM_MONITOR_INTERVAL=60\r\nKSM_SLEEP_MSEC=10',
+])
+def test_ksmtuned_config_round_trip_keeps_customer_line_ends(customer):
+    rendered = ksm_native.render_config(customer, 1, 2000, 20)
+    assert rendered.endswith(ksm_native.MANAGED_END + '\n')
+    assert ksm_native.render_config(rendered, 1, 2000, 20) == rendered
+    assert ksm_native.remove_config(rendered) == customer
+
+
+@pytest.mark.parametrize('customer', [
+    b'KSM_MONITOR_INTERVAL=60\r\n',
+    b'KSM_MONITOR_INTERVAL=60',
+    b'KSM_MONITOR_INTERVAL=60\r\nKSM_SLEEP_MSEC=10',
+])
+def test_enabling_then_releasing_ksm_leaves_the_customer_file_bytes_as_they_were(host, tmp_path, monkeypatch, customer):
+    plugin, service, world = host
+    conf = tmp_path / 'ksmtuned.conf'
+    conf.write_bytes(customer)
+    monkeypatch.setattr(plugin, 'KSM_CONF', str(conf))
+    monkeypatch.setattr(plugin, 'KSM_LOCK', str(tmp_path / 'lock' / 'ksm.lock'))
+    monkeypatch.setattr(plugin, 'NATIVE_KSM_FILES', [str(conf)])
+    monkeypatch.setattr(plugin, '_read_ksm_zero_pages', lambda: 'unsupported')
+    monkeypatch.setattr(plugin, '_read_ksm_sysfs', lambda name: '1')
+    monkeypatch.setattr(plugin, '_write_ksm_sysfs', lambda name, value: None)
+    monkeypatch.setattr(plugin, '_native_service_state', lambda unit, default: 'inactive')
+    monkeypatch.setattr(module.subprocess, 'check_call', lambda command: None)
+    MemoryOptimizationPlugin._converge_ksm(plugin, {'enabled': True, 'zeroPagesEnabled': None}, 'active')
+    assert ksm_native.MANAGED_BEGIN.encode('utf-8') in conf.read_bytes()
+    MemoryOptimizationPlugin._release_ksm_config(plugin)
+    assert conf.read_bytes() == customer
+
+
+def test_a_disabled_ksm_is_stopped_even_when_its_managed_block_is_broken(host, tmp_path, monkeypatch):
+    plugin, service, world = host
+    conf = tmp_path / 'ksmtuned.conf'
+    block = ksm_native.render_config('', 1, 2000, 20)
+    # Someone copied the managed block: the Agent can no longer render the file.
+    conf.write_text('KSM_MONITOR_INTERVAL=60\n' + block + block)
+    monkeypatch.setattr(plugin, 'KSM_CONF', str(conf))
+    monkeypatch.setattr(plugin, 'KSM_LOCK', str(tmp_path / 'lock' / 'ksm.lock'))
+    monkeypatch.setattr(plugin, 'NATIVE_KSM_FILES', [str(conf)])
+    monkeypatch.setattr(plugin, '_read_ksm_zero_pages', lambda: 'unsupported')
+    sysfs = {'run': '1'}
+    monkeypatch.setattr(plugin, '_read_ksm_sysfs', lambda name: sysfs[name])
+    monkeypatch.setattr(plugin, '_write_ksm_sysfs', lambda name, value: sysfs.__setitem__(name, value))
+    monkeypatch.setattr(plugin, '_native_service_state', lambda unit, default: 'active')
+    commands, errors = [], []
+    monkeypatch.setattr(module.subprocess, 'check_call', commands.append)
+    monkeypatch.setattr(module.logger, 'error', errors.append)
+    before = conf.read_text()
+    MemoryOptimizationPlugin._converge_ksm(plugin, {'enabled': True, 'zeroPagesEnabled': None}, 'paused')
+    assert ['systemctl', 'stop', plugin.KSM_TUNED_UNIT] in commands
+    assert ['systemctl', 'stop', plugin.KSM_UNIT] in commands
+    assert sysfs['run'] == '0'
+    # The broken file is left for the operator and the cause is logged.
+    assert conf.read_text() == before
+    assert len(errors) == 1 and 'KSM_CONFIG_MULTIPLE_MANAGED_BLOCKS' in errors[0]
+    with pytest.raises(Rejected):
+        MemoryOptimizationPlugin._converge_ksm(plugin, {'enabled': True, 'zeroPagesEnabled': None}, 'active')
 
 
 def test_removing_a_legacy_ksmtuned_block_preserves_the_blank_line_outside_it():
@@ -1341,6 +1429,62 @@ def test_a_partition_on_a_disk_held_by_a_mapping_is_not_a_candidate():
     candidates = dict((item['device'], item) for item in inventory['candidates'])
     assert 'ACTIVE_BLOCK_HOLDERS' in candidates['/dev/vdb1']['reasons']
     assert candidates['/dev/vdb1']['state'] != 'Available'
+
+
+def test_a_prepared_disk_replaced_under_its_path_is_reported_once_under_its_uuid():
+    resource_uuid = 'f' * 32
+    backend = {'backend_resource': {'resource_uuid': resource_uuid, 'state': 'PREPARED', 'active': False,
+                                    'fingerprint': '0' * 64, 'capacity_bytes': 1 << 30,
+                                    'observed_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())},
+               'identity_qualified': True, 'ownership_generation': resource_uuid,
+               'effective': {'identity': {'boot_id': 'boot', 'device': '/dev/vdb', 'rdev': 64784, 'node_inode': 501,
+                                          'sys_inode': 9001, 'capacity_bytes': 1 << 30}}}
+    sysfs = '/sys/devices/pci0000:00/0000:00:05.0/virtio2/block/vdb'
+    lsblk = {'blockdevices': [{'name': '/dev/vdb', 'kname': 'vdb', 'type': 'disk', 'size': 1 << 30,
+                               'maj:min': '252:16', 'serial': 'disk-a', 'tran': 'virtio'}]}
+    links = {'/dev/disk/by-id/virtio-disk-a': '/dev/vdb', '/sys/dev/block/252:16': sysfs}
+    entries = {'/dev/disk/by-id': ['virtio-disk-a'], sysfs + '/holders': [], sysfs + '/slaves': []}
+
+    def runner(argv, timeout=5):
+        if argv[0] == 'lsblk':
+            return {'returncode': 0, 'stdout': json.dumps(lsblk), 'stderr': ''}
+        return {'returncode': 2, 'stdout': '', 'stderr': ''}
+
+    class Filesystem(object):
+        def read(self, path):
+            if path == '/proc/sys/kernel/random/boot_id':
+                return 'boot'
+            if path in ('/proc/self/mountinfo', '/proc/swaps'):
+                return 'Filename Type Size Used Priority\n' if path.endswith('swaps') else ''
+            raise IOError(errno.ENOENT, path)
+
+        def exists(self, path):
+            return False
+
+        def listdir(self, path):
+            if path in entries:
+                return list(entries[path])
+            raise OSError(errno.ENOENT, path)
+
+        def realpath(self, path):
+            return links.get(path, path)
+
+        def stat(self, path):
+            # Another disk now answers at the prepared path: its inode is not the recorded one.
+            if path == '/dev/vdb':
+                return SimpleNamespace(st_rdev=64784, st_ino=777)
+            if path == sysfs:
+                return SimpleNamespace(st_ino=9001)
+            raise OSError(errno.ENOENT, path)
+
+        lstat = stat
+    inventory = backends.probe_writeback_backends(HOST, backend, {'configured': {'device': '/dev/vdb'}},
+                                                  runner=runner, filesystem=Filesystem())
+    listed = [item for item in inventory['candidates'] if item.get('resourceUuid') == resource_uuid]
+    assert len(listed) == 1, inventory['candidates']
+    assert listed[0]['state'] == 'IDENTITY_MISMATCH'
+    assert 'PREPARED_BACKEND_IDENTITY_MISMATCH' in listed[0]['reasons']
+    assert not backends.writeback_ready(listed[0])
 
 
 @pytest.mark.parametrize('own,parent,row_type,exempt', [

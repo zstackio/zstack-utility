@@ -1207,7 +1207,7 @@ def _validate_memory_rpm_inventory(inventory):
     rpm_files_sha = inventory.get('rpmFilesSha256')
     if (not isinstance(rpm_files, list) or not rpm_files or
             any(not isinstance(path, str) or not path.startswith('/') or
-                '\n' in path or '\r' in path or '/..' in path.split('/')
+                '\n' in path or '\r' in path or '..' in path.split('/')
                 for path in rpm_files) or
             rpm_files != sorted(set(rpm_files)) or
             not set(inventory['requiredFiles']).issubset(set(rpm_files)) or

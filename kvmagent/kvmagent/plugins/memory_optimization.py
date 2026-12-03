@@ -831,7 +831,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         except Rejected as exc:
             result.update({'success': False, 'status': 'Failed', 'reasonCode': self._blocked_reason(generation, exc.reason)})
         except Exception as exc:
-            logger.warn('memory optimisation apply did not complete: %s' % exc)
+            logger.error('Host[%s] memory optimisation apply of generation[%s] did not complete: %s' %
+                         (self._load_host_uuid(), generation, exc))
             reason = str(exc)
             result.update({'success': False, 'status': 'Failed',
                            'reasonCode': reason if re.match(r'^[A-Z][A-Z0-9_:]+\Z', reason) else 'MEMORY_APPLY_FAILED',
@@ -845,6 +846,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         try:
             result['state'] = self._observe()
         except Exception as exc:
+            # The applied generation above stays as recorded; only the read-back is missing.
+            logger.error('Host[%s] could not read back the state after applying generation[%s]: %s' %
+                         (self._load_host_uuid(), generation, exc))
             result['state'] = {'reason': str(exc)}
         return result
 
@@ -1420,19 +1424,24 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             # Closing the lock file when the with block ends releases the lock.
             yield
 
+    def _read_ksm_conf(self):
+        """The customer's ksmtuned.conf as written: Python 3 text mode would turn its CRLF line ends into LF."""
+        try:
+            with open(self.KSM_CONF, 'rb') as stream:
+                data = stream.read()
+        except IOError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+            return ''
+        return data if isinstance(data, str) else data.decode('utf-8')
+
     def _release_ksm_config(self):
         """An unmanaged KSM keeps its running state; only the block this Agent added leaves the file.
 
         ksmtuned reads the file only when it starts, so a running ksmtuned is restarted to drop the block.
         The restart is recorded before the block leaves the file and cleared once it succeeds, so a failed
         restart is retried on the next pass; the record is under /run, as a reboot starts ksmtuned afresh."""
-        try:
-            with open(self.KSM_CONF, 'r') as stream:
-                existing = stream.read()
-        except IOError as exc:
-            if exc.errno != errno.ENOENT:
-                raise
-            existing = ''
+        existing = self._read_ksm_conf()
         managed = MANAGED_BEGIN in existing.splitlines()
         restart = os.path.join(os.path.dirname(self.KSM_LOCK), self.KSM_TUNED_RESTART)
         if not managed and not os.path.exists(restart):
@@ -1499,21 +1508,35 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             enabled = False
         pages, sleep = self.KSM_PAGES_TO_SCAN, self.KSM_SLEEP_MILLIS
         current_tuned = self._native_service_state(self.KSM_TUNED_UNIT, 'active')
+        restart = os.path.join(os.path.dirname(self.KSM_LOCK), self.KSM_TUNED_RESTART)
+        if enabled is False:
+            # Stopping comes first: a ksmtuned.conf the Agent cannot render must not keep KSM running.
+            subprocess.check_call(['systemctl', 'stop', self.KSM_TUNED_UNIT])
+            subprocess.check_call(['systemctl', 'stop', self.KSM_UNIT])
+            # Stopping ksmtuned on purpose replaces a restart still owed.
+            if os.path.exists(restart):
+                os.remove(restart)
+            self._write_ksm_sysfs('run', '0')
         if enabled is not None:
+            skipped = None
             try:
                 with open('/proc/meminfo', 'r') as stream:
                     memtotal_kb = parse_memtotal_kb(stream.read())
-                try:
-                    with open(self.KSM_CONF, 'r') as stream:
-                        existing = stream.read()
-                except IOError as exc:
-                    if exc.errno != errno.ENOENT:
-                        raise
-                    existing = ''
+                existing = self._read_ksm_conf()
                 content = render_config(existing, 1, pages, native_sleep_msec(sleep, memtotal_kb))
             except NativeKsmConfigError as exc:
-                raise Rejected(str(exc))
-            restart = os.path.join(os.path.dirname(self.KSM_LOCK), self.KSM_TUNED_RESTART)
+                if enabled:
+                    raise Rejected(str(exc))
+                skipped = exc
+            except (IOError, OSError) as exc:
+                if enabled:
+                    raise
+                skipped = exc
+            if skipped is not None:
+                # KSM is already stopped; the managed block stays until the file can be rendered again.
+                logger.error('Host[%s] stopped KSM but cannot update %s: %s' %
+                             (self._load_host_uuid(), self.KSM_CONF, skipped))
+                content = existing = None
             if enabled:
                 if content != existing:
                     if current_tuned == 'active':
@@ -1532,15 +1555,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     subprocess.check_call(['systemctl', 'restart', self.KSM_TUNED_UNIT])
                 if os.path.exists(restart):
                     os.remove(restart)
-            else:
-                subprocess.check_call(['systemctl', 'stop', self.KSM_TUNED_UNIT])
-                subprocess.check_call(['systemctl', 'stop', self.KSM_UNIT])
-                # Stopping ksmtuned on purpose replaces a restart still owed.
-                if os.path.exists(restart):
-                    os.remove(restart)
-                if content != existing:
-                    self._publish_ksm_config(content)
-                self._write_ksm_sysfs('run', '0')
+            elif content != existing:
+                self._publish_ksm_config(content)
         if zero is not None and zero_value in ('0', '1') and self._read_ksm_zero_pages() != zero_value:
             self._write_ksm_sysfs('use_zero_pages', zero_value)
         expected_run = {True: '1', False: '0'}.get(enabled)
@@ -1621,10 +1637,12 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         try:
             state['capabilities'] = self.discover_capabilities()
         except Exception as exc:
+            logger.error('Host[%s] failed to observe memory optimization capabilities: %s' % (self._load_host_uuid(), exc))
             state['capabilities'] = {'supported': None, 'reasonCode': 'CAPABILITY_UNKNOWN', 'reason': str(exc)}
         try:
             state['ksm'] = self._observe_ksm()
         except Exception as exc:
+            logger.error('Host[%s] failed to observe KSM: %s' % (self._load_host_uuid(), exc))
             state['ksm'] = {'reason': str(exc)}
         unit = self._service_unit_state() if self._managed_service_installed() else 'absent'
         zram = {'serviceState': unit}
@@ -1653,6 +1671,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 state['writeback'] = {'enabled': (settings.get('writeback') or {}).get('enabled'),
                                       'backend': status.get('backend_resource')}
             except Exception as exc:
+                # Fields read before the failure are kept; the rest stay unknown.
+                logger.error('Host[%s] failed to observe the ZRAM service: %s' % (self._load_host_uuid(), exc))
                 zram['reason'] = str(exc)
         elif unit in ('inactive', 'failed'):
             # The stopped service cannot report its pool. Only a reset kernel device and
@@ -1920,8 +1940,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         def running_mode():
             try:
                 status = self._service('status')
-            except (IOError, OSError, RuntimeError, Rejected, ValueError, stdlib_http.HTTPException):
-                raise Converging('SERVICE_STARTING')
+            except (IOError, OSError, RuntimeError, Rejected, ValueError, stdlib_http.HTTPException) as exc:
+                # Still retried, but told apart from a service that is only starting.
+                logger.error('Host[%s] failed to read the running mode of unit[%s] while authorizing reclaim: %s' %
+                             (self._load_host_uuid(), self.MANAGED_ZRAM_UNIT, exc))
+                raise Converging('SERVICE_STATUS_UNAVAILABLE')
             return status.get('mode')
 
         if config.get('mode') == 'reclaim' and config.get('resource_authorized') is True:
@@ -1987,6 +2010,12 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 'physical_memory_limit': self._capacity_value(zram['ramLimitBytes'])})
         if 'tuning' in changes:
             self._set_writeback(WritebackMode.ENABLED if tuned['enabled'] is True else WritebackMode.DISABLED)
+        if control == 'paused':
+            # A paused Host stops reclaim; a capacity still to apply waits for Resume to drain and rebuild.
+            self._set_efficiency(cpu, EfficiencyMode.DISABLED)
+            if lifecycle.get('paused') is not True:
+                self._service('lifecycle-pause', {'action': 'pause'})
+            return
         if managed and efficiency:
             capacity = self._service('capacity-state')
             if capacity.get('apply_state') == 'RECONCILING' and pool_generation:
@@ -1997,10 +2026,6 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 self._drain(generation)
                 raise Converging('CAPACITY_MAINTENANCE')
         self._set_efficiency(cpu, EfficiencyMode.ENABLED if efficiency else EfficiencyMode.DISABLED)
-        if control == 'paused':
-            if lifecycle.get('paused') is not True:
-                self._service('lifecycle-pause', {'action': 'pause'})
-            return
         if lifecycle.get('paused') is True:
             if activating:
                 # A rebuilt pool opens only through the service's activation checks.

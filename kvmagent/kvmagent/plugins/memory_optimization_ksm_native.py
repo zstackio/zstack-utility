@@ -16,6 +16,8 @@ except NameError:
 
 MANAGED_BEGIN = '# BEGIN ZSTACK MEMORY OPTIMIZATION'
 MANAGED_END = '# END ZSTACK MEMORY OPTIMIZATION'
+# Written in the block when the customer's last line had no line end and the Agent added one.
+ADDED_LINE_END = '# ADDED LINE END BEFORE BLOCK'
 SLEEP_BASE_KB = 16 * 1024 * 1024
 
 
@@ -51,25 +53,33 @@ def native_sleep_msec(policy_msec, memtotal_kb):
 
 
 def _customer_lines(existing_text):
-    """Return customer lines, preserving all whitespace outside the managed block."""
-    lines = (existing_text or '').splitlines()
-    if sum(1 for line in lines if line == MANAGED_BEGIN) > 1:
+    """Return customer lines with their own line ends, as they were before the managed block was added."""
+    # Only "\n" ends a line, as for the shell that sources the file; a CRLF line keeps its "\r".
+    lines = re.findall(r'[^\n]*\n|[^\n]+$', existing_text or '')
+    if sum(1 for line in lines if line.rstrip('\r\n') == MANAGED_BEGIN) > 1:
         raise NativeKsmConfigError('KSM_CONFIG_MULTIPLE_MANAGED_BLOCKS')
     output = []
     in_managed = False
+    before_block = None
     for line in lines:
-        if line == MANAGED_BEGIN:
+        text = line.rstrip('\r\n')
+        if text == MANAGED_BEGIN:
             if in_managed:
                 raise NativeKsmConfigError('KSM_CONFIG_NESTED_MANAGED_BLOCK')
             in_managed = True
+            before_block = len(output)
             continue
-        if line == MANAGED_END:
+        if text == MANAGED_END:
             if not in_managed:
                 raise NativeKsmConfigError('KSM_CONFIG_UNMATCHED_MANAGED_END')
             in_managed = False
             continue
-        if not in_managed:
-            output.append(line)
+        if in_managed:
+            if text == ADDED_LINE_END and before_block:
+                # The Agent ended the customer's last line to start its block; that line end goes again.
+                output[before_block - 1] = output[before_block - 1][:-1]
+            continue
+        output.append(line)
     if in_managed:
         raise NativeKsmConfigError('KSM_CONFIG_UNTERMINATED_MANAGED_BLOCK')
     return output
@@ -77,8 +87,7 @@ def _customer_lines(existing_text):
 
 def remove_config(existing_text):
     """Take the managed block out, leaving the customer content as it was."""
-    output = _customer_lines(existing_text)
-    return '\n'.join(output) + '\n' if output else ''
+    return ''.join(_customer_lines(existing_text))
 
 
 def render_config(existing_text, revision, pages_to_scan, native_sleep):
@@ -97,6 +106,9 @@ def render_config(existing_text, revision, pages_to_scan, native_sleep):
     # ksmtuned sources this file as shell: the appended managed block wins over
     # earlier customer assignments without rewriting them.
     output = _customer_lines(existing_text)
+    added_line_end = bool(output) and not output[-1].endswith('\n')
+    if added_line_end:
+        output[-1] += '\n'
 
     # The vendor script sources this file; values are validated decimal
     # literals and operation identity is intentionally not interpolated.
@@ -112,5 +124,6 @@ def render_config(existing_text, revision, pages_to_scan, native_sleep):
         'KSM_THRES_CONST=2048',
         MANAGED_END,
     ]
-    output.extend(block)
-    return '\n'.join(output) + '\n'
+    if added_line_end:
+        block.insert(1, ADDED_LINE_END)
+    return ''.join(output) + '\n'.join(block) + '\n'
