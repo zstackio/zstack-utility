@@ -7724,19 +7724,21 @@ class RestoreMysqlPreCheckCmd(Command):
                             help="mysql root password of zstack database",
                             default="")
 
-    def execute_sql(self, password, sql):
-        with mysql_restore_packet_limit(password, self.port, self.hostname):
-            result = shell_return_stdout_stderr(
-                "mysql --abort-source-on-error "
-                "--max-allowed-packet=1G -uroot --password=%s "
-                "-P %s --host=%s -e %s"
-                % (
-                    shell_quote(password),
-                    self.port,
-                    shell_quote(self.hostname),
-                    shell_quote(sql),
-                )
+    def execute_sql(self, password, sql=None, *, sql_file=None):
+        command = (
+            "mysql --max-allowed-packet=1G -uroot --password=%s "
+            "-P %s --host=%s"
+            % (shell_quote(password), self.port, shell_quote(self.hostname))
+        )
+        if sql_file is None:
+            command += " -e %s" % shell_quote(sql)
+        else:
+            command += " --batch --skip-force --database=zstack < %s" % (
+                shell_quote(sql_file)
             )
+
+        with mysql_restore_packet_limit(password, self.port, self.hostname):
+            result = shell_return_stdout_stderr(command)
             if result[0] != 0:
                 raise CtlError("Check failed. Reason: %s." % result[2])
             return result
@@ -7784,9 +7786,7 @@ class RestoreMysqlPreCheckCmd(Command):
         os.close(fd)
 
         try:
-            r, o, e = self.execute_sql(
-                args.mysql_root_password, "use zstack; source %s;" % fname
-            )
+            r, o, e = self.execute_sql(args.mysql_root_password, sql_file=fname)
         finally:
             try:
                 if self.execute_sql(
