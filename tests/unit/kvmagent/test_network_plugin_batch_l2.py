@@ -75,6 +75,7 @@ def _load_linux_module():
         'is_network_device_existing',
         'is_network_device_up',
         'write_sysfs_if_changed',
+        'is_bridge_mac_pinned',
         'is_vif_on_bridge',
         'find_bridge_having_physical_interface',
         'get_interface_master_device',
@@ -197,6 +198,7 @@ def test_python2_syntax_compatibility_of_modified_functions():
         (LINUX_PATH, 'set_bridge_alias_using_phy_nic_name', ''),
         (LINUX_PATH, 'is_network_device_up', ''),
         (LINUX_PATH, 'write_sysfs_if_changed', ''),
+        (LINUX_PATH, 'is_bridge_mac_pinned', ''),
         (LINUX_PATH, 'is_vif_on_bridge', ''),
         (LINUX_PATH, 'find_bridge_having_physical_interface', ''),
         (LINUX_PATH, 'ip_link_set_net_device_master', ''),
@@ -383,6 +385,7 @@ def test_read_compare_repair_skips_unchanged_and_heals_drift():
         '/sys/class/net/br_eth0_100/brif/eth0.100': 'dir',
         '/sys/class/net/br_eth0_100/flags': '0x1003',
         '/sys/class/net/br_eth0_100/address': '52:54:00:11:22:33',
+        '/sys/class/net/br_eth0_100/addr_assign_type': '3',
         '/sys/class/net/br_eth0_100/ifalias': 'phy_nic: eth0',
         '/sys/class/net/br_eth0_100/bridge/stp_state': '0',
         '/sys/class/net/br_eth0_100/bridge/forward_delay': '0',
@@ -398,6 +401,7 @@ def test_read_compare_repair_skips_unchanged_and_heals_drift():
         '/sys/class/net/br_vx_100/brif/vxlan100': 'dir',
         '/sys/class/net/br_vx_100/flags': '0x1003',
         '/sys/class/net/br_vx_100/address': 'aa:bb:cc:dd:ee:ff',
+        '/sys/class/net/br_vx_100/addr_assign_type': '3',
         '/sys/class/net/br_vx_100/bridge/stp_state': '0',
         '/sys/class/net/br_vx_100/bridge/forward_delay': '0',
     }
@@ -471,6 +475,81 @@ def test_read_compare_repair_skips_unchanged_and_heals_drift():
     assert ('/sys/class/net/br_vx_100/bridge/forward_delay', '0') in written_files
     assert ('/sys/class/net/br_eth0_100/ifalias', 'phy_nic: eth0') in written_files
     assert ('/sys/class/net/vxlan100/ifalias', 'uuid: vx-100-uuid') in written_files
+
+
+def test_bridge_mac_pinning_checks_addr_assign_type():
+    real_linux = _load_linux_module()
+    shell_calls = []
+
+    sysfs_state = {
+        '/sys/class/net/zsn0': 'dir',
+        '/sys/class/net/zsn0/address': 'fa:44:15:81:ad:00',
+        '/sys/class/net/zsn0/brport': 'dir',
+        '/sys/class/net/zsn0/master/uevent': 'INTERFACE=br_zsn0\n',
+        '/sys/class/net/br_zsn0': 'dir',
+        '/sys/class/net/br_zsn0/bridge': 'dir',
+        '/sys/class/net/br_zsn0/flags': '0x1003',
+        '/sys/class/net/br_zsn0/address': 'fa:44:15:81:ad:00',
+        '/sys/class/net/br_zsn0/addr_assign_type': '1',
+        '/sys/class/net/br_zsn0/bridge/stp_state': '0',
+        '/sys/class/net/br_zsn0/bridge/forward_delay': '0',
+        '/sys/class/net/vxlan100': 'dir',
+        '/sys/class/net/vxlan100/address': 'aa:bb:cc:dd:ee:ff',
+        '/sys/class/net/br_vx_100': 'dir',
+        '/sys/class/net/br_vx_100/bridge': 'dir',
+        '/sys/class/net/br_vx_100/brif': 'dir',
+        '/sys/class/net/br_vx_100/brif/vxlan100': 'dir',
+        '/sys/class/net/br_vx_100/flags': '0x1003',
+        '/sys/class/net/br_vx_100/address': 'aa:bb:cc:dd:ee:ff',
+        '/sys/class/net/br_vx_100/addr_assign_type': '1',
+        '/sys/class/net/br_vx_100/bridge/stp_state': '0',
+        '/sys/class/net/br_vx_100/bridge/forward_delay': '0',
+    }
+
+    with patch.object(real_linux.shell, 'call', MagicMock(side_effect=lambda cmd, *a, **kw: shell_calls.append(cmd) or '')), \
+         patch.object(real_linux, 'read_file_strip', MagicMock(side_effect=lambda p: sysfs_state.get(p))), \
+         patch.object(real_linux, 'read_file_lines', MagicMock(side_effect=lambda p: sysfs_state[p].splitlines() if p in sysfs_state else [])), \
+         patch.object(real_linux, 'is_bridge', MagicMock(side_effect=lambda d: sysfs_state.get('/sys/class/net/%s/bridge' % d) == 'dir')), \
+         patch.object(real_linux, 'is_bridge_slave', MagicMock(side_effect=lambda d: sysfs_state.get('/sys/class/net/%s/brport' % d) == 'dir')), \
+         patch.object(real_linux.os.path, 'exists', side_effect=lambda p: p in sysfs_state):
+        # 1. Unpinned bridge (addr_assign_type=1) with matching MAC must still pin MAC
+        real_linux.create_bridge('br_zsn0', 'zsn0', move_route=False)
+        real_linux.create_vxlan_bridge('vxlan100', 'br_vx_100', None)
+        assert shell_calls == [
+            'ip link set br_zsn0 address fa:44:15:81:ad:00',
+            'ip link set br_vx_100 address aa:bb:cc:dd:ee:ff',
+        ]
+
+        # 2. Missing addr_assign_type sysfs file falls back to setting MAC
+        del shell_calls[:]
+        del sysfs_state['/sys/class/net/br_zsn0/addr_assign_type']
+        del sysfs_state['/sys/class/net/br_vx_100/addr_assign_type']
+        real_linux.create_bridge('br_zsn0', 'zsn0', move_route=False)
+        real_linux.create_vxlan_bridge('vxlan100', 'br_vx_100', None)
+        assert shell_calls == [
+            'ip link set br_zsn0 address fa:44:15:81:ad:00',
+            'ip link set br_vx_100 address aa:bb:cc:dd:ee:ff',
+        ]
+
+        # 3. Explicitly pinned bridge (addr_assign_type=3) with matching MAC (case-insensitive) skips ip link set
+        del shell_calls[:]
+        sysfs_state['/sys/class/net/br_zsn0/addr_assign_type'] = '3'
+        sysfs_state['/sys/class/net/br_zsn0/address'] = 'FA:44:15:81:AD:00'
+        sysfs_state['/sys/class/net/br_vx_100/addr_assign_type'] = '3'
+        sysfs_state['/sys/class/net/br_vx_100/address'] = 'AA:BB:CC:DD:EE:FF'
+        real_linux.create_bridge('br_zsn0', 'zsn0', move_route=False)
+        real_linux.create_vxlan_bridge('vxlan100', 'br_vx_100', None)
+        assert shell_calls == []
+
+        # 4. Explicitly pinned bridge whose MAC differs from interface MAC is repaired
+        sysfs_state['/sys/class/net/br_zsn0/address'] = '12:e7:b3:95:31:34'
+        sysfs_state['/sys/class/net/br_vx_100/address'] = '12:e7:b3:95:31:35'
+        real_linux.create_bridge('br_zsn0', 'zsn0', move_route=False)
+        real_linux.create_vxlan_bridge('vxlan100', 'br_vx_100', None)
+        assert shell_calls == [
+            'ip link set br_zsn0 address fa:44:15:81:ad:00',
+            'ip link set br_vx_100 address aa:bb:cc:dd:ee:ff',
+        ]
 
 
 def test_network_plugin_sysfs_mtu_learning_igmp_skip_and_repair():
