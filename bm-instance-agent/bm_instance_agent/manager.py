@@ -21,6 +21,26 @@ from bm_instance_agent.objects import VolumeObj
 
 LOG = logging.getLogger(__name__)
 
+
+def _has_iscsi_session_from_ip(source_ip):
+    output, _ = processutils.execute(
+        'ss', '-H', '-t', '-n', 'state', 'established'
+    )
+    sessions = [line.split() for line in output.splitlines()]
+    if any(len(session) != 4 for session in sessions):
+        raise ValueError('cannot read established TCP sessions')
+    iscsi_sessions = [
+        session
+        for session in sessions
+        if session[3].rsplit(':', 1)[-1] == '3260'
+    ]
+    if not iscsi_sessions:
+        raise ValueError('no established iSCSI session to verify')
+    return any(
+        session[2].rsplit(':', 1)[0] == source_ip for session in iscsi_sessions
+    )
+
+
 BM_INSTANCE_UUID = None
 DRIVER = None
 ZWATCH_AGENT_CONF_PATH = "/usr/local/zstack/zwatch-vm-agent/conf.yaml"
@@ -148,6 +168,11 @@ class AgentManager(object):
             port_mac=[x.mac for x in network_obj.ports])
         LOG.info(msg)
         self.driver.attach_port(instance_obj, network_obj)
+
+    def check_iscsi_source(self, bm_instance, retired_ip):
+        instance_obj = BmInstanceObj.from_json(bm_instance)
+        self._check_uuid_corrent(instance_obj.uuid)
+        return {'inUse': _has_iscsi_session_from_ip(retired_ip)}
 
     def detach_port(self, bm_instance, port):
         instance_obj = BmInstanceObj.from_json(bm_instance)

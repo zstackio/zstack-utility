@@ -30,10 +30,19 @@ class DetachController(RestController):
             port=nic)
 
 
+class CheckIscsiSourceController(RestController):
+    @api_utils.async_expose
+    def post(self, bm_instance, retired_ip):
+        return manager.AgentManager().check_iscsi_source(
+            bm_instance=bm_instance, retired_ip=retired_ip
+        )
+
+
 class NicController(RestController):
 
     attach = AttachController()
     detach = DetachController()
+    checkIscsiSource = CheckIscsiSourceController()
 
     def __init__(self):
         super(NicController, self).__init__()
