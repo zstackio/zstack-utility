@@ -1556,6 +1556,24 @@ def write_sysfs_if_changed(path, content):
         return path
     return write_file(path, content)
 
+
+def is_bridge_mac_pinned(bridge_name, expected_mac):
+    # Linux NET_ADDR_SET (3) means the bridge MAC was explicitly set via
+    # dev_set_mac_address() so the kernel will not recalculate it when ports change.
+    net_addr_set = "3"
+    br_mac_path = "/sys/class/net/%s/address" % bridge_name
+    assign_type_path = "/sys/class/net/%s/addr_assign_type" % bridge_name
+    if not (os.path.exists(br_mac_path) and os.path.exists(assign_type_path)):
+        return False
+    br_mac = read_file_strip(br_mac_path)
+    assign_type = read_file_strip(assign_type_path)
+    return (
+        isinstance(br_mac, (str, type(u'')))
+        and br_mac.strip().lower() == expected_mac.strip().lower()
+        and isinstance(assign_type, (str, type(u'')))
+        and assign_type.strip() == net_addr_set
+    )
+
 def is_network_ip_using(interface):
     if not is_network_device_existing(interface):
         return False
@@ -1879,11 +1897,9 @@ def create_bridge(bridge_name, interface, move_route=True):
     # bridge MAC address is reset to other new added dummy network device's 
     # MAC address.
     mac_path = "/sys/class/net/%s/address" % interface
-    br_mac_path = "/sys/class/net/%s/address" % bridge_name
     mac = read_file_strip(mac_path) if os.path.exists(mac_path) else None
-    br_mac = read_file_strip(br_mac_path) if os.path.exists(br_mac_path) else None
     if isinstance(mac, (str, type(u''))) and mac:
-        if not (isinstance(br_mac, (str, type(u''))) and br_mac.lower() == mac.lower()):
+        if not is_bridge_mac_pinned(bridge_name, mac):
             shell.call("ip link set %s address %s" % (bridge_name, mac))
     else:
         shell.call("ip link set %s address `cat /sys/class/net/%s/address`" % (bridge_name, interface))
@@ -3258,12 +3274,10 @@ def create_vxlan_bridge(interf, bridgeName, ips):
             shell.call("ip link set %s up" % bridgeName)
 
         mac_path = "/sys/class/net/%s/address" % interf
-        br_mac_path = "/sys/class/net/%s/address" % bridgeName
-        if os.path.exists(mac_path) and os.path.exists(br_mac_path):
+        if os.path.exists(mac_path):
             mac = read_file_strip(mac_path)
-            br_mac = read_file_strip(br_mac_path)
-            if isinstance(mac, (str, type(u''))) and mac and isinstance(br_mac, (str, type(u''))):
-                if br_mac.lower() != mac.lower():
+            if isinstance(mac, (str, type(u''))) and mac:
+                if not is_bridge_mac_pinned(bridgeName, mac):
                     shell.call("ip link set %s address %s" % (bridgeName, mac))
 
     # Fix ZSTAC-54704. It is expected that the bridge to be reset when the host reconnects. However, the above code
