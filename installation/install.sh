@@ -287,10 +287,13 @@ is_ipv6_address() {
 }
 
 get_zsha2_db_vip() {
-    command -v zsha2 >/dev/null 2>&1 || return
+    local zsha2_bin=/usr/local/bin/zsha2
+    if [ ! -x "$zsha2_bin" ]; then
+        zsha2_bin=$(command -v zsha2) || return
+    fi
     command -v python3 >/dev/null 2>&1 || return
 
-    zsha2 show-config 2>/dev/null | python3 -c '
+    "$zsha2_bin" show-config 2>/dev/null | python3 -c '
 import ipaddress
 import json
 import sys
