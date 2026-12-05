@@ -2,6 +2,7 @@ import functools
 import calendar
 import hashlib
 import json
+import math
 import os.path
 import re
 import shlex
@@ -1726,6 +1727,129 @@ def _read_zram_saved_bytes(path):
         return None
 
 
+def _read_machine_slice_swap():
+    """Return machine.slice swap bytes excluding cached swap pages."""
+    path = '/sys/fs/cgroup/machine.slice'
+    if not os.path.isdir(path):
+        # On cgroup v1, machine.slice has no unified memory controller files.
+        # Keep that distinct from a cgroup-v2 host where the slice itself is
+        # absent; in either case the QEMU footprint delta S is unavailable.
+        if not os.path.exists('/sys/fs/cgroup/cgroup.controllers'):
+            return {'cgroup_v1': True}
+        return {'anon': 0, 'swap_current': 0, 'swapcached': 0,
+                'machine_slice_absent': True}
+    try:
+        def read_memory_stat():
+            with open(path + '/memory.stat', 'r') as stream:
+                stat = dict(line.split() for line in stream if len(line.split()) == 2)
+            return int(stat['anon']), int(stat['swapcached'])
+
+        def read_swap_current():
+            with open(path + '/memory.swap.current', 'r') as stream:
+                return int(stream.read().strip())
+
+        anon_before, swapcached_before = read_memory_stat()
+        swap_current_before = read_swap_current()
+        anon, swap_cached = read_memory_stat()
+        swap_current = read_swap_current()
+        if min(anon, swap_current, swap_cached) < 0 or swap_cached > swap_current:
+            return None
+        return {
+            'anon': anon,
+            'swap_current': swap_current,
+            'swapcached': swap_cached,
+            'footprint_consistent': (anon_before == anon and
+                                     swapcached_before == swap_cached and
+                                     swap_current_before == swap_current),
+        }
+    except (IOError, OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _in_machine_slice(cgroups):
+    """Whether a /proc/<pid>/cgroup text puts the process in the cgroup-v2 machine.slice that is read."""
+    paths = [line[3:] for line in cgroups.splitlines() if line.startswith('0::')]
+    return len(paths) == 1 and paths[0].startswith('/machine.slice/')
+
+
+def _read_qemu_anon_and_swap():
+    """Sum active QEMU RssAnon and VmSwap, rejecting unstable process identity."""
+    try:
+        import libvirt
+        with closing(libvirt.openReadOnly(None)) as conn:
+            domains = [domain for domain in conn.listAllDomains(0) if domain.isActive()]
+            total = 0
+            identities = set()
+            for domain in domains:
+                vm_uuid = domain.UUIDString()
+                pid = linux.get_vm_pid(vm_uuid)
+                start_before = _hot_memory_process_start_time(pid)
+                if start_before is None:
+                    return None
+                with open('/proc/%s/cgroup' % pid, 'r') as stream:
+                    if not _in_machine_slice(stream.read()):
+                        # machine.slice does not count this QEMU; the difference would be its memory, not KSM's.
+                        return None
+                values = {}
+                with open('/proc/%s/status' % pid, 'r') as stream:
+                    for line in stream:
+                        if line.startswith(('RssAnon:', 'VmSwap:')):
+                            fields = line.split()
+                            if len(fields) != 3 or fields[2] != 'kB':
+                                return None
+                            values[fields[0][:-1]] = int(fields[1]) * 1024
+                if (set(values) != {'RssAnon', 'VmSwap'} or
+                        min(values.values()) < 0 or
+                        _hot_memory_process_start_time(pid) != start_before or
+                        linux.get_vm_pid(vm_uuid) != pid):
+                    return None
+                identities.add((vm_uuid, pid, start_before))
+                total += values['RssAnon'] + values['VmSwap']
+            return total, frozenset(identities)
+    except (IOError, OSError, ValueError, TypeError, AttributeError, socket.error):
+        return None
+    except Exception as exc:
+        logger.debug('QEMU memory footprint unavailable: %s', exc)
+        return None
+
+
+def _read_active_qemu_processes():
+    """Return active QEMU VM/PID/start-time identities for a scrape boundary."""
+    try:
+        import libvirt
+        with closing(libvirt.openReadOnly(None)) as conn:
+            identities = set()
+            for domain in conn.listAllDomains(0):
+                if not domain.isActive():
+                    continue
+                vm_uuid = domain.UUIDString()
+                pid = linux.get_vm_pid(vm_uuid)
+                start_time = _hot_memory_process_start_time(pid)
+                if start_time is None or linux.get_vm_pid(vm_uuid) != pid:
+                    return None
+                identities.add((vm_uuid, pid, start_time))
+            return frozenset(identities)
+    except (IOError, OSError, ValueError, TypeError, AttributeError, socket.error):
+        return None
+    except Exception as exc:
+        logger.debug('Active QEMU process set unavailable: %s', exc)
+        return None
+
+
+def _managed_swap_disk_active():
+    """Whether the existing MemoryOptimizationPlugin owns an active swap disk."""
+    try:
+        plugin = kvmagent.new_rest_service().plugin_rgty.get_plugin('MemoryOptimizationPlugin')
+        if not plugin:
+            return None
+        # The identity a later /host/connect gave the Agent, as its handlers read it. The check
+        # itself reads only local state, so a Host not yet connected still reports no swap disk.
+        return plugin._swap_disk_manager(plugin._load_host_uuid()).active_for_metrics()
+    except Exception as exc:
+        logger.debug('Managed swap disk state unavailable: %s', exc)
+        return None
+
+
 def _memory_optimization_epoch(devices):
     """Bounded gauge identity; scanning progress is NOT a pool generation.
 
@@ -1792,6 +1916,152 @@ def _read_memory_accounting_report():
             raise ValueError('memory accounting report is not an object')
         return report
 
+
+
+def _read_hot_memory_report():
+    with closing(_MemoryServiceUnixHTTPConnection(
+            '/run/zstack-memory-observer/monitor.sock', MEMORY_ACCOUNTING_TIMEOUT_SECONDS)) as conn:
+        conn.request('GET', '/v1/hot-memory', headers={'Host': 'localhost', 'Connection': 'close'})
+        response = conn.getresponse()
+        payload = response.read(MEMORY_ACCOUNTING_RESPONSE_BYTES + 1)
+        if response.status >= 300 or len(payload) > MEMORY_ACCOUNTING_RESPONSE_BYTES:
+            raise IOError('hot memory report unavailable or too large')
+        report = json.loads(payload.decode('utf-8'))
+        if not isinstance(report, dict):
+            raise ValueError('hot memory report is not an object')
+        return report
+
+
+def _hot_memory_process_start_time(pid):
+    if pid is None or not re.match(r'^[0-9]+\Z', str(pid)) or int(pid) <= 0:
+        return None
+    try:
+        with open('/proc/%s/stat' % pid, 'r') as stream:
+            stat = stream.read()
+        close = stat.rfind(')')
+        fields = stat[close + 2:].split() if close >= 0 else []
+        start_time = int(fields[19])
+        return start_time if start_time > 0 else None
+    except (IOError, OSError, ValueError, IndexError):
+        return None
+
+
+def _hot_memory_vm_specs():
+    # Libvirt normalizes the platform-created RAM, including hotplugged memory,
+    # into memory. currentMemory follows the balloon target; maxMemory is the
+    # hotplug ceiling. Neither is the VM memory specification.
+    import libvirt
+    from zstacklib.utils import linux, xmlobject
+    result = {}
+    with closing(libvirt.openReadOnly(None)) as conn:
+        for domain in conn.listAllDomains(0):
+            if not domain.isActive():
+                continue
+            xml = xmlobject.loads(domain.XMLDesc(0))
+            memory = xml.memory
+            if memory.unit_ not in ('KiB', 'k'):
+                continue
+            size = int(memory.text_) * 1024
+            if size > 0:
+                uuid = domain.UUIDString()
+                start_time = _hot_memory_process_start_time(linux.get_vm_pid(uuid))
+                if start_time is not None:
+                    result[uuid.replace('-', '').lower()] = {
+                        'memory_bytes': size, 'start_time': start_time}
+    return result
+
+
+def collect_hot_memory_statistics(report=None, vm_specs=None, now=None):
+    labels = ['vm_uuid', 'host_boot_id', 'instance_generation', 'cgroup_inode', 'start_time', 'source']
+    fields = {
+        'bytes': 'hot_memory_bytes', '4k_bytes': 'hot_4k_bytes', 'thp_bytes': 'hot_thp_bytes',
+        'observed_resident_bytes': 'observed_resident_bytes', 'unknown_bytes': 'unknown_bytes',
+        'shared_bytes': 'shared_bytes', 'zero_bytes': 'zero_bytes',
+        'nonresident_bytes': 'nonresident_bytes', 'changed_bytes': 'changed_bytes',
+        'sample_timestamp_seconds': 'sampled_at', 'window_seconds': 'window_seconds',
+    }
+    metrics = dict((key, GaugeMetricFamily('host_vm_hot_memory_' + key,
+                   'VM page_idle observation ' + key, labels=labels)) for key in fields)
+    for key in ('ratio', 'interval_seconds', 'identity_info'):
+        metrics[key] = GaugeMetricFamily('host_vm_hot_memory_' + key, 'VM hot-memory ' + key, labels=labels)
+    metrics['quality'] = GaugeMetricFamily('host_vm_hot_memory_quality', 'VM hot-memory observation quality',
+                                           labels=labels + ['quality'])
+    families = list(metrics.values())
+    try:
+        if report is None:
+            report = _read_hot_memory_report()
+        if (not isinstance(report, dict) or report.get('schema_version') != 1 or
+                report.get('source') != 'page_idle_thp_head_v1' or not isinstance(report.get('vms'), list)):
+            return families
+        interval = report.get('interval_seconds')
+        if isinstance(interval, bool) or not isinstance(interval, int) or not 300 <= interval <= 86400:
+            return families
+        if vm_specs is None:
+            vm_specs = _hot_memory_vm_specs()
+        boot = (linux.read_file('/proc/sys/kernel/random/boot_id') or '').strip()
+    except (IOError, OSError, ValueError, TypeError, AttributeError, socket.error, stdlib_http.HTTPException):
+        return families
+    except Exception as exc:
+        logger.debug('hot-memory VM inventory unavailable: %s', exc)
+        return families
+    now = time.time() if now is None else now
+    rows = report['vms']
+    uuids = defaultdict(int)
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get('identity'), dict):
+            uuids[str(row['identity'].get('uuid', '')).replace('-', '').lower()] += 1
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get('identity'), dict):
+            continue
+        identity = row['identity']
+        uuid = str(identity.get('uuid', '')).replace('-', '').lower()
+        generation = identity.get('instance_generation')
+        inode, start = identity.get('cgroup_inode'), identity.get('start_time')
+        if (not re.match(r'^[0-9a-f]{32}$', uuid) or uuids[uuid] != 1 or
+                not boot or identity.get('host_boot_id') != boot or
+                not isinstance(generation, str) or not generation or
+                not isinstance(inode, int) or isinstance(inode, bool) or inode <= 0 or
+                not isinstance(start, int) or isinstance(start, bool) or start <= 0):
+            continue
+        values = [uuid, boot, generation, str(inode), str(start), report['source']]
+        quality = row.get('quality', 'collector_error')
+        sample = row.get('sampled_at')
+        def numeric(value):
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return False
+            try:
+                return not (math.isinf(value) or math.isnan(value))
+            except (OverflowError, TypeError):
+                return False
+
+        if quality == 'native' and (not numeric(sample) or not -5 <= now - sample <= 2 * interval):
+            quality = 'stale'
+        spec = vm_specs.get(uuid)
+        size = spec.get('memory_bytes') if isinstance(spec, dict) else None
+        active_start_time = spec.get('start_time') if isinstance(spec, dict) else None
+        if quality == 'native' and (not numeric(size) or size <= 0 or
+                                    not isinstance(active_start_time, int) or isinstance(active_start_time, bool) or
+                                    active_start_time != start):
+            quality = 'identity_changed'
+        if quality == 'native':
+            if (any(not numeric(row.get(field)) or row[field] < 0 for field in fields.values()) or
+                    row.get('window_seconds') != 60 or
+                    not numeric(row.get('window_start')) or not numeric(row.get('window_end')) or
+                    row['window_end'] - row['window_start'] < 60 or row['sampled_at'] != row['window_end'] or
+                    row['hot_memory_bytes'] != row['hot_4k_bytes'] + row['hot_thp_bytes'] or
+                    row['hot_memory_bytes'] > row['observed_resident_bytes'] or row['hot_memory_bytes'] > size):
+                quality = 'collector_error'
+        metrics['quality'].add_metric(values + [str(quality)], 1)
+        # An invalid current sample keeps its quality, never a numeric zero or
+        # an old cached value. PromQL aligns all series to this exact scrape.
+        if quality != 'native':
+            continue
+        metrics['identity_info'].add_metric(values, 1)
+        metrics['interval_seconds'].add_metric(values, interval)
+        metrics['ratio'].add_metric(values, row['hot_memory_bytes'] / float(size))
+        for key, field in fields.items():
+            metrics[key].add_metric(values, row[field])
+    return families
 
 def collect_memory_optimization_vm_accounting(report, quality):
     """Export identity-qualified ABI-2 VM accounting supplied by the service.
@@ -2006,8 +2276,11 @@ def _memory_observation_seconds(value):
         return None
 
 
-def collect_memory_optimization_statistics(vm_accounting_report=None):
-    """Export one-scrape KSM/ZRAM estimates with explicit missing-data rules.
+def collect_memory_optimization_statistics(vm_accounting_report=None,
+                                           vm_memory_footprint=None,
+                                           machine_slice_memory=None,
+                                           managed_swap_disk_active=None):
+    """Export one-scrape memory-saving estimates with explicit missing-data rules.
 
     ``pages_sharing`` and ``ksm_zero_pages`` are instantaneous page counts.
     Missing counters are omitted.  The values are mechanism estimates, not an
@@ -2046,12 +2319,93 @@ def collect_memory_optimization_statistics(vm_accounting_report=None):
         'host_zram_writeback_saved_bytes': GaugeMetricFamily(
             'host_zram_writeback_saved_bytes',
             'ZRAM live writeback original bytes from the committed inventory'),
+        'host_disk_swap_saved_bytes': GaugeMetricFamily(
+            'host_disk_swap_saved_bytes', 'managed disk swap bytes currently occupied by VM memory'),
     }
     page_size = PAGE_SIZE or 4096
     ordinary_pages = _read_memory_optimization_int(
         '/sys/kernel/mm/ksm/pages_sharing')
     zero_pages = _read_memory_optimization_int(
         '/sys/kernel/mm/ksm/ksm_zero_pages')
+
+    if managed_swap_disk_active is None:
+        managed_swap_disk_active_before = _managed_swap_disk_active()
+    else:
+        managed_swap_disk_active_before = managed_swap_disk_active
+
+    qemu_processes_before = None
+    if vm_memory_footprint is None:
+        qemu_snapshot = _read_qemu_anon_and_swap()
+        if (isinstance(qemu_snapshot, tuple) and len(qemu_snapshot) == 2):
+            vm_memory_footprint, qemu_processes_before = qemu_snapshot
+        else:
+            vm_memory_footprint = qemu_snapshot
+    if machine_slice_memory is None:
+        machine_slice_memory = _read_machine_slice_swap()
+    # Whether the slice's own counters were read as one sample; the QEMU check below is separate.
+    slice_consistent = (isinstance(machine_slice_memory, dict) and
+                        machine_slice_memory.get('footprint_consistent', True))
+    qemu_stable = True
+    if qemu_processes_before is not None:
+        # Read the QEMU footprint again: memory freed between the two reads is not shared memory.
+        qemu_after = _read_qemu_anon_and_swap()
+        if qemu_after != (vm_memory_footprint, qemu_processes_before):
+            qemu_stable = False
+            if isinstance(machine_slice_memory, dict):
+                machine_slice_memory = dict(machine_slice_memory)
+                machine_slice_memory['footprint_consistent'] = False
+    if managed_swap_disk_active is None:
+        managed_swap_disk_active_after = _managed_swap_disk_active()
+    else:
+        managed_swap_disk_active_after = managed_swap_disk_active
+    managed_swap_disk_active = (managed_swap_disk_active_before
+                                if managed_swap_disk_active_before is managed_swap_disk_active_after
+                                else None)
+    ksm_observed_extra = None
+    if (isinstance(vm_memory_footprint, int) and not isinstance(vm_memory_footprint, bool) and
+            isinstance(machine_slice_memory, dict) and
+            not machine_slice_memory.get('machine_slice_absent') and
+            machine_slice_memory.get('footprint_consistent', True)):
+        try:
+            host_footprint = (machine_slice_memory['anon'] +
+                              machine_slice_memory['swap_current'] -
+                              machine_slice_memory['swapcached'])
+            candidate = vm_memory_footprint - host_footprint
+            if candidate >= 0 and candidate % (PAGE_SIZE or 4096) == 0:
+                ksm_observed_extra = candidate
+        except (KeyError, TypeError):
+            pass
+
+    disk_swap_saved = None
+    disk_swap_quality = 'missing'
+    slice_absent = isinstance(machine_slice_memory, dict) and machine_slice_memory.get('machine_slice_absent')
+    running_qemu = None
+    if slice_absent:
+        if qemu_processes_before is None:
+            running_qemu = _read_active_qemu_processes()
+        elif qemu_stable:
+            # A VM that started, or a read that failed, between the two snapshots is no proof that none runs.
+            running_qemu = qemu_processes_before
+    if slice_absent and running_qemu is not None and not running_qemu:
+        # No VM runs, so none has swapped; a VM outside machine.slice is not counted as zero.
+        disk_swap_saved = 0
+        disk_swap_quality = 'observed'
+    elif managed_swap_disk_active is False:
+        disk_swap_saved = 0
+        disk_swap_quality = 'disabled'
+    elif (managed_swap_disk_active is True and isinstance(machine_slice_memory, dict) and
+            not slice_absent and slice_consistent and qemu_stable and
+            isinstance(vm_memory_footprint, int) and not isinstance(vm_memory_footprint, bool)):
+        # The QEMU footprint is read only when every running VM is in machine.slice: only then
+        # is the slice's swap the VMs' swap.
+        try:
+            disk_swap_saved = machine_slice_memory['swap_current'] - machine_slice_memory['swapcached']
+            if disk_swap_saved >= 0 and disk_swap_saved % (PAGE_SIZE or 4096) == 0:
+                disk_swap_quality = 'observed'
+            else:
+                disk_swap_saved = None
+        except (KeyError, TypeError):
+            pass
 
     zram_saved = None
     zram_quality = 'missing'
@@ -2180,7 +2534,9 @@ def collect_memory_optimization_statistics(vm_accounting_report=None):
     # A separate KSM subtotal avoids making consumers infer it from two
     # mechanism labels.  It remains an instantaneous estimate, not history.
     if ordinary_pages is not None and zero_pages is not None:
-        ksm_total = (ordinary_pages + zero_pages) * page_size
+        ordinary_bytes = ordinary_pages * page_size
+        zero_bytes = zero_pages * page_size
+        ksm_total = zero_bytes + max(ordinary_bytes, ksm_observed_extra or 0)
         metrics['host_memory_saved_estimate_bytes'].add_metric(
             ['ksm_total'], ksm_total)
         metrics['host_memory_optimization_metric_quality'].add_metric(
@@ -2191,9 +2547,21 @@ def collect_memory_optimization_statistics(vm_accounting_report=None):
 
     # Do not manufacture a total when any constituent is absent.  This keeps
     # "unknown" distinct from zero and prevents a misleading dashboard value.
+    if disk_swap_saved is not None:
+        metrics['host_disk_swap_saved_bytes'].add_metric([], disk_swap_saved)
+        metrics['host_memory_saved_estimate_bytes'].add_metric(['disk_swap'], disk_swap_saved)
+        metrics['host_memory_optimization_metric_quality'].add_metric(
+            ['disk_swap', disk_swap_quality], 1 if disk_swap_quality in ('observed', 'disabled') else 0)
+    else:
+        metrics['host_memory_optimization_metric_quality'].add_metric(['disk_swap', 'missing'], 0)
+
+    # KSM's native counters remain a complete estimate when the optional
+    # QEMU/cgroup footprint delta S cannot be measured.  S only raises the
+    # ordinary-sharing estimate when it is a valid non-negative sample.
     if (ordinary_pages is not None and zero_pages is not None and
-            zram_saved is not None and zram_quality in ('observed', 'disabled')):
-        total = ordinary_pages * page_size + zero_pages * page_size + zram_saved
+            zram_saved is not None and zram_quality in ('observed', 'disabled') and
+            disk_swap_saved is not None):
+        total = ksm_total + zram_saved + disk_swap_saved
         metrics['host_memory_saved_estimate_bytes'].add_metric(['total'], total)
         metrics['host_memory_optimization_metric_quality'].add_metric(
             ['total', 'estimate'], 1)
@@ -2208,10 +2576,11 @@ def collect_memory_optimization_statistics(vm_accounting_report=None):
         for name in ('host_memory_saved_estimate_bytes', 'host_ksm_ordinary_saved_bytes',
                      'host_ksm_zero_saved_bytes', 'host_zram_saved_estimate_bytes',
                      'host_zram_ordinary_saved_bytes', 'host_zram_writeback_saved_bytes',
+                     'host_disk_swap_saved_bytes',
                      'host_memory_optimization_metric_quality'):
             metrics[name].samples = []
         for mechanism in ('ksm_ordinary', 'ksm_zero', 'ksm_total', 'zram',
-                          'zram_ordinary', 'zram_writeback', 'total'):
+                          'zram_ordinary', 'zram_writeback', 'disk_swap', 'total'):
             metrics['host_memory_optimization_metric_quality'].add_metric([mechanism, 'epoch_changed'], 0)
     metrics['host_memory_optimization_sample_info'].add_metric(['mechanism-estimate-v1'], 1)
     metrics['host_memory_optimization_sample_timestamp_seconds'].add_metric([], time.time())
@@ -2945,6 +3314,7 @@ kvmagent.register_prometheus_collector(
     collect_physical_network_interface_state)
 kvmagent.register_prometheus_collector(collect_memory_overcommit_statistics)
 kvmagent.register_prometheus_collector(collect_memory_optimization_statistics)
+kvmagent.register_prometheus_collector(collect_hot_memory_statistics)
 
 if misc.isMiniHost():
     kvmagent.register_prometheus_collector(collect_lvm_capacity_statistics)

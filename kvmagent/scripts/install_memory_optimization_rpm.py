@@ -636,6 +636,12 @@ def _install_locked(root, inventory_path, rpm_path, runner=subprocess.check_outp
             _publish_copy(config_backup, config, config_sha, '.config-restore-', 'CONFIG_RESTORE_CONFLICT')
         if root == os.path.abspath('/'):
             _run(['systemctl', 'daemon-reload'], runner)
+            try:
+                # A running hot-memory observer keeps no state: let it take the new binary.
+                # One that is not running, or a package without it, is left as it is.
+                _run(['systemctl', 'try-restart', 'zstack-memory-observer.service'], runner)
+            except (subprocess.CalledProcessError, OSError):
+                pass
         properties = _systemd_properties(runner)
         fragment = properties.get('FragmentPath')
         if properties.get('DropInPaths', '').strip():

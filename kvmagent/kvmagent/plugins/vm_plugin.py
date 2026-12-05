@@ -3449,6 +3449,16 @@ def _build_shared_disk_xml_for_migration(disk, volume):
     return builder(disk, volume)
 
 
+def swap_direct_counters(stats):
+    """The cold-page direct counters of a libvirt job, under QEMU's names.
+
+    libvirt prefixes them; the destination's query-migrate does not. The
+    management node keeps both ends under the same names.
+    """
+    prefix = 'x-swap-direct.'
+    return dict((key[len(prefix):], value) for key, value in stats.items() if key.startswith(prefix))
+
+
 class Vm(object):
     VIR_DOMAIN_NOSTATE = 0
     VIR_DOMAIN_RUNNING = 1
@@ -5730,7 +5740,7 @@ class Vm(object):
 
         return all_disks_backing_file_chain
 
-    def _build_domain_new_xml(self, migrate_volumes, not_migrate_disks=None):
+    def _build_domain_new_xml(self, migrate_volumes, not_migrate_disks=None, no_share_pages=None):
         migrate_disks = {}
 
         for oldpath, volume in list(migrate_volumes.items()):
@@ -5745,6 +5755,23 @@ class Vm(object):
 
         tree = etree.ElementTree(etree.fromstring(self.get_migratable_xml()))
         xml_changed = self._split_legacy_rbd_snapshot(tree.getroot())
+        if no_share_pages is True and tree.getroot().find('memoryBacking/nosharepages') is None:
+            backing = tree.getroot().find('memoryBacking')
+            if backing is None:
+                backing = etree.SubElement(tree.getroot(), 'memoryBacking')
+            etree.SubElement(backing, 'nosharepages')
+            xml_changed = True
+        elif no_share_pages is False:
+            backing = tree.getroot().find('memoryBacking')
+            if backing is not None and backing.find('hugepages') is None:
+                no_share = backing.find('nosharepages')
+                if no_share is not None:
+                    backing.remove(no_share)
+                    xml_changed = True
+                    if len(backing) == 0 and not backing.attrib:
+                        tree.getroot().remove(backing)
+        # A bound user Hook sends None to preserve its policy; HugeTLB is always preserved.
+
         devices = tree.getroot().find('devices')
         for disk in tree.iterfind('devices/disk'):
             dev = disk.find('target').attrib['dev']
@@ -5863,15 +5890,34 @@ class Vm(object):
         storage_migration_required = cmd.disks and len(cmd.disks.__dict__) != 0
         not_migrate_disks = cmd.notMigrateDisks.__dict__ if cmd.notMigrateDisks else {}
         parameter_map = {}
+        direct = getattr(cmd, 'swapDirect', None)
+        if direct:
+            if cmd.migrateFromDestination or storage_migration_required or cmd.xbzrle or cmd.storageMigrationPolicy in ('FullCopy', 'IncCopy'):
+                raise kvmagent.KvmError('Cold-page direct migration requires source-driven shared-storage precopy without XBZRLE')
+            optimizer = kvmagent.new_rest_service().plugin_rgty.get_plugin('MemoryOptimizationPlugin')
+            try:
+                parameter_map.update(optimizer.prepare_swap_direct(cmd.vmUuid, json.loads(jsonobject.dumps(direct))))
+            except Exception as error:
+                # Nothing has been sent: the VM migrates the ordinary way, and the
+                # management node is told why.
+                logger.warn('vm[uuid:%s] migrates the ordinary way, the last cold-page direct check failed: %s'
+                            % (cmd.vmUuid, error))
+                cmd.swapDirectStats = {'fallback': str(error)}
+                direct = None
+            else:
+                parameter_map[libvirt.VIR_MIGRATE_PARAM_URI] = tcpUri
+                if bandwidth:
+                    parameter_map[libvirt.VIR_MIGRATE_PARAM_BANDWIDTH] = bandwidth
         if storage_migration_required:
-            disks, destXml = self._build_domain_new_xml(cmd.disks.__dict__, not_migrate_disks)
+            disks, destXml = self._build_domain_new_xml(cmd.disks.__dict__, not_migrate_disks,
+                                                        getattr(cmd, "noSharePages", None))
             parameter_map[libvirt.VIR_MIGRATE_PARAM_MIGRATE_DISKS] = disks
             parameter_map[libvirt.VIR_MIGRATE_PARAM_URI] = tcpUri
             parameter_map[libvirt.VIR_MIGRATE_PARAM_DEST_XML] = destXml
             if bandwidth != 0:
                 parameter_map[libvirt.VIR_MIGRATE_PARAM_BANDWIDTH] = (bandwidth + len(disks) - 1) // len(disks)
         else:
-            disks, destXml = self._build_domain_new_xml({}, not_migrate_disks)
+            disks, destXml = self._build_domain_new_xml({}, not_migrate_disks, getattr(cmd, "noSharePages", None))
         logger.debug("migrate dest xml:%s" % destXml)
         logger.debug("migrate param: %s" % parameter_map)
 
@@ -5994,6 +6040,8 @@ class Vm(object):
                         result.put("total", total)
                         result.put("stage", "migrating")
                         result.put("unit", "bytes")
+                        if direct:
+                            result.put("data", json.dumps({"swapDirect": swap_direct_counters(stats)}))
                         if total > 0:
                             percent = int(processed * 100.0 / total)
                             if remain > 0:
@@ -6021,15 +6069,28 @@ class Vm(object):
 
             def _cancel(self):
                 logger.debug('cancelling vm[uuid:%s] migration' % cmd.vmUuid)
+                # A cancelled or timed-out task never starts, or goes on with, a migration.
+                with dispatch_lock:
+                    transfer['cancelled'] = True
                 if storage_migration_required:
                     try:
                         vm_block_job_cancel(self.uuid)
                     except Exception as e:
                         logger.debug("cancel domain[uuid:%s] blockjob exception: %s" % (cmd.vmUuid, str(e)))
-                try:
-                    self.domain.abortJob()
-                except Exception as e:
-                    logger.debug("cancel domain[uuid:%s] migration exception: %s" % (cmd.vmUuid, str(e)))
+                # A cancel that arrives while a migration call is being dispatched may find no libvirt job
+                # yet: the abort is repeated until libvirt takes it or the call returns, however long the
+                # job takes to start, so that no migration starts after the cancel.
+                while True:
+                    try:
+                        self.domain.abortJob()
+                        return
+                    except Exception as e:
+                        with dispatch_lock:
+                            dispatching = transfer.get('dispatching')
+                        if not dispatching:
+                            logger.debug("cancel domain[uuid:%s] migration exception: %s" % (cmd.vmUuid, str(e)))
+                            return
+                    time.sleep(0.5)
 
             def _exit(self, exc_type, exc_val, exc_tb):
                 if exc_type == libvirt.libvirtError:
@@ -6056,13 +6117,163 @@ class Vm(object):
         is_migrate_without_bitmaps = self._is_vm_migrate_without_dirty_bitmap()
         check_mirror_jobs(cmd.vmUuid, is_migrate_without_bitmaps)
 
-        with MigrateDaemon(self.domain, self.uuid):
-            logger.debug('migrating vm[uuid:{0}] to dest url[{1}]'.format(self.uuid, destUrl))
+        completed = threading.Event()
+        callback_lock = threading.Lock()
+        capture_direct_stats = {'enabled': True}
+        callback_id = None
+        connection = self.domain.connect() if direct else None
 
-            if storage_migration_required:
-                self.domain.migrateToURI3(destUrl, parameter_map, flag)
-            else:
-                self.domain.migrateToURI2(destUrl, tcpUri, destXml, flag, None, bandwidth)
+        def job_completed(conn, domain, params, opaque):
+            # Only this migration's completion: another domain job (a backup, say) has no direct counters.
+            operation = params.get('operation')
+            if operation is not None and operation != getattr(libvirt, 'VIR_DOMAIN_JOB_OPERATION_MIGRATION_OUT', 3):
+                return
+            counters = swap_direct_counters(params)
+            if not counters:
+                return
+            with callback_lock:
+                if capture_direct_stats['enabled']:
+                    cmd.swapDirectStats = counters
+                    completed.set()
+
+        dispatch_lock = threading.Lock()
+
+        def migrate_once(with_direct):
+            with dispatch_lock:
+                if transfer.get('cancelled'):
+                    raise kvmagent.KvmError('migration of vm[uuid:%s] was cancelled before it started' % self.uuid)
+                transfer['dispatching'] = True
+            try:
+                logger.debug('migrating vm[uuid:{0}] to dest url[{1}]'.format(self.uuid, destUrl))
+                if storage_migration_required or with_direct:
+                    self.domain.migrateToURI3(destUrl, parameter_map, flag)
+                else:
+                    self.domain.migrateToURI2(destUrl, tcpUri, destXml, flag, None, bandwidth)
+            finally:
+                with dispatch_lock:
+                    transfer['dispatching'] = False
+
+        transfer = {'started': False}
+        transfer_done = threading.Event()
+
+        def watch_transfer():
+            # A cancelled or failed migration no longer reports its RAM statistics, so
+            # whether memory went out is watched while the migration runs. Terminal
+            # query-migrate results can retain the previous attempt's RAM counters.
+            while not transfer_done.wait(0.5):
+                info = qmp.execute_qmp_command(cmd.vmUuid, 'query-migrate', raise_exception=False, command_timeout=10)
+                if not isinstance(info, dict) or info.get('status') not in (
+                        'setup', 'active', 'pre-switchover', 'device', 'wait-unplug',
+                        'postcopy-active', 'postcopy-paused', 'postcopy-recover-setup', 'postcopy-recover'):
+                    continue
+                transferred = (info.get('ram') or {}).get('transferred')
+                if isinstance(transferred, (int, float)) and transferred > 0:
+                    transfer['started'] = True
+                    return
+
+        def safe_to_fallback(before, error):
+            # Cancellation is never retried as a second migration, even if QEMU drops
+            # its RAM counters while cancelling.
+            message = str(error).lower()
+            if 'cancel' in message or 'abort' in message or transfer['started'] or transfer.get('cancelled'):
+                return False
+            # A synchronous libvirt failure of the source QMP \`migrate\` command
+            # is the only exception path that proves ram_swap_direct_take_fds ran
+            # before qmp_migrate opened the source socket. Do not infer that from
+            # an error string in a later query-migrate result.
+            source_error = message
+            if source_error.startswith('internal error: '):
+                source_error = source_error[len('internal error: '):]
+            qmp_migrate_error = "unable to execute qemu command 'migrate': "
+            libvirt_error_type = getattr(libvirt, 'libvirtError', None)
+            libvirt_error = isinstance(libvirt_error_type, type) and isinstance(error, libvirt_error_type)
+            if libvirt_error and source_error.startswith(qmp_migrate_error):
+                detail = source_error[len(qmp_migrate_error):]
+                source_preflight_errors = (
+                    'x-swap-direct: managed mode requires 4kib zram objects and uncompressed, single-channel precopy',
+                    'x-swap-direct: invalid zram device or access mode',
+                    'x-swap-direct: zram object abi unavailable',
+                )
+                ram_block_prefix = "x-swap-direct: ram block '"
+                ram_block_suffix = "' is not private anonymous 4kib memory"
+                block_name = detail[len(ram_block_prefix):-len(ram_block_suffix)] if detail.startswith(ram_block_prefix) and detail.endswith(ram_block_suffix) else ''
+                has_exact_ram_block_error = bool(block_name) and "'" not in block_name and '\n' not in block_name
+                if detail in source_preflight_errors or has_exact_ram_block_error:
+                    return True
+            if not isinstance(before, dict):
+                return False
+            before_status = before.get('status')
+            if before_status not in ('none', 'completed', 'cancelled') and not (before_status is None and not before):
+                return False
+            try:
+                after = qmp.execute_qmp_command(cmd.vmUuid, 'query-migrate', raise_exception=False, command_timeout=10)
+            except Exception:
+                return False
+            if not isinstance(after, dict) or after.get('status') != 'failed':
+                return False
+            ram = after.get('ram')
+            # A post-attempt failure is usable only with an explicit zero count.
+            return (isinstance(ram, dict) and isinstance(ram.get('transferred'), (int, float))
+                    and ram['transferred'] == 0)
+
+
+        # One task covers the direct attempt and its ordinary fallback: a caller waiting on it
+        # sees only the migration's final result.
+        with MigrateDaemon(self.domain, self.uuid):
+            try:
+                if direct:
+                    if destXml is not None:
+                        parameter_map[libvirt.VIR_MIGRATE_PARAM_DEST_XML] = destXml
+                    try:
+                        callback_id = connection.domainEventRegisterAny(
+                            self.domain, libvirt.VIR_DOMAIN_EVENT_ID_JOB_COMPLETED, job_completed, None)
+                    except libvirt.libvirtError as register_error:
+                        # Statistics are not a condition of the migration: it goes on without them.
+                        logger.warn('vm[uuid:%s] cold-page migration statistics are not collected: %s'
+                                    % (cmd.vmUuid, register_error))
+                    before = qmp.execute_qmp_command(cmd.vmUuid, 'query-migrate', raise_exception=False, command_timeout=10)
+                    watcher = threading.Thread(target=watch_transfer, name='swap-direct-transfer-%s' % cmd.vmUuid)
+                    watcher.daemon = True
+                    watcher.start()
+                    try:
+                        migrate_once(True)
+                    except Exception as error:
+                        transfer_done.set()
+                        watcher.join(15)
+                        if not safe_to_fallback(before, error) or transfer.get('cancelled'):
+                            raise
+                        # Stop accepting direct-attempt stats before ordinary migration starts;
+                        # an already-running callback is serialized by callback_lock.
+                        with callback_lock:
+                            capture_direct_stats['enabled'] = False
+                        if callback_id is not None:
+                            try:
+                                connection.domainEventDeregisterAny(callback_id)
+                            except libvirt.libvirtError as deregister_error:
+                                logger.warn('Unable to unregister migration statistics callback before fallback: %s' % deregister_error)
+                            else:
+                                callback_id = None
+                        logger.warn('vm[uuid:%s] migrates the ordinary way, cold-page direct migration was refused '
+                                    'before any memory was sent: %s' % (cmd.vmUuid, error))
+                        cmd.swapDirectStats = {'fallback': str(error)}
+                        direct = None
+                        migrate_once(False)
+                    else:
+                        transfer_done.set()
+                        # UNDEFINE_SOURCE removes the completed domain. Capture libvirt's
+                        # existing job-completed event, not a stale final polling sample.
+                        if callback_id is not None and not completed.wait(5):
+                            # The migration succeeded; only its counters are missing from the progress and reply.
+                            logger.warn('vm[uuid:%s] cold-page migration completed without libvirt job statistics '
+                                        'within 5 seconds; its counters are not reported' % cmd.vmUuid)
+                else:
+                    migrate_once(False)
+            finally:
+                if callback_id is not None:
+                    try:
+                        connection.domainEventDeregisterAny(callback_id)
+                    except libvirt.libvirtError as error:
+                        logger.warn('Unable to unregister migration statistics callback: %s' % error)
 
         try:
             if not linux.wait_callback_success(self.wait_for_state_change, callback_data=None, timeout=timeout):
@@ -6073,6 +6284,13 @@ class Vm(object):
             raise
         except:
             logger.debug(linux.get_exception_stacktrace())
+
+        if direct and getattr(cmd, 'swapDirectStats', None):
+            detail = jsonobject.JsonObject()
+            detail.put('data', json.dumps({'swapDirect': cmd.swapDirectStats}))
+            detail.put('stage', 'migrating')
+            Report.from_spec(cmd, Vm.MIGRATE_VM_TASK_NAME).progress_report(
+                str(get_exact_percent(100, stage)), detail=detail)
 
         logger.debug('successfully migrated vm[uuid:{0}] to dest url[{1}]'.format(self.uuid, destUrl))
 
@@ -11068,6 +11286,9 @@ class VmPlugin(kvmagent.KvmAgent):
             rsp.error = str(e)
             rsp.success = False
 
+        if getattr(cmd, 'swapDirect', None):
+            # the counters of a direct migration, or why it went the ordinary way
+            rsp.swapDirect = getattr(cmd, 'swapDirectStats', None)
         return jsonobject.dumps(rsp)
 
     @kvmagent.replyerror
