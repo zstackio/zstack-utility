@@ -6193,6 +6193,8 @@ class Vm(object):
                     'x-swap-direct: managed mode requires 4kib zram objects and uncompressed, single-channel precopy',
                     'x-swap-direct: invalid zram device or access mode',
                     'x-swap-direct: zram object abi unavailable',
+                    'x-swap-direct: madv_pageout unavailable',
+                    'x-swap-direct: swap device does not take cold pages',
                 )
                 ram_block_prefix = "x-swap-direct: ram block '"
                 ram_block_suffix = "' is not private anonymous 4kib memory"
@@ -6202,6 +6204,22 @@ class Vm(object):
                     return True
             if not isinstance(before, dict):
                 return False
+            # libvirt refuses the cold-page parameters before the source QEMU has a migration job, e.g. when
+            # the destination's QEMU package is older than its libvirt: QEMU's migration state is unchanged.
+            negotiation_errors = (
+                "migration option 'x-swap-direct' is not supported by qemu binary",
+                'qemu lacks managed cold-page migration parameters',
+                'peer does not support managed cold-page migration protocol',
+            )
+            negotiation_prefix = 'argument unsupported: '
+            if libvirt_error and message.startswith(negotiation_prefix) \
+                    and message[len(negotiation_prefix):] in negotiation_errors:
+                try:
+                    after = qmp.execute_qmp_command(cmd.vmUuid, 'query-migrate', raise_exception=False, command_timeout=10)
+                except Exception:
+                    return False
+                return isinstance(after, dict) and after.get('status') == before.get('status') \
+                    and not (after.get('ram') or {}).get('transferred')
             before_status = before.get('status')
             if before_status not in ('none', 'completed', 'cancelled') and not (before_status is None and not before):
                 return False
