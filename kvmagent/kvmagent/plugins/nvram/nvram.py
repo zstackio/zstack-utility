@@ -141,11 +141,11 @@ class NvRamHostFile(object):
 
         return result
 
-    def write_file(self, to):
-        # type: (vm_host_file.VmHostFileTO) -> None
+    def write_file(self, to, new_paths=None):
+        # type: (vm_host_file.VmHostFileTO, list) -> None
         if not nvram_common.check_nvram_vm_host_file_path_format(to.path):
             raise Exception('invalid nvram vm host file path ' + to.path)
-        vm_host_file.write_vm_host_file(to)
+        vm_host_file.write_vm_host_file(to, new_paths)
         if to.operation == vm_host_file.VmHostFileOperation.DELETE:
             self._remove_folder_if_nvram_deleted(to.path)
 

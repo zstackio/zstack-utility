@@ -1470,6 +1470,7 @@ class WriteVmHostFileContentCmd(kvmagent.AgentCommand):
     @log.sensitive_fields("hostFiles")
     def __init__(self):
         super(WriteVmHostFileContentCmd, self).__init__()
+        self.cleanupNewFilesOnFailure = False
         self.hostFiles = []  # type: list[vm_host_file.VmHostFileTO]
 
 class WriteVmHostFileContentResponse(kvmagent.AgentResponse):
@@ -14869,19 +14870,25 @@ host side snapshot files chian:
         cmd = jsonobject.loads(req[http.REQUEST_BODY])  # type: WriteVmHostFileContentCmd
         rsp = WriteVmHostFileContentResponse()
         errors = [] # type: list[str]
+        new_paths = [] if cmd.cleanupNewFilesOnFailure else None
 
         for host_file in cmd.hostFiles:
             try:
                 if host_file.type == 'NvRam':
-                    nvram.NvRamHostFile().write_file(host_file)
+                    nvram.NvRamHostFile().write_file(host_file, new_paths)
                 elif host_file.type == 'TpmState':
-                    tpm.TpmStateHostFile().write_file(host_file)
+                    tpm.TpmStateHostFile().write_file(host_file, new_paths)
                 else:
                     errors.append("invalid host file type: %s" % host_file.type)
             except Exception as e:
                 errors.append(str(e))
 
         if errors:
+            for path in reversed(new_paths or []):
+                try:
+                    vm_host_file.delete_vm_host_file(path, clean_empty_parents=False)
+                except (IOError, OSError) as e:
+                    errors.append("failed to clean up %s: %s" % (path, e))
             rsp.error = ','.join(errors)
             rsp.success = False
         return jsonobject.dumps(rsp)

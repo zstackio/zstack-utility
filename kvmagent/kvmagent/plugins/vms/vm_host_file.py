@@ -147,10 +147,12 @@ def _resolve_operation(to):
     return VmHostFileOperation.WRITE
 
 
-def write_vm_host_file(to):
-    # type: (VmHostFileTO) -> None
+def write_vm_host_file(to, new_paths=None):
+    # type: (VmHostFileTO, list) -> None
     if not is_allowed_paths(to.path):
         to.error = "%s is not in allowed path" % to.path
+        if new_paths is not None:
+            raise ValueError(to.error)
         return
 
     operation = _resolve_operation(to)
@@ -159,8 +161,12 @@ def write_vm_host_file(to):
     if operation == VmHostFileOperation.PREPARE:
         _prepare_vm_host_file(to.path)
     elif operation == VmHostFileOperation.DELETE:
-        _delete_vm_host_file(to.path)
+        delete_vm_host_file(to.path)
     elif operation == VmHostFileOperation.WRITE:
+        if new_paths is not None:
+            path = os.path.normpath(to.path)
+            if not os.path.lexists(path):
+                new_paths.append(path)
         _write_vm_host_file(to)
     else:
         raise ValueError("Unsupported operation: %s" % operation)
@@ -260,15 +266,14 @@ def _write_vm_host_file_with_targz_format(path, raw_data):
             shutil.rmtree(tmp_work_dir)
 
 
-def _delete_vm_host_file(path):
-    # type: (str) -> None
+def delete_vm_host_file(path, clean_empty_parents=True):
+    # type: (str, bool) -> None
     """Delete a file or directory at *path*.
 
     If *path* is a directory it is removed recursively.  If *path* does not
     exist the call is a no-op so the operation is idempotent.
 
-    After removing the target, any empty ancestor directories that are still
-    inside the ALLOWED_PATH_PREFIXS are cleaned up as well.
+    With clean_empty_parents, also remove empty ancestors inside ALLOWED_PATH_PREFIXS.
     """
     if not os.path.exists(path):
         logger.debug('delete vm host file skipped, path does not exist: %s' % path)
@@ -280,6 +285,9 @@ def _delete_vm_host_file(path):
     else:
         os.remove(path)
         logger.debug('deleted vm host file: %s' % path)
+
+    if not clean_empty_parents:
+        return
 
     parent = os.path.dirname(path.rstrip('/'))
     for prefix in ALLOWED_PATH_PREFIXS:
