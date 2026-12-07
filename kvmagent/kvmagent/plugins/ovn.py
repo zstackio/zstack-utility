@@ -458,7 +458,9 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
 
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
             vm_uuid = cmd.nicVmInstanceUuidMap.__dict__.get(nicName, None)
-            vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall, ifaceId=self._get_iface_id(cmd, nicName))
+            vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall,
+                          ifaceId=self._get_iface_id(cmd, nicName),
+                          txSteering=self._get_tx_steering(cmd, nicName))
         rsp = OvnAddPortResponse()
 
         return jsonobject.dumps(rsp)
@@ -621,8 +623,13 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
                 vsctl.delVnic(localVnic)
 
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
+            tx_steering = self._get_tx_steering(cmd, nicName)
             if nicName not in localVnics:
-                vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False, ifaceId=self._get_iface_id(cmd, nicName))
+                vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False,
+                              ifaceId=self._get_iface_id(cmd, nicName),
+                              txSteering=tx_steering)
+            else:
+                vsctl.ensureVnicTxSteering(nicName, txSteering=tx_steering)
 
         return jsonobject.dumps(rsp)
 
@@ -637,6 +644,16 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
         if iface_id is None or str(iface_id).strip() == "":
             return None
         return ovn.normalizeInterfaceId(iface_id)
+
+    def _get_tx_steering(self, cmd, nicName):
+        tx_steering_map = getattr(cmd, "txSteeringMap", None)
+        raw_mode = None
+        if tx_steering_map is not None:
+            if isinstance(tx_steering_map, dict):
+                raw_mode = tx_steering_map.get(nicName, None)
+            else:
+                raw_mode = getattr(tx_steering_map, "__dict__", {}).get(nicName, None)
+        return ovn.normalizeTxSteering(raw_mode)
 
     @kvmagent.replyerror
     @bash.in_bash

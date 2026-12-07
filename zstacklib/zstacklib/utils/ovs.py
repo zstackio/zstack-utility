@@ -2255,8 +2255,13 @@ class OvsDpdkCtl(OvsBaseCtl):
     def createDpdkVhostUserClient(self, nic, sockPath):
         bridgeName = nic.bridgeName
         nicInternalName = nic.nicInternalName
+        txSteering = getattr(nic, "txSteering", None) or "hash"
+        txSteering = str(txSteering).strip().lower()
+        if txSteering not in ("hash", "thread"):
+            raise OvsError("Invalid tx-steering mode:{}".format(txSteering))
         self.addPort(bridgeName, nicInternalName, "dpdkvhostuserclient",
                      "vhost-server-path={}".format(sockPath))
+        self.setIfaces(nicInternalName, "other_config:tx-steering={}".format(txSteering))
 
     def _cleanSocket(self, sockPath):
         try:
