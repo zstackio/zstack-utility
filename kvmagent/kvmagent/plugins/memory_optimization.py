@@ -22,6 +22,12 @@ import traceback
 import errno
 import fcntl
 import shutil
+import ctypes
+import hashlib
+import mmap
+import struct
+import sys
+import cherrypy
 from contextlib import closing, contextmanager
 try:
     import http.client as stdlib_http
@@ -31,6 +37,7 @@ except ImportError:  # pragma: no cover - Python 2 deployment baseline
 from kvmagent import kvmagent
 from kvmagent.plugins import memory_writeback_backends
 from kvmagent.plugins.memory_writeback_backends import eligible, probe_writeback_backends, writeback_ready
+from kvmagent.plugins import memory_swap_disks
 from kvmagent.plugins.memory_writeback_maintenance import (
     build_backend_maintenance_request, read_backend_maintenance_status)
 from kvmagent.plugins.memory_optimization_ksm_native import (
@@ -157,9 +164,10 @@ class Converging(Exception):
 
 class Rejected(Exception):
     """The host refused the change; its current state is kept."""
-    def __init__(self, reason):
+    def __init__(self, reason, details=None):
         Exception.__init__(self, reason)
         self.reason = reason
+        self.details = details
 
 
 class MemoryOptimizationPlugin(kvmagent.KvmAgent):
@@ -169,6 +177,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     VM_EFFICIENCY_PATH = '/memory/optimization/vm-efficiency'
     ACCOUNTING_PATH = '/memory/optimization/accounting'
     WRITEBACK_BACKENDS_PATH = '/memory/optimization/writeback-backends'
+    SWAP_DISKS_PATH = '/memory/optimization/swap-disks'
 
     DEFAULT_SOCKET = '/run/zram-efficiency-admission/control.sock'
     DEFAULT_MONITOR_SOCKET = '/run/zram-efficiency-admission/monitor.sock'
@@ -184,9 +193,13 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     BACKEND_IDENTITY = 'backend-identity'
     # Why the drain of the latest configuration was refused, until it goes through.
     MAINTENANCE_BLOCK = 'maintenance-block'
+    # The disk-swap backend's swap disk this Agent prepared.
+    SWAP_DISK_RECORD = 'swap-disk'
     KSM_PAGES_TO_SCAN = 2000
     KSM_SLEEP_MILLIS = 20
     MANAGED_ZRAM_UNIT = 'zram-memory.service'
+    MANAGED_HOT_MEMORY_UNIT = 'zstack-memory-observer.service'
+    HOT_MEMORY_CONFIG = '/etc/zram-memory/memory-observer.json'
     # ZRAM is the Host's swap; at swappiness 0 (some distributions' default) reclaim moves no VM memory.
     SWAPPINESS_PATH = '/proc/sys/vm/swappiness'
     SYS_BLOCK_PATH = '/sys/block'
@@ -196,6 +209,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     KSM_CONF = '/etc/ksmtuned.conf'
     KSM_LOCK = '/run/zstack/memory-optimization/ksm.writer.lock'
     KSM_TUNED_RESTART = 'ksmtuned.restart-pending'
+    HOT_MEMORY_RESTART = 'hot-memory-restart-pending'
+    # A QMP command under the Host lock: a stuck monitor must not hold the lock.
+    KSM_QMP_SECONDS = 10
     OPERATION_DIR = '/var/lib/zstack/memory-optimization/operations'
     # Shared with the RPM installer, which must not upgrade the service mid-change.
     HOST_LOCK = '.host-control.flock'
@@ -230,6 +246,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         # Preparation requests this Agent received and has not answered, including those waiting for the host lock.
         self._preparing_requests = []
         self._preparing_lock = threading.Lock()
+        self._swap_direct_type_cache = None
+        self._swap_direct_capability_cache = None
+        self._swap_direct_libvirt_cache = None
+        self._swap_direct_unproven_cache = None
+        self._swap_direct_digest_cache = {}
 
     def configure(self, config):
         # KvmRESTService shares this dict with HostPlugin, whose connect
@@ -256,6 +277,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
 
     def start(self):
         self._retire_legacy_records()
+        self._restore_ksm_tuning("agent-startup")
+        try:
+            with self._host_lock():
+                self._swap_disk_manager(self._load_host_uuid()).restore()
+        except Exception as exc:
+            logger.warning('Cannot restore managed swap disk at Agent startup: %s', exc)
+        # The daemon stops through CherryPy's SIGTERM handler, not KvmRESTService.stop().
+        # Restore before the HTTP server waits for its worker threads to drain.
+        cherrypy.engine.subscribe('stop', self.stop, priority=0)
         server = kvmagent.get_http_server()
         for path, handler in (
                 (self.STATE_PATH, self.state),
@@ -263,17 +293,28 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 (self.MIGRATION_HOLD_PATH, self.migration_hold),
                 (self.VM_EFFICIENCY_PATH, self.vm_efficiency),
                 (self.ACCOUNTING_PATH, self.accounting),
-                (self.WRITEBACK_BACKENDS_PATH, self.writeback_backends)):
+                (self.WRITEBACK_BACKENDS_PATH, self.writeback_backends),
+                (self.SWAP_DISKS_PATH, self.swap_disks)):
             server.register_async_uri(path, handler)
 
     def stop(self):
-        pass
+        self._restore_ksm_tuning('agent-stop')
+
+    def _restore_ksm_tuning(self, reason):
+        if not self._service_available():
+            return  # The service restores its durable record on its next start.
+        try:
+            with self._host_lock():
+                self._service('ksm-recovery', {'action': 'restore-ksm-recovery', 'reason': reason})
+        except Exception as exc:
+            logger.warning('KSM temporary tuning recovery failed during %s; record retained: %s', reason, exc)
 
     def _retire_legacy_records(self):
         """Move an earlier Agent's operation journal aside; nothing reads it now."""
         legacy = [name for name in self._listdir(self.operation_dir)
                   if name not in ('applied-generation', 'accepted-generation', self.BACKEND_IDENTITY,
-                                  self.MAINTENANCE_BLOCK, self.HOST_LOCK, 'executors')]
+                                  self.MAINTENANCE_BLOCK, self.SWAP_DISK_RECORD, self.HOST_LOCK, 'executors',
+                                  self.HOT_MEMORY_RESTART)]
         if not legacy:
             return
         target = '%s-legacy-%d' % (self.operation_dir, int(time.time()))
@@ -794,8 +835,489 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             host_uuid = self._check_host(command)
         except Rejected as exc:
             return self._reply({'success': False, 'status': 'Failed', 'reasonCode': exc.reason, 'state': {}})
-        return self._reply({'success': True, 'status': 'Succeeded', 'hostUuid': host_uuid,
-                            'state': self._observe()})
+        # VM configuration reads must not discover/account every VM and pool.
+        single_vm = command.get('vmMemoryState') is True or command.get('vmIdentity') is True
+        state = {} if single_vm else self._observe()
+        if command.get('vmIdentity') is True:
+            # A binding needs this VM's current instance only.
+            vm_uuid = command.get('resourceUuid')
+            try:
+                if not self._valid_identifier(vm_uuid):
+                    raise Rejected('VM_IDENTITY_REQUIRED')
+                fresh = self._service('vm-identities', {'vm_uuids': [vm_uuid]})
+                identity = next((value for key, value in (fresh.get('identities') or {}).items()
+                                 if _product_vm_uuid(key) == vm_uuid), {})
+                if identity.get('instance_generation'):
+                    state['vms'] = {vm_uuid: {'instanceGeneration': identity['instance_generation']}}
+            except Exception as exc:
+                logger.warning('VM[%s] identity is unknown: %s', vm_uuid, exc)
+        elif command.get('vmMemoryState') is True and not self._service_available():
+            # No memory optimization service on this Host (another OS or architecture):
+            # page sharing is set when the VM starts, as before.
+            state['vmMemoryState'] = {'supported': False, 'reasonCode': 'KSM_RUNTIME_UNSUPPORTED_NEXT_START'}
+        elif command.get('vmMemoryState') is True:
+            vm_uuid = command.get('resourceUuid')
+            try:
+                if not self._valid_identifier(vm_uuid):
+                    raise Rejected('VM_IDENTITY_REQUIRED')
+                policy = self._service('vm-policy-state', resource=vm_uuid)
+                previous = policy.get('identity') or {}
+                old = previous.get('instance_generation')
+                if not old or _product_vm_uuid(previous.get('uuid')) != vm_uuid:
+                    raise RuntimeError('VM_IDENTITY_UNKNOWN')
+                try:
+                    proof = self._vm_ksm_backend(vm_uuid)
+                except Rejected as exc:
+                    if exc.reason != 'KSM_RUNTIME_UNSUPPORTED_NEXT_START':
+                        raise
+                    proof = None
+                fresh = self._service('vm-identities', {'vm_uuids': [vm_uuid]})
+                identity = next((value for key, value in (fresh.get('identities') or {}).items()
+                                 if _product_vm_uuid(key) == vm_uuid), {})
+                if identity.get('instance_generation') != old or (proof is not None and
+                        (identity.get('pid') != proof['pid'] or str(identity.get('start_time')) != proof['startTime'])):
+                    raise RuntimeError('INSTANCE_GENERATION_CONFLICT')
+                # The policy GET may fall back to a sampled identity. Only the
+                # live identity lookup above can confirm its binding evidence,
+                # including when QEMU lacks the online merge capability.
+                state['vms'] = {vm_uuid: {'instanceGeneration': old,
+                                         'binding_generation': policy.get('binding_generation'),
+                                         'binding_mode': policy.get('binding_mode')}}
+                state['vmMemoryState'] = dict(proof, supported=True, instanceGeneration=old) if proof is not None else {
+                    'supported': False, 'reasonCode': 'KSM_RUNTIME_UNSUPPORTED_NEXT_START'}
+            except Exception as exc:
+                state.pop('vms', None)  # Never confirm a binding for a replaced/unknown process.
+                state['vmMemoryState'] = {'reasonCode': 'VM_MEMORY_STATE_UNKNOWN', 'reason': str(exc)}
+        if command.get('swapDirectResult') is True and state.get('inventoryComplete') \
+                and command.get('resourceUuid') in (state.get('vms') or {}):
+            from zstacklib.utils import qmp
+            result = qmp.execute_qmp_command(command['resourceUuid'], 'query-migrate', raise_exception=False,
+                                             command_timeout=self.QMP_READ_TIMEOUT)
+            state['swapDirectResult'] = result.get('x-swap-direct') if isinstance(result, dict) else None
+        if command.get('swapDirectPreflight') is True:
+            try:
+                with self._host_lock(self._lock_wait(command)):
+                    state['swapDirect'] = self._swap_direct_preflight(command, state)
+            except Exception as exc:
+                state['swapDirect'] = {'supported': False, 'reasonCode': getattr(exc, 'reason', 'SWAP_DIRECT_PREFLIGHT_FAILED'),
+                                       'reason': str(exc)}
+        return self._reply({'success': True, 'status': 'Succeeded', 'hostUuid': host_uuid, 'state': state})
+
+    # Pages out one private page and prints the swap type its pagemap entry shows.
+    SWAP_TYPE_PROBE = (
+        "import ctypes, mmap, struct, time\n"
+        "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
+        "page = mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)\n"
+        "page.write(b'memtier-probe' * 100)\n"
+        "address = ctypes.addressof(ctypes.c_char.from_buffer(page))\n"
+        "result = 'NOT_SWAPPED'\n"
+        "for _ in range(50):\n"
+        "    if libc.madvise(ctypes.c_void_p(address), ctypes.c_size_t(4096), 21) != 0:\n"
+        "        result = 'MADVISE_FAILED'\n"
+        "        break\n"
+        "    with open('/proc/self/pagemap', 'rb') as stream:\n"
+        "        stream.seek(address // 4096 * 8)\n"
+        "        entry = struct.unpack('Q', stream.read(8))[0]\n"
+        "    if entry & (1 << 62):\n"
+        "        result = str(entry & 0x1f)\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "print(result)\n")
+
+    @classmethod
+    def _probe_swap_type(cls):
+        """Prototype lab.py probe: page out one private 4KiB page and read its swap type.
+
+        It runs in a child moved to the root cgroup: the agent itself may be kept out of
+        swap (MemorySwapMax=0 protects management processes), and then its own page could
+        never be paged out.
+        """
+        try:
+            output = cls._bounded_command_output(
+                ['/bin/sh', '-c', 'echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; exec "$0" -c "$1"',
+                 sys.executable, cls.SWAP_TYPE_PROBE], 10).strip()
+        except (OSError, RuntimeError, subprocess.CalledProcessError):
+            raise Rejected('SWAP_DIRECT_PROBE_NOT_SWAPPED')
+        if output == 'MADVISE_FAILED':
+            raise Rejected('SWAP_DIRECT_PROBE_MADVISE_FAILED')
+        if not re.match(r'^[0-9]+\Z', output):
+            raise Rejected('SWAP_DIRECT_PROBE_NOT_SWAPPED')
+        return int(output)
+
+    def _swap_direct_backing_pages(self, pid, memory_bytes, device, rdev, swap_type, proc='/proc'):
+        """Conservative preparation-only estimate; never faults guest memory in.
+
+        This prototype's GET returns EAGAIN for a written-back object before
+        issuing backend IO. Only unchanged swapped PTEs in the unique anonymous
+        guest-size mapping count. Unsupported layouts/identity changes yield 0.
+        """
+        root = os.path.join(proc, str(pid))
+        try:
+            with open(os.path.join(root, 'stat')) as stream:
+                identity = stream.read().rsplit(')', 1)[1].split()[19]
+            with open(os.path.join(root, 'maps')) as stream:
+                maps = stream.read()
+            ranges = []
+            for line in maps.splitlines():
+                fields = line.split()
+                start, end = [int(value, 16) for value in fields[0].split('-')]
+                if len(fields) == 5 and fields[1] == 'rw-p' and fields[4] == '0' and end - start == memory_bytes:
+                    ranges.append((start, end))
+            if len(ranges) != 1:
+                return 0, 'guest_mapping_unconfirmed'
+            start, end = ranges[0]
+            count, scanned = 0, 0
+            deadline = time.time() + 20
+            scratch = ctypes.create_string_buffer(4096)
+            with _Descriptor(device, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC) as fd, \
+                    open(os.path.join(root, 'pagemap'), 'rb', 0) as pagemap:
+                if os.fstat(fd).st_rdev != rdev:
+                    return 0, 'device_changed'
+                address = start
+                while address < end and time.time() < deadline:
+                    pages = min(8192, (end - address) // 4096)
+                    pagemap.seek(address // 4096 * 8)
+                    raw = pagemap.read(pages * 8)
+                    entries = struct.unpack('=%dQ' % pages, raw)
+                    swapped = [(i, entry) for i, entry in enumerate(entries)
+                               if entry & (1 << 62) and entry & 31 == swap_type]
+                    for offset in range(0, len(swapped), 512):
+                        group = swapped[offset:offset + 512]
+                        objs = ctypes.create_string_buffer(40 * len(group))
+                        for i, (_, entry) in enumerate(group):
+                            struct.pack_into('=QQQIIiI', objs, i * 40, (entry >> 5) & ((1 << 50) - 1),
+                                             ctypes.addressof(scratch), 0, 4096, 0, 0, 0)
+                        batch = bytearray(struct.pack('=QII32s', ctypes.addressof(objs), len(group), 0, b''))
+                        fcntl.ioctl(fd, 0xc0305aa0, batch, True)
+                        done = struct.unpack('=QII32s', batch)[2]
+                        pagemap.seek(address // 4096 * 8)
+                        current = struct.unpack('=%dQ' % pages, pagemap.read(pages * 8))
+                        for i, (index, entry) in enumerate(group[:done]):
+                            result = struct.unpack_from('=QQQIIiI', objs, i * 40)[5]
+                            if result == -errno.EAGAIN and current[index] == entry:
+                                count += 1
+                    address += pages * 4096
+                    scanned += pages
+            with open(os.path.join(root, 'stat')) as stream:
+                if stream.read().rsplit(')', 1)[1].split()[19] != identity:
+                    return 0, 'process_changed'
+            with open(os.path.join(root, 'maps')) as stream:
+                current_maps = stream.read()
+            # Other QEMU mappings may grow; the admitted guest range must remain.
+            expected = next(line for line in maps.splitlines() if line.startswith('%x-%x ' % (start, end)))
+            if expected not in current_maps.splitlines():
+                return 0, 'guest_mapping_changed'
+            return count, 'native_get_pagemap' if address == end else 'native_get_pagemap_partial'
+        except (IOError, OSError, ValueError, IndexError, struct.error, StopIteration):
+            return 0, 'estimate_unavailable'
+
+    @staticmethod
+    def _swap_direct_process_generation(pid, emulator=None):
+        if not pid or int(pid) <= 0:
+            raise Rejected('SWAP_DIRECT_PROCESS_IDENTITY_UNKNOWN')
+        with open('/proc/%s/stat' % pid) as stream:
+            generation = (int(pid), stream.read().rsplit(')', 1)[1].split()[19])
+        if emulator:
+            for path in ('/proc/%s/exe' % pid, emulator):
+                value = os.stat(path)
+                generation += ((value.st_dev, value.st_ino, value.st_size, value.st_mtime, value.st_ctime),)
+        return generation
+
+    @staticmethod
+    def _swap_direct_kernel_abi(device, device_stat):
+        # GET/PUT with nr=0 proves the ABI without reading or writing any pages.
+        batch = bytearray(struct.pack('=QII32s', 0, 0, 0, b''))
+        with _Descriptor(device, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC) as fd:
+            if os.fstat(fd).st_rdev != device_stat.st_rdev:
+                raise Rejected('SWAP_DIRECT_DEVICE_CHANGED')
+            fcntl.ioctl(fd, 0xc0305aa0, batch, True)
+            fcntl.ioctl(fd, 0xc0305aa1, batch, True)
+
+    # Seconds a read-only monitor query may take. A VM whose monitor is busy (it is being
+    # migrated, say) or stuck is skipped, not waited for.
+    QMP_READ_TIMEOUT = 10
+
+    def _file_sha256(self, path):
+        """The digest of an executable, computed once for each file identity."""
+        value = os.stat(path)
+        key = (value.st_dev, value.st_ino, value.st_size, value.st_mtime, value.st_ctime)
+        cached = self._swap_direct_digest_cache.get(key)
+        if cached is None:
+            digest = hashlib.sha256()
+            with open(path, 'rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            if len(self._swap_direct_digest_cache) >= 16:
+                self._swap_direct_digest_cache.clear()
+            cached = self._swap_direct_digest_cache[key] = digest.hexdigest()
+        return cached
+
+    # A pool holding less than this tells too little about how well guest memory compresses.
+    SWAP_DIRECT_POOL_RATIO_MIN_BYTES = 64 << 20
+
+    @classmethod
+    def _swap_direct_cold_pool_bytes(cls, cold_bytes, mm_stat):
+        """Pool memory the destination needs for these cold pages: they arrive compressed, so
+        this pool's own ratio of memory used to data stored, plus a quarter; never more than
+        the pages themselves."""
+        original, used = mm_stat[0], mm_stat[2]
+        if original < cls.SWAP_DIRECT_POOL_RATIO_MIN_BYTES:
+            return cold_bytes
+        return min(cold_bytes, (cold_bytes * used * 5 + original * 4 - 1) // (original * 4))
+
+    def _swap_direct_qemu(self, conn, vm_uuid=None):
+        from zstacklib.utils import qmp
+        from xml.etree import ElementTree
+
+        digest = self._file_sha256
+        # Callers may hold the Host lock: unresponsive monitors must not keep it for long.
+        deadline = linux.monotime() + 3 * self.QMP_READ_TIMEOUT
+        # A QEMU that did not answer (busy with a migration, say) proves nothing either way.
+        unanswered = False
+        for domain in conn.listAllDomains(0):
+            name = _product_vm_uuid(domain.UUIDString())
+            if not domain.isActive() or (vm_uuid and name != vm_uuid):
+                continue
+            if linux.monotime() > deadline:
+                unanswered = True
+                break
+            pid = linux.get_vm_pid(name)
+            if not pid:
+                continue
+            emulator = ElementTree.fromstring(domain.XMLDesc(0)).findtext('devices/emulator')
+            if not emulator:
+                continue
+            generation = self._swap_direct_process_generation(pid, emulator)
+            actual_hash = digest('/proc/%s/exe' % pid)
+            if actual_hash != digest(emulator):
+                continue
+            parameters = qmp.execute_qmp_command(name, 'query-migrate-parameters', raise_exception=False,
+                                                 command_timeout=self.QMP_READ_TIMEOUT)
+            caps = qmp.execute_qmp_command(name, 'query-migrate-capabilities', raise_exception=False,
+                                           command_timeout=self.QMP_READ_TIMEOUT) if isinstance(parameters, dict) else None
+            if not isinstance(parameters, dict) or not isinstance(caps, list):
+                unanswered = True
+                continue
+            if 'x-swap-direct-type' not in parameters \
+                    or 'x-swap-direct-zobj' not in parameters \
+                    or not any(isinstance(c, dict) and c.get('capability') == 'x-swap-direct' for c in (caps or [])):
+                continue
+            if generation != self._swap_direct_process_generation(pid, emulator):
+                raise Rejected('SWAP_DIRECT_QEMU_IDENTITY_CHANGED')
+            return ({'qemuSha256': actual_hash, 'probeVmUuid': name,
+                     '_pid': pid, '_emulator': emulator, '_generation': generation}, domain)
+        # Only a QEMU that answered without the protocol is worth remembering.
+        raise Rejected('SWAP_DIRECT_RUNNING_QEMU_BUSY' if unanswered else 'SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED')
+
+    def _swap_direct_running_qemus(self, conn):
+        """The running QEMU processes and their executables: while none has changed,
+        asking them again proves nothing new."""
+        from xml.etree import ElementTree
+        found = []
+        for domain in conn.listAllDomains(0):
+            if not domain.isActive():
+                continue
+            pid = linux.get_vm_pid(_product_vm_uuid(domain.UUIDString()))
+            try:
+                emulator = ElementTree.fromstring(domain.XMLDesc(0)).findtext('devices/emulator')
+                if pid and emulator:
+                    found.append(self._swap_direct_process_generation(pid, emulator))
+            except (IOError, OSError, ValueError, IndexError, Rejected):
+                continue
+        return tuple(sorted(found))
+
+    @staticmethod
+    def _swap_direct_guest_memory(domain):
+        """QEMU moves only private anonymous 4 KiB guest memory directly.
+
+        A VM with huge pages, file or memfd memory, or shared memory is refused
+        here, so that it migrates the ordinary way instead of failing in QEMU.
+        """
+        from xml.etree import ElementTree
+        root = ElementTree.fromstring(domain.XMLDesc(0))
+        backing = root.find('memoryBacking')
+        source = backing.find('source') if backing is not None else None
+        access = backing.find('access') if backing is not None else None
+        if backing is not None and (backing.find('hugepages') is not None
+                                    or (source is not None and source.get('type') in ('file', 'memfd'))
+                                    or (access is not None and access.get('mode') == 'shared')):
+            raise Rejected('SWAP_DIRECT_GUEST_MEMORY_UNSUPPORTED')
+        if any(cell.get('memAccess') == 'shared' for cell in root.findall('cpu/numa/cell')) \
+                or any(device.get('model') in ('nvdimm', 'virtio-pmem') for device in root.findall('devices/memory')):
+            raise Rejected('SWAP_DIRECT_GUEST_MEMORY_UNSUPPORTED')
+
+    def _swap_direct_preflight(self, command, state, estimate_backing=True):
+        """Explicit experimental preflight, never part of periodic observation.
+
+        libvirt's cookie and incoming QEMU perform the final peer protocol/FD
+        checks before transferring RAM. Here we verify the held native pool and
+        a running QEMU with the exact executable the destination will launch.
+        """
+        import libvirt
+
+        if platform.machine() != 'x86_64' or os.sysconf('SC_PAGE_SIZE') != 4096:
+            raise Rejected('SWAP_DIRECT_PAGE_SIZE_UNSUPPORTED')
+        status = self._service('status')
+        pool = status.get('host_zram') or {}
+        generation = pool.get('pool_generation')
+        if not generation or generation != command.get('poolGeneration') or not state.get('bootId'):
+            raise Rejected('SWAP_DIRECT_POOL_IDENTITY_CHANGED')
+        holds = (status.get('lifecycle') or {}).get('migrationHolds') or []
+        if not any(h.get('operation_id') == command.get('operationUuid') and h.get('pool_generation') == generation for h in holds):
+            raise Rejected('SWAP_DIRECT_MIGRATION_HOLD_MISSING')
+        # A cache read by the MN may predate a reboot or pool replacement.
+        # Re-evaluate the Host gate against this observation before device access.
+        capability = self._swap_direct_capability(state)
+        if capability.get('supported') is not True:
+            raise Rejected(capability.get('reasonCode') or 'SWAP_DIRECT_HOST_CAPABILITY_UNCONFIRMED')
+        device = pool.get('device')
+        if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
+                or self._read_service_config().get('device') != device:
+            raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
+        with open(self.PROC_SWAPS_PATH) as stream:
+            swaps = [line.split() for line in stream.readlines()[1:] if line.strip()]
+        if len(swaps) != 1 or swaps[0][0] != device:
+            raise Rejected('SWAP_DIRECT_EXCLUSIVE_ZRAM_REQUIRED')
+        device_stat = os.lstat(device)
+        if not stat.S_ISBLK(device_stat.st_mode):
+            raise Rejected('SWAP_DIRECT_BLOCK_DEVICE_REQUIRED')
+        base = os.path.join(self.SYS_BLOCK_PATH, os.path.basename(device))
+        with open(os.path.join(base, 'comp_algorithm')) as stream:
+            selected = re.findall(r'\[([A-Za-z0-9_-]{1,31})\]', stream.read())
+        if len(selected) != 1:
+            raise Rejected('SWAP_DIRECT_COMPRESSOR_UNKNOWN')
+        backend = (pool.get('backend') or {}).get('identity') or {}
+        with open(os.path.join(base, 'backing_dev')) as stream:
+            backing = stream.read().strip()
+        # A pool without a writeback disk moves only compressed objects; one with a
+        # disk must be the disk the service prepared in this boot.
+        if backing == 'none':
+            backend = {}
+        elif not backend or backend.get('boot_id') != state['bootId']:
+            raise Rejected('SWAP_DIRECT_BACKEND_IDENTITY_UNKNOWN')
+        source = command.get('swapDirectSource') is True
+        if not source:
+            # This experimental profile admits the full guest RAM plus enough
+            # native pool/backend capacity for every currently swapped page.
+            try:
+                memory_bytes = int(command['swapDirectMemoryBytes'])
+                cold_bytes = int(command['swapDirectColdBytes'])
+                # Cold pages arrive compressed: the pool needs about the source's estimate,
+                # the whole size when the source gave none.
+                cold_pool_bytes = int(command.get('swapDirectColdPoolBytes') or cold_bytes)
+                if memory_bytes <= 0 or cold_bytes < 0 or not 0 <= cold_pool_bytes <= cold_bytes:
+                    raise ValueError('invalid source sizes')
+                swap_free = (int(swaps[0][2]) - int(swaps[0][3])) * 1024
+                with open('/proc/meminfo') as stream:
+                    mem_available = next(int(line.split()[1]) * 1024 for line in stream if line.startswith('MemAvailable:'))
+                with open(os.path.join(base, 'mm_stat')) as stream:
+                    mm = [int(value) for value in stream.read().split()]
+                writeback_pages = int(command.get('swapDirectWritebackPages') or 0)
+                if writeback_pages < 0:
+                    raise ValueError('invalid writeback pages')
+                if backend:
+                    with open(os.path.join(base, 'bd_stat')) as stream:
+                        backing_used = int(stream.read().split()[0]) * 4096
+                    backing_free = int(backend['capacity_bytes']) - 4096 - backing_used
+            except (KeyError, ValueError, IndexError, StopIteration):
+                raise Rejected('SWAP_DIRECT_CAPACITY_UNKNOWN')
+            if not backend and writeback_pages:
+                # Written-back pages go straight to the destination's writeback disk.
+                raise Rejected('SWAP_DIRECT_DESTINATION_WRITEBACK_REQUIRED')
+            if mem_available < memory_bytes or swap_free < cold_bytes \
+                    or (backend and backing_free < cold_bytes) \
+                    or (mm[3] > 0 and mm[3] - mm[2] < cold_pool_bytes):
+                raise Rejected('SWAP_DIRECT_DESTINATION_CAPACITY_INSUFFICIENT')
+        self._swap_direct_kernel_abi(device, device_stat)
+        cache_key = (state['bootId'], generation, device_stat.st_rdev, device_stat.st_ino)
+        if not self._swap_direct_type_cache or self._swap_direct_type_cache[0] != cache_key:
+            self._swap_direct_type_cache = (cache_key, self._probe_swap_type())
+        source = command.get('swapDirectSource') is True
+        vm_uuid = command.get('resourceUuid')
+        if not state.get('inventoryComplete'):
+            raise Rejected('SWAP_DIRECT_VM_IDENTITY_UNKNOWN')
+        identity = (state.get('vms') or {}).get(vm_uuid) or {}
+        if source and (not command.get('expectedInstanceGeneration') or
+                       identity.get('instanceGeneration') != command['expectedInstanceGeneration']):
+            raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
+        if not source and vm_uuid in (state.get('vms') or {}):
+            raise Rejected('SWAP_DIRECT_DESTINATION_VM_PRESENT')
+
+        with closing(libvirt.openReadOnly('qemu:///system')) as conn:
+            libvirt_version = conn.getLibVersion()
+            proof, domain = self._swap_direct_qemu(conn, vm_uuid if source else None)
+            pid = proof['_pid']
+            emulator = proof['_emulator']
+            qemu_generation = proof['_generation']
+            # Re-read the VM identity after the QEMU probe; the observation may have gone stale.
+            fresh = self._service('vm-identities', {'vm_uuids': [vm_uuid]})
+            identity = next((value for key, value in (fresh.get('identities') or {}).items()
+                             if _product_vm_uuid(key) == vm_uuid), {})
+            if source:
+                if identity.get('instance_generation') != command.get('expectedInstanceGeneration'):
+                    raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
+                if (int(identity.get('pid') or 0), str(identity.get('start_time'))) != qemu_generation[:2]:
+                    raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
+            elif identity:
+                raise Rejected('SWAP_DIRECT_DESTINATION_VM_PRESENT')
+            if self._swap_direct_process_generation(pid, emulator) != qemu_generation:
+                raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
+            proof.pop('_pid')
+            proof.pop('_emulator')
+            proof.pop('_generation')
+            if source:
+                self._swap_direct_guest_memory(domain)
+                with open('/proc/%s/status' % pid) as stream:
+                    cold_bytes = next(int(line.split()[1]) * 1024 for line in stream if line.startswith('VmSwap:'))
+                memory_bytes = domain.maxMemory() * 1024
+                with open(os.path.join(base, 'mm_stat')) as stream:
+                    mm = [int(value) for value in stream.read().split()]
+                proof.update(memoryBytes=str(memory_bytes), coldBytes=str(cold_bytes),
+                             coldPoolBytes=str(self._swap_direct_cold_pool_bytes(cold_bytes, mm)))
+                if estimate_backing and not backend:
+                    # Nothing can be written back without a writeback disk.
+                    proof.update(backingPages='0', backingEstimate='no_backing_device')
+                elif estimate_backing:
+                    pages, quality = self._swap_direct_backing_pages(pid, memory_bytes, device,
+                                                                    device_stat.st_rdev, self._swap_direct_type_cache[1])
+                    proof.update(backingPages=str(pages), backingEstimate=quality)
+        backend = dict((key, str(value) if isinstance(value, INTEGER_TYPES) and not isinstance(value, bool) else value)
+                       for key, value in backend.items())
+        return dict(proof, supported=True, protocol=1, hostUuid=self._load_host_uuid(), bootId=state['bootId'],
+                    kernelRelease=platform.release(), libvirtVersion=libvirt_version,
+                    poolGeneration=generation, instanceGeneration=identity.get('instance_generation'),
+                    device=int(os.path.basename(device)[4:]), rdev=str(device_stat.st_rdev),
+                    swapType=self._swap_direct_type_cache[1], compressor=selected[0], backendIdentity=backend)
+
+    def prepare_swap_direct(self, vm_uuid, request):
+        """Recheck the local prepared identity and use libvirt's typed-parameter path."""
+        if not isinstance(request, dict) or not self._valid_identifier(request.get('operationUuid')):
+            raise Rejected('SWAP_DIRECT_OPERATION_REQUIRED')
+        source = request.get('source') or {}
+        destination = request.get('destination') or {}
+        if source.get('hostUuid') != self._load_host_uuid():
+            raise Rejected('SWAP_DIRECT_SOURCE_HOST_MISMATCH')
+        query = {'resourceUuid': vm_uuid, 'operationUuid': request['operationUuid'], 'swapDirectSource': True,
+                 'poolGeneration': source.get('poolGeneration'),
+                 'expectedInstanceGeneration': source.get('instanceGeneration')}
+        with self._host_lock():
+            actual = self._swap_direct_preflight(query, self._observe(), estimate_backing=False)
+        for key in ('bootId', 'poolGeneration', 'instanceGeneration', 'device', 'rdev', 'swapType',
+                    'compressor', 'qemuSha256', 'backendIdentity'):
+            if actual.get(key) != source.get(key):
+                raise Rejected('SWAP_DIRECT_PREPARED_IDENTITY_CHANGED:%s' % key)
+        if destination.get('supported') is not True or source['compressor'] != destination.get('compressor'):
+            raise Rejected('SWAP_DIRECT_PEER_NOT_PREPARED')
+        params = {'x-swap-direct': True, 'x-swap-direct-compressor': source['compressor']}
+        for side, info in (('source', source), ('dest', destination)):
+            for field, key, maximum in (('type', 'swapType', 31), ('device', 'device', 65535), ('rdev', 'rdev', (1 << 64) - 1)):
+                value = info.get(key)
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                if isinstance(value, bool) or not re.match(r'^(0|[1-9][0-9]*)\Z', str(value)) or not 0 <= int(value) <= maximum:
+                    raise Rejected('SWAP_DIRECT_INVALID_DEVICE_IDENTITY')
+                params['x-swap-direct-%s-%s' % (side, field)] = int(value)
+        return params
 
     @kvmagent.replyerror
     def apply_request(self, req):
@@ -805,6 +1327,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         """Converge the host to the desired configuration; safe to resend."""
         generation = command.get('generation') if isinstance(command, dict) else None
         result = {'generation': generation}
+        hot_memory = None
+        hot_memory_error = None
         try:
             self._check_host(command)
             if isinstance(generation, bool) or not isinstance(generation, INTEGER_TYPES) or generation < 1:
@@ -821,15 +1345,43 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 block = self._maintenance_block(generation)
                 if block and block.get('generation') != generation:
                     self._clear_maintenance_block(generation)
-                self._converge(desired, generation)
-                self._clear_maintenance_block(generation)
+                try:
+                    self._converge(desired, generation)
+                    self._clear_maintenance_block(generation)
+                finally:
+                    # Independent observation must not gate KSM/ZRAM or hide their result.
+                    # Keep its outcome in the existing observed-state map.
+                    try:
+                        self._converge_hot_memory(desired.get('hotMemory') or {})
+                        hot_memory = {'success': True, 'status': 'Succeeded'}
+                    except Converging as exc:
+                        hot_memory_error = exc
+                        hot_memory = {'success': True, 'status': 'Converging', 'reasonCode': exc.reason,
+                                      'retryAfterSeconds': exc.retry_after}
+                    except Rejected as exc:
+                        hot_memory_error = exc
+                        hot_memory = {'success': False, 'status': 'Failed', 'reasonCode': exc.reason}
+                    except Exception as exc:
+                        logger.warn('hot-memory apply did not complete: %s' % exc)
+                        hot_memory_error = Rejected('HOT_MEMORY_APPLY_FAILED')
+                        hot_memory = {'success': False, 'status': 'Failed',
+                                      'reasonCode': 'HOT_MEMORY_APPLY_FAILED', 'reason': str(exc)}
+                # A service that is still starting or stopping is asked again shortly, as
+                # before. One that is not installed or does not start is reported in the
+                # state and does not fail the generation: KSM and ZRAM have converged, and
+                # a Host without the observer must not be shown as failed for them.
+                if isinstance(hot_memory_error, Converging):
+                    raise hot_memory_error
                 self._record_applied_generation(generation)
             result.update({'success': True, 'status': 'Succeeded'})
         except Converging as exc:
             result.update({'success': True, 'status': 'Converging', 'reasonCode': self._blocked_reason(generation, exc.reason),
                            'retryAfterSeconds': exc.retry_after})
-        except Rejected as exc:
+        except (Rejected, memory_swap_disks.Rejected) as exc:
             result.update({'success': False, 'status': 'Failed', 'reasonCode': self._blocked_reason(generation, exc.reason)})
+            details = getattr(exc, 'details', None)
+            if details:
+                result['details'] = details
         except Exception as exc:
             logger.error('Host[%s] memory optimisation apply of generation[%s] did not complete: %s' %
                          (self._load_host_uuid(), generation, exc))
@@ -850,6 +1402,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             logger.error('Host[%s] could not read back the state after applying generation[%s]: %s' %
                          (self._load_host_uuid(), generation, exc))
             result['state'] = {'reason': str(exc)}
+        if hot_memory is not None:
+            observed = result['state'].get('hotMemory')
+            result['state']['hotMemory'] = dict(observed if isinstance(observed, dict) else {}, **hot_memory)
         return result
 
     @staticmethod
@@ -857,16 +1412,26 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if not isinstance(value, dict) or value.get('control') not in ('active', 'paused', 'drained'):
             raise Rejected('INVALID_DESIRED_CONFIGURATION')
         desired = {'control': value['control']}
+        if 'reclaim' in value:
+            reclaim = value['reclaim']
+            if not isinstance(reclaim, dict) or reclaim.get('backend') not in ('zram', 'swap'):
+                raise Rejected('INVALID_DESIRED_CONFIGURATION')
+            desired['reclaim'] = {'backend': reclaim['backend']}
         for section, fields in (('ksm', ('enabled', 'zeroPagesEnabled')),
                                 ('zram', ('enabled', 'logicalCapacityBytes', 'ramLimitBytes')),
-                                ('writeback', ('enabled',))):
+                                ('writeback', ('enabled',)),
+                                ('hotMemory', ('enabled', 'interval'))):
             given = value.get(section) or {}
             if not isinstance(given, dict):
                 raise Rejected('INVALID_DESIRED_CONFIGURATION')
             desired[section] = {}
             for field in fields:
                 item = given.get(field)
-                if field.endswith('Bytes'):
+                if section == 'hotMemory' and field == 'interval':
+                    if item is not None and (isinstance(item, bool) or not isinstance(item, INTEGER_TYPES) or
+                                             not 300 <= item <= 86400):
+                        raise Rejected('INVALID_DESIRED_CONFIGURATION')
+                elif field.endswith('Bytes'):
                     if item is not None and (isinstance(item, bool) or not isinstance(item, INTEGER_TYPES) or
                                              item <= 0 or item % 4096):
                         raise Rejected('INVALID_DESIRED_CONFIGURATION')
@@ -882,10 +1447,16 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             self._check_host(command)
             with self._host_lock(self._lock_wait(command)):
                 try:
-                    result = self._service('migration-hold', {
-                        'action': command.get('holdAction', 'acquire'),
-                        'operation_id': command.get('operationUuid'),
-                        'pool_generation': command.get('poolGeneration', '')})
+                    request = {'action': command.get('holdAction', 'acquire'),
+                               'operation_id': command.get('operationUuid'),
+                               'pool_generation': command.get('poolGeneration', '')}
+                    # Only a cold-page direct destination asks for a writeback quota. A service
+                    # without that field rejects it, so an ordinary hold must not carry it.
+                    if request['action'] == 'acquire':
+                        pages = int(command.get('writebackPages') or 0)
+                        if pages > 0:
+                            request['writeback_pages'] = pages
+                    result = self._service('migration-hold', request)
                 except Rejected as exc:
                     if exc.reason == 'MIGRATION_HOLD_WAITING_FOR_IN_FLIGHT':
                         # A reclaim runs for a few seconds; the hold is taken between two of them.
@@ -919,19 +1490,382 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             generation = command.get('expectedInstanceGeneration')
             if not self._valid_identifier(vm_uuid) or not isinstance(generation, STRING_TYPES) or not generation:
                 raise Rejected('VM_IDENTITY_REQUIRED')
+            if command.get('action') == 'set-ksm':
+                result = self._vm_ksm(command)
+                reply.update({'success': True, 'status': 'Succeeded', 'state': result})
+                return self._reply(reply)
             participation = command.get('participation') or 'allow'
             # Platform allow/inherit is the service's durable auto rule; deny excludes the VM.
             mode = 'deny' if participation == 'deny' else 'auto'
             result = self._service('vm-policy', {'expected_instance_generation': generation,
                                                  'mode': mode, 'cpu_rule': command.get('cpuRule')},
                                    resource=vm_uuid)
-            reply.update({'success': True, 'status': 'Succeeded', 'state': result})
+            try:
+                actual = self._service('vm-policy-state', resource=vm_uuid)
+            except Exception:
+                # The policy write succeeded; an unavailable immediate readback is unconfirmed.
+                reply.update({'success': True, 'status': 'Converging',
+                              'reasonCode': 'VM_POLICY_STATE_UNCONFIRMED', 'retryAfterSeconds': 1,
+                              'state': {'instance_generation': generation, 'mode': mode}})
+                return self._reply(reply)
+            if actual.get('instance_generation') != generation or actual.get('mode') != mode:
+                raise Rejected('VM_POLICY_READBACK_MISMATCH')
+            reply.update({'success': True, 'status': 'Succeeded', 'state': actual})
+        except Converging as exc:
+            reply.update({'success': True, 'status': 'Converging', 'reasonCode': exc.reason,
+                          'retryAfterSeconds': exc.retry_after, 'state': {}})
         except Rejected as exc:
             reply.update({'success': False, 'status': 'Failed', 'reasonCode': exc.reason, 'state': {}})
+            if exc.details is not None:
+                reply['reason'] = exc.details
         except Exception as exc:
             reply.update({'success': False, 'status': 'Failed', 'reasonCode': 'VM_POLICY_FAILED',
                           'reason': str(exc), 'state': {}})
         return self._reply(reply)
+
+    def _vm_ksm_backend(self, vm_uuid):
+        """Discover the running domain's actual RAM backends; never guess an ID."""
+        import libvirt
+        from zstacklib.utils import qmp
+        from xml.etree import ElementTree
+        with closing(libvirt.openReadOnly(None)) as conn:
+            domain = conn.lookupByUUIDString('%s-%s-%s-%s-%s' %
+                                             (vm_uuid[:8], vm_uuid[8:12], vm_uuid[12:16],
+                                              vm_uuid[16:20], vm_uuid[20:]))
+            if not domain.isActive():
+                raise Rejected('VM_NOT_RUNNING')
+            xml = ElementTree.fromstring(domain.XMLDesc(0))
+            domain_id = domain.ID()
+            pid = linux.get_vm_pid(vm_uuid)
+            if not pid:
+                raise Rejected('VM_IDENTITY_UNKNOWN')
+            with open('/proc/%s/stat' % pid) as stream:
+                start_time = stream.read().rsplit(')', 1)[1].split()[19]
+            memory = qmp.execute_qmp_command(vm_uuid, 'query-memdev', raise_exception=False,
+                                             command_timeout=self.KSM_QMP_SECONDS)
+            children = qmp.execute_qmp_command(vm_uuid, 'qom-list', path='/objects', raise_exception=False,
+                                               command_timeout=self.KSM_QMP_SECONDS)
+            if not isinstance(memory, list) or not memory or not isinstance(children, list):
+                raise Rejected('KSM_RUNTIME_UNSUPPORTED_NEXT_START')
+            names = set(item.get('name') for item in children
+                        if str(item.get('type', '')).startswith('child<memory-backend-'))
+            backends = []
+            for item in memory:
+                name = item.get('id')
+                if not isinstance(name, STRING_TYPES) or not re.match(r'^[A-Za-z0-9_.-]+\Z', name) or name not in names:
+                    raise Rejected('KSM_RUNTIME_UNSUPPORTED_NEXT_START')
+                path = '/objects/' + name
+                properties = qmp.execute_qmp_command(vm_uuid, 'qom-list', path=path, raise_exception=False,
+                                                     command_timeout=self.KSM_QMP_SECONDS)
+                if not isinstance(properties, list) or not any(p.get('name') == 'merge' and p.get('type') == 'bool'
+                                                             for p in properties):
+                    raise Rejected('KSM_RUNTIME_UNSUPPORTED_NEXT_START')
+                merge = qmp.execute_qmp_command(vm_uuid, 'qom-get', path=path, property='merge',
+                                                command_timeout=self.KSM_QMP_SECONDS)
+                if not isinstance(merge, bool):
+                    raise Rejected('KSM_RUNTIME_READBACK_UNKNOWN')
+                backends.append({'path': path, 'merge': merge})
+            with open('/proc/%s/stat' % pid) as stream:
+                if stream.read().rsplit(')', 1)[1].split()[19] != start_time or domain.ID() != domain_id:
+                    raise Rejected('INSTANCE_GENERATION_CONFLICT')
+            return {'pid': int(pid), 'startTime': start_time, 'domainId': domain_id,
+                    'liveNoSharePages': xml.find('memoryBacking/nosharepages') is not None, 'backends': backends}
+
+    @staticmethod
+    def _mem_available(proc='/proc'):
+        with open(os.path.join(proc, 'meminfo')) as stream:
+            return next(int(line.split()[1]) * 1024 for line in stream if line.startswith('MemAvailable:'))
+
+    @staticmethod
+    def _vm_ksm_headroom(pid, start_time, proc='/proc', count_merged=False):
+        """Use a conservative mapping bound before a bounded, non-faulting scan.
+
+        RSS excludes shared zero mappings on supported kernels. The complete
+        mergeable VMA size bounds those too, without reading pagemap or flags.
+        With count_merged the merged pages are always counted.
+        """
+        from array import array
+        # Python 2 lacks array('Q'); unsigned long is 64-bit on supported Linux hosts.
+        if os.sysconf('SC_PAGE_SIZE') != 4096 or array('L').itemsize != 8:
+            raise Rejected('KSM_UNMERGE_ESTIMATE_UNSUPPORTED')
+        root = os.path.join(proc, str(pid))
+        started = linux.monotime()
+        with open(os.path.join(root, 'smaps')) as stream:
+            ranges, current = [], None
+            for line in stream:
+                if re.match(r'^[0-9a-f]+-[0-9a-f]+ ', line):
+                    current = tuple(int(v, 16) for v in line.split()[0].split('-'))
+                elif line.startswith('VmFlags:') and 'mg' in line.split()[1:] and current:
+                    if current[1] < 1 << 63:
+                        ranges.append(current)
+        with open(os.path.join(root, 'stat')) as stream:
+            if stream.read().rsplit(')', 1)[1].split()[19] != start_time:
+                raise Rejected('INSTANCE_GENERATION_CONFLICT')
+        available = MemoryOptimizationPlugin._mem_available(proc)
+        upper = sum(end - start for start, end in ranges)
+        required = upper * 3 // 2 + 4 * 1024 ** 3
+        if available > required and not count_merged:
+            # These mechanism-specific counters were not measured on this path.
+            return {'ksmBytes': None, 'zeroPageBytes': None, 'unmergeUpperBoundBytes': upper,
+                    'availableBytes': available, 'requiredBytes': required}
+        budget = min(120, max(20, (upper * 2 + 1024 ** 3 - 1) // 1024 ** 3))
+        deadline = started + budget
+        total_pages, scanned = upper // 4096, 0
+        ksm_pages, zero_pages = 0, 0
+        cache = {}
+        with open(os.path.join(root, 'pagemap'), 'rb') as pagemap, open(os.path.join(proc, 'kpageflags'), 'rb') as flags:
+            for start, end in ranges:
+                for begin in range(start // 4096, end // 4096, 8192):
+                    if linux.monotime() > deadline:
+                        raise Rejected('KSM_UNMERGE_ESTIMATE_TIMEOUT', 'scanned=%d/%d pages (%.2f%%), budget=%ds' %
+                                       (scanned, total_pages, scanned * 100.0 / max(1, total_pages), budget))
+                    count = min(8192, end // 4096 - begin)
+                    pagemap.seek(begin * 8)
+                    raw = pagemap.read(count * 8)
+                    if len(raw) != count * 8:
+                        raise Rejected('KSM_UNMERGE_ESTIMATE_UNAVAILABLE')
+                    # Group physical lookups within this block, retaining all aliases.
+                    present = sorted(entry & ((1 << 55) - 1) for entry in struct.unpack('=%dQ' % count, raw)
+                                     if entry & (1 << 63))
+                    for pfn in present:
+                        if not pfn:
+                            raise Rejected('KSM_UNMERGE_ESTIMATE_UNAVAILABLE')
+                        index = pfn // 1024
+                        block = cache.get(index)
+                        if block is None:
+                            if len(cache) >= 256:
+                                cache.clear()
+                            flags.seek(index * 8192)
+                            raw_flags = flags.read(8192)
+                            if not raw_flags or len(raw_flags) % 8:
+                                raise Rejected('KSM_UNMERGE_ESTIMATE_UNAVAILABLE')
+                            block = array('L', raw_flags)
+                            cache[index] = block
+                        try:
+                            value = block[pfn % 1024]
+                        except IndexError:
+                            raise Rejected('KSM_UNMERGE_ESTIMATE_UNAVAILABLE')
+                        if value & (1 << 21):
+                            ksm_pages += 1
+                        elif value & (1 << 24):
+                            zero_pages += 1
+                    scanned += count
+        if linux.monotime() > deadline:
+            raise Rejected('KSM_UNMERGE_ESTIMATE_TIMEOUT', 'scanned=%d/%d pages (%.2f%%), budget=%ds' %
+                           (scanned, total_pages, scanned * 100.0 / max(1, total_pages), budget))
+        with open(os.path.join(root, 'stat')) as stream:
+            if stream.read().rsplit(')', 1)[1].split()[19] != start_time:
+                raise Rejected('INSTANCE_GENERATION_CONFLICT')
+        available = MemoryOptimizationPlugin._mem_available(proc)
+        merged = (ksm_pages + zero_pages) * 4096
+        required = merged * 3 // 2 + 4 * 1024 ** 3
+        return {'ksmBytes': ksm_pages * 4096, 'zeroPageBytes': zero_pages * 4096,
+                'unmergeUpperBoundBytes': merged, 'availableBytes': available, 'requiredBytes': required}
+
+    # Turning page sharing off stops the guest while its merged pages are copied back.
+    # Plan for about a second per GiB merged (2.1 s for 2 GiB measured on the supported
+    # kernel); actual time varies.
+
+    def _vm_ksm(self, command):
+        vm_uuid = command['resourceUuid']
+        enabled = command.get('ksmEnabled')
+        if not isinstance(enabled, bool):
+            raise Rejected('KSM_BOOLEAN_REQUIRED')
+        generation = command['expectedInstanceGeneration']
+
+        def identity():
+            reply = self._service('vm-identities', {'vm_uuids': [vm_uuid]})
+            found = next((v for k, v in (reply.get('identities') or {}).items()
+                          if _product_vm_uuid(k) == vm_uuid), {})
+            if found.get('instance_generation') != generation or _product_vm_uuid(found.get('uuid')) != vm_uuid:
+                raise Rejected('INSTANCE_GENERATION_CONFLICT')
+            return found
+
+        # The evidence is read without the Host lock: the unmerge estimate can scan for
+        # up to two minutes, and migrations of other VMs must not wait behind it.
+        current_identity = identity()
+        proof = self._vm_ksm_backend(vm_uuid)
+        if current_identity.get('pid') != proof['pid'] or str(current_identity.get('start_time')) != proof['startTime']:
+            raise Rejected('INSTANCE_GENERATION_CONFLICT')
+        changing = [item for item in proof['backends'] if item['merge'] != enabled]
+        if not changing:
+            if not enabled:
+                active = (self._service('status').get('lifecycle') or {}).get('ksmRecovery') or {}
+                if (active.get('phase') == 'Prepared' and _product_vm_uuid(active.get('vm_uuid')) == vm_uuid
+                        and active.get('instance_generation') == generation):
+                    with self._host_lock(min(15, self._lock_wait(command))):
+                        self._reject_ksm_when_stopping()
+                        fresh_identity = identity()
+                        current = self._vm_ksm_backend(vm_uuid)
+                        if (fresh_identity.get('pid') != current_identity.get('pid')
+                                or str(fresh_identity.get('start_time')) != str(current_identity.get('start_time'))
+                                or any(current.get(key) != proof.get(key)
+                                       for key in ('pid', 'startTime', 'domainId'))
+                                or any(item['merge'] is not False for item in current['backends'])):
+                            raise Rejected('INSTANCE_GENERATION_CONFLICT')
+                        active = (self._service('status').get('lifecycle') or {}).get('ksmRecovery') or {}
+                        if (active.get('phase') == 'Prepared' and _product_vm_uuid(active.get('vm_uuid')) == vm_uuid
+                                and active.get('instance_generation') == generation):
+                            recovery_operation = active.get('operation_id')
+                            if not self._valid_identifier(recovery_operation):
+                                raise Rejected('KSM_RECOVERY_HOST_BUSY')
+                            self._service('ksm-recovery', {
+                                'action': 'activate-ksm-recovery',
+                                'operation_id': recovery_operation,
+                                'vm_uuid': active['vm_uuid'],
+                                'instance_generation': active['instance_generation'],
+                            })
+                        proof = current
+            return dict(proof, applied=True)
+        operation = command.get('operationUuid')
+        if not self._valid_identifier(operation):
+            raise Rejected('KSM_OPERATION_REQUIRED')
+        if not enabled:
+            # Pages merged while the scan reads later ranges are not counted by it: the window starts here.
+            scan_started = linux.monotime()
+            scan_rate = self._ksm_scan_rate()
+            headroom = self._vm_ksm_headroom(proof['pid'], proof['startTime'])
+            # The bounded mapping upper bound is sufficient for the memory safety check.
+            proof['headroom'] = headroom
+            if headroom.get('ksmBytes') is not None:
+                # A scan counted the pages merged by its start; more may merge before the change.
+                proof['scannedAt'] = scan_started
+                proof['scanRate'] = scan_rate
+            if headroom['availableBytes'] <= headroom['requiredBytes']:
+                raise Rejected('KSM_UNMERGE_INSUFFICIENT_MEMORY: available=%d required>%d' %
+                               (headroom['availableBytes'], headroom['requiredBytes']))
+        with self._host_lock(min(15, self._lock_wait(command))):
+            return self._vm_ksm_apply(command, enabled, identity, current_identity, proof, changing)
+
+    @staticmethod
+    def _ksm_scan_rate(sysfs='/sys/kernel/mm/ksm'):
+        """ksmd's pages_to_scan and sleep_millisecs, or None when they cannot be read."""
+        try:
+            with open(os.path.join(sysfs, 'pages_to_scan')) as stream:
+                pages = int(stream.read())
+            with open(os.path.join(sysfs, 'sleep_millisecs')) as stream:
+                sleep = int(stream.read())
+        except (IOError, OSError, ValueError):
+            return None
+        return pages, sleep
+
+    @staticmethod
+    def _ksm_rate_growth_bytes(elapsed, rate):
+        pages, sleep = rate
+        rounds = int(max(0.0, elapsed) * 1000 // max(1, sleep)) + 1
+        return rounds * max(0, pages) * 4096
+
+    @staticmethod
+    def _ksm_merge_growth_bytes(elapsed, sysfs='/sys/kernel/mm/ksm'):
+        """The most KSM can merge in the elapsed seconds: a page merges only when ksmd scans it."""
+        rate = MemoryOptimizationPlugin._ksm_scan_rate(sysfs)
+        if rate is None:
+            raise Rejected('KSM_UNMERGE_ESTIMATE_UNAVAILABLE')
+        return MemoryOptimizationPlugin._ksm_rate_growth_bytes(elapsed, rate)
+
+    @staticmethod
+    def _reject_ksm_when_stopping():
+        states = cherrypy.engine.states
+        if cherrypy.engine.state in (states.STOPPING, states.STOPPED, states.EXITING):
+            raise Rejected('AGENT_STOPPING')
+
+    def _vm_ksm_apply(self, command, enabled, identity, current_identity, proof, changing):
+        """The short step under the Host lock: recheck, fence the recovery, change QEMU."""
+        from zstacklib.utils import qmp
+        self._reject_ksm_when_stopping()
+        vm_uuid, generation, operation = command['resourceUuid'], command['expectedInstanceGeneration'], command['operationUuid']
+        active = (self._service('status').get('lifecycle') or {}).get('ksmRecovery') or {}
+        pending = active and active.get('phase') not in ('Restored', 'Invalidated')
+        if pending and (_product_vm_uuid(active.get('vm_uuid')) != vm_uuid
+                        or active.get('instance_generation') != generation):
+            # Refused before the setting is saved: another VM owns this Host's recovery.
+            raise Rejected('KSM_RECOVERY_HOST_BUSY')
+        if not enabled:
+            # Memory may have been taken while the estimate ran.
+            available = self._mem_available()
+            required = proof['headroom']['requiredBytes']
+            if proof.get('scannedAt') is not None:
+                elapsed = linux.monotime() - proof['scannedAt']
+                growth = self._ksm_merge_growth_bytes(elapsed)
+                if proof.get('scanRate'):
+                    # ksmd may have scanned faster earlier in the window than it does now.
+                    growth = max(growth, self._ksm_rate_growth_bytes(elapsed, proof['scanRate']))
+                required += growth * 3 // 2
+            if available <= required:
+                raise Rejected('KSM_UNMERGE_INSUFFICIENT_MEMORY: available=%d required>%d' %
+                               (available, required))
+        if pending:
+            self._service('ksm-recovery', {'action': 'restore-ksm-recovery',
+                                          'operation_id': active['operation_id'], 'reason': 'cancelled'})
+        recovery = {'operation_id': operation, 'vm_uuid': current_identity['uuid'], 'instance_generation': generation}
+        prepared = False
+        changed_backends = []
+        try:
+            # Fence the whole two-minute recovery window before changing QEMU.
+            if not enabled:
+                self._service('ksm-recovery', dict(recovery, action='prepare-ksm-recovery'))
+                prepared = True
+            identity()
+            check = self._vm_ksm_backend(vm_uuid)
+            if any(check[key] != proof[key] for key in ('pid', 'startTime', 'domainId', 'backends')):
+                raise Rejected('INSTANCE_GENERATION_CONFLICT')
+            for item in changing:
+                # The monitor may report an error after QEMU accepted the write.
+                changed_backends.append(item)
+                qmp.execute_qmp_command(vm_uuid, 'qom-set', path=item['path'], property='merge', value=enabled,
+                                        command_timeout=self.KSM_QMP_SECONDS)
+                if qmp.execute_qmp_command(vm_uuid, 'qom-get', path=item['path'], property='merge',
+                                           command_timeout=self.KSM_QMP_SECONDS) is not enabled:
+                    raise Rejected('KSM_RUNTIME_READBACK_MISMATCH')
+            identity()
+            if prepared:
+                self._service('ksm-recovery', dict(recovery, action='activate-ksm-recovery'))
+            return dict(self._vm_ksm_backend(vm_uuid), applied=True, headroom=proof.get('headroom'))
+        except Exception:
+            def rollback_instance_is_current():
+                try:
+                    identity()
+                    current = self._vm_ksm_backend(vm_uuid)
+                    return all(current.get(key) == proof.get(key)
+                               for key in ('pid', 'startTime', 'domainId'))
+                except Exception:
+                    return False
+
+            rollback_complete = rollback_instance_is_current()
+            for item in reversed(changed_backends) if rollback_complete else ():
+                try:
+                    # QMP resolves VM UUID for each command. Revalidate immediately
+                    # before every read/write so a known replacement is never touched.
+                    if not rollback_instance_is_current():
+                        rollback_complete = False
+                        break
+                    current_merge = qmp.execute_qmp_command(vm_uuid, 'qom-get', path=item['path'], property='merge',
+                                                            command_timeout=self.KSM_QMP_SECONDS)
+                    if current_merge is not item['merge']:
+                        if not rollback_instance_is_current():
+                            rollback_complete = False
+                            break
+                        qmp.execute_qmp_command(vm_uuid, 'qom-set', path=item['path'], property='merge', value=item['merge'],
+                                                command_timeout=self.KSM_QMP_SECONDS)
+                        if not rollback_instance_is_current():
+                            rollback_complete = False
+                            break
+                        if qmp.execute_qmp_command(vm_uuid, 'qom-get', path=item['path'], property='merge',
+                                                   command_timeout=self.KSM_QMP_SECONDS) is not item['merge']:
+                            rollback_complete = False
+                except Exception as exc:
+                    rollback_complete = False
+                    logger.warning('KSM backend rollback remains pending: %s', exc)
+            if rollback_complete:
+                rollback_complete = rollback_instance_is_current()
+            if prepared and rollback_complete:
+                try:
+                    self._service('ksm-recovery', dict(recovery, action='restore-ksm-recovery', reason='operation-failed'))
+                except Exception as exc:
+                    logger.warning('KSM operation failed and tuning recovery is pending: %s', exc)
+            elif prepared:
+                logger.warning('KSM operation failed; host recovery remains armed for retry')
+            raise
 
     @kvmagent.replyerror
     def accounting(self, req):
@@ -1047,6 +1981,49 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                          and not inventory.get('preparationReasons'))
         return bool(interfaces.get('zram_writeback') and (has_pool or proven_absent))
 
+    def swap_disks(self, req):
+        """The disk-swap backend's swap disk: query, prepare (candidateId, overwrite) or disable."""
+        command = self._request_body(req)
+        host_uuid = command.get('hostUuid') if isinstance(command, dict) else None
+        try:
+            self._check_host(command)
+            action = command.get('action') or 'query'
+            disks = self._swap_disk_manager(host_uuid)
+            if action == 'query':
+                state = disks.inventory()
+            elif action in ('prepare', 'disable'):
+                with self._host_lock(self._lock_wait(command)):
+                    if action == 'prepare':
+                        if self._managed_service_installed() and self._service_unit_state() not in ('inactive', 'failed'):
+                            # The ZRAM service runs only for ZRAM; it is drained and stopped first.
+                            raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
+                        state = disks.prepare(command.get('candidateId'), command.get('overwrite') is True)
+                    else:
+                        state = disks.disable()
+                    try:
+                        from kvmagent.plugins.host_plugin import get_swap_devices
+                        state['swapDevices'] = get_swap_devices()
+                    except Exception as exc:
+                        logger.warn('failed to collect swap devices after %s on Host[%s]: %s' %
+                                    (action, host_uuid, exc))
+            else:
+                raise Rejected('INVALID_SWAP_DISK_ACTION')
+            result = {'success': True, 'status': 'Succeeded', 'hostUuid': host_uuid, 'state': state}
+        except (Rejected, memory_swap_disks.Rejected) as exc:
+            result = {'success': False, 'status': 'Failed', 'reasonCode': exc.reason, 'state': {},
+                      'hostUuid': host_uuid}
+            if getattr(exc, 'details', None):
+                result['details'] = exc.details
+        except Exception as exc:
+            logger.error('Host[%s] swap disk request failed: %s\n%s' % (host_uuid, exc, traceback.format_exc()))
+            result = {'success': False, 'status': 'Failed', 'reasonCode': 'SWAP_DISK_REQUEST_FAILED',
+                      'reason': str(exc), 'state': {}, 'hostUuid': host_uuid}
+        return self._reply(result)
+
+    def _swap_disk_manager(self, host_uuid):
+        return memory_swap_disks.SwapDisks(host_uuid, os.path.join(self.operation_dir, self.SWAP_DISK_RECORD),
+                                           writeback_device=self._previous_backend_device())
+
     # ------------------------------------------------------------ service
 
     SERVICE_ROUTES = {
@@ -1060,6 +2037,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         'backend-maintenance': ('GET', '/v1/backend-maintenance', False),
         'zram-pool-maintenance': ('GET', '/v1/zram-pool-maintenance', False),
         'vm-identities': ('POST', '/v1/vm-identities', True),
+        'ksm-recovery': ('POST', '/v1/lifecycle', True),
         'lifecycle-pause': ('POST', '/v1/lifecycle/pause', True),
         'lifecycle-activate-maintenance': ('POST', '/v1/lifecycle/activate-maintenance', True),
         'migration-hold': ('POST', '/v1/migration-hold', True),
@@ -1069,6 +2047,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         'capacity': ('PUT', '/v1/zram/config', True),
         'host-cpu': ('PUT', '/v1/efficiency/policy', True),
         'vm-policy': ('PUT', '/v1/vms/%s/efficiency', True),
+        'vm-policy-state': ('GET', '/v1/vms/%s/efficiency', False),
     }
 
     def _call_local_service(self, action, command):
@@ -1630,6 +2609,101 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             raise Converging('%s_MAINTENANCE_STATUS_UNKNOWN' % kind.upper())
         return receipt
 
+    def _swap_direct_capability(self, state):
+        """Cache Host evidence, independently of migration holds and VM page scans."""
+        import libvirt
+        from xml.etree import ElementTree
+        boot = state.get('bootId')
+        pool = (state.get('zram') or {}).get('poolGeneration')
+        capability = {'supported': False, 'bootId': boot, 'poolGeneration': pool}
+        if not boot or not pool:
+            capability['reasonCode'] = ('SWAP_DIRECT_HOST_IDENTITY_UNKNOWN' if not boot else
+                                        'SWAP_DIRECT_MANAGED_POOL_REQUIRED')
+            self._swap_direct_capability_cache = None
+            return capability
+        try:
+            if platform.machine() != 'x86_64' or os.sysconf('SC_PAGE_SIZE') != 4096:
+                raise Rejected('SWAP_DIRECT_PAGE_SIZE_UNSUPPORTED')
+            native = (state.get('zram') or {}).get('pool') or {}
+            if native.get('pool_generation') != pool:
+                raise Rejected('SWAP_DIRECT_POOL_IDENTITY_CHANGED')
+            daemon = self._swap_direct_process_generation(linux.get_libvirtd_pid())
+            key = (boot, pool, daemon)
+            if boot != self._current_boot_id():
+                raise Rejected('SWAP_DIRECT_HOST_IDENTITY_UNKNOWN')
+            cached = self._swap_direct_capability_cache
+            if cached is not None and cached[0] == key:
+                proof = cached[2]
+                try:
+                    current = proof is None or proof['_generation'] == self._swap_direct_process_generation(
+                        proof['_pid'], proof['_emulator'])
+                except (IOError, OSError, ValueError, IndexError, Rejected):
+                    current = False
+                if current:
+                    return dict(cached[1])
+            self._swap_direct_capability_cache = None
+            proof = None
+            with closing(libvirt.openReadOnly('qemu:///system')) as conn:
+                marker = self._swap_direct_libvirt_cache
+                if marker is not None and marker[0] == key:
+                    marked = marker[1]
+                else:
+                    root = ElementTree.fromstring(conn.getCapabilities())
+                    hosts = root.findall('host')
+                    features = root.findall('host/migration_features')
+                    markers = root.findall('host/migration_features/zstack_swap_direct')
+                    marked = (root.tag == 'capabilities' and len(hosts) == 1 and len(features) == 1
+                              and len(markers) == 1 and markers[0].attrib == {'version': '1'}
+                              and len(markers[0]) == 0)
+                    if boot != self._current_boot_id() or daemon != self._swap_direct_process_generation(linux.get_libvirtd_pid()):
+                        raise Rejected('SWAP_DIRECT_LIBVIRT_IDENTITY_CHANGED')
+                    # A missing QEMU later must not discard this daemon's proof.
+                    self._swap_direct_libvirt_cache = (key, marked)
+                if not marked:
+                    capability['reasonCode'] = 'SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED'
+                else:
+                    device = native.get('device')
+                    if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
+                            or self._read_service_config().get('device') != device:
+                        raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
+                    device_stat = os.lstat(device)
+                    if not stat.S_ISBLK(device_stat.st_mode):
+                        raise Rejected('SWAP_DIRECT_BLOCK_DEVICE_REQUIRED')
+                    try:
+                        self._swap_direct_kernel_abi(device, device_stat)
+                    except (IOError, OSError) as exc:
+                        if exc.errno != errno.ENOTTY:
+                            raise
+                        capability['reasonCode'] = 'SWAP_DIRECT_KERNEL_ABI_UNSUPPORTED'
+                    else:
+                        # The same running QEMUs that did not prove the protocol are not asked
+                        # again at every observation; a new or restarted one is, and so are all
+                        # after ten minutes (a monitor may only have been busy).
+                        running = self._swap_direct_running_qemus(conn)
+                        unproven = self._swap_direct_unproven_cache
+                        if unproven is not None and unproven[:2] == (key, running) \
+                                and linux.monotime() - unproven[2] < 600:
+                            raise Rejected('SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED')
+                        try:
+                            proof, _ = self._swap_direct_qemu(conn)
+                        except Rejected as exc:
+                            if exc.reason == 'SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED':
+                                self._swap_direct_unproven_cache = (key, running, linux.monotime())
+                            raise
+                        self._swap_direct_unproven_cache = None
+                        capability.update(supported=True, reasonCode=None)
+            if boot != self._current_boot_id() or daemon != self._swap_direct_process_generation(linux.get_libvirtd_pid()):
+                raise Rejected('SWAP_DIRECT_LIBVIRT_IDENTITY_CHANGED')
+            self._swap_direct_capability_cache = (key, dict(capability), proof)
+        except Exception as exc:
+            # Unknown evidence (including no usable running QEMU) is retried by
+            # the next ordinary Host observation, without creating a new timer.
+            self._swap_direct_capability_cache = None
+            capability.update(supported=False, reasonCode=(str(exc) if isinstance(exc, Rejected) else
+                                                          'SWAP_DIRECT_HOST_CAPABILITY_UNKNOWN'))
+        return capability
+
+
     def _observe(self):
         """Report the host as it is; unknown values are omitted, never zero."""
         state = {'bootId': self._current_boot_id(), 'sampleTime': int(time.time() * 1000),
@@ -1644,6 +2718,13 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         except Exception as exc:
             logger.error('Host[%s] failed to observe KSM: %s' % (self._load_host_uuid(), exc))
             state['ksm'] = {'reason': str(exc)}
+        observer = self._unit_properties(self.MANAGED_HOT_MEMORY_UNIT, 'LoadState', 'ActiveState')
+        service_state = 'unknown'
+        if observer.get('LoadState') == 'not-found':
+            service_state = 'absent'
+        elif observer.get('LoadState') == 'loaded':
+            service_state = observer.get('ActiveState') or 'unknown'
+        state['hotMemory'] = {'serviceState': service_state}
         unit = self._service_unit_state() if self._managed_service_installed() else 'absent'
         zram = {'serviceState': unit}
         state['zram'] = zram
@@ -1680,8 +2761,19 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             if self._no_recorded_pool() and self._zram_device_reset():
                 zram['poolGeneration'] = 'none'
         state['control'] = self._observed_control(unit, zram)
+        try:
+            disk = self._swap_disk_manager(self._load_host_uuid()).current()
+            if disk and not disk['reasons'] and unit in ('inactive', 'failed', 'absent'):
+                state['reclaim'] = {'backend': 'swap'}
+            elif disk:
+                state['reclaim'] = {'reasons': disk['reasons'] or ['MEMORY_SERVICE_NOT_STOPPED']}
+            elif zram.get('poolGeneration'):
+                state['reclaim'] = {'backend': 'zram'}
+        except Exception as exc:
+            state['reclaim'] = {'reason': str(exc)}
         state['managed'] = unit == 'active'
         state['vms'], state['inventoryComplete'] = self._complete_vm_inventory(native_vms)
+        state['capabilities']['swapDirect'] = self._swap_direct_capability(state)
         return state
 
     def _observed_control(self, unit, zram):
@@ -1803,6 +2895,40 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             raise Rejected('WRITEBACK_REQUIRES_ZRAM')
         control = desired['control']
         self._converge_ksm(desired['ksm'], control)
+        backend = (desired.get('reclaim') or {}).get('backend')
+        if backend:
+            disks = self._swap_disk_manager(self._load_host_uuid())
+            if backend == 'swap' and control == 'active':
+                # Keep a working ZRAM pool until the administrator selects a swap disk.
+                unit = self._service_unit_state() if self._managed_service_installed() else 'inactive'
+                if unit not in ('inactive', 'failed'):
+                    disk = disks.current()
+                    if not disk:
+                        raise Converging('SWAP_DISK_NOT_CONFIGURED', 60)
+                    if disk['reasons'] not in ([], ['SWAP_DISK_NOT_ENABLED']):
+                        raise Rejected(disk['reasons'][0])
+                    if unit == 'starting':
+                        raise Converging('SERVICE_STARTING')
+                    # At boot systemd may start the daemon even on a Host using disk swap.
+                    if unit != 'active' or not self._no_recorded_pool() or not self._zram_device_reset():
+                        raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
+                    status = self._service('status')
+                    pool = status.get('host_zram') or {}
+                    if (pool.get('pool_generation', 'unknown') or
+                            not (pool.get('reason') or '').startswith('NO_QUALIFIED_MANAGED_POOL')):
+                        raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
+                    if (status.get('maintenance_blocks_activation') is not False or
+                            (status.get('lifecycle') or {}).get('migrationHolds') or status.get('pending_operations')):
+                        raise Converging('HOST_OPERATION_IN_PROGRESS')
+                    self._stop_service_without_pool()
+                    if self._service_unit_state() not in ('inactive', 'failed'):
+                        raise Converging('SERVICE_STOPPING')
+                if disks.restore():
+                    return
+                raise Converging('SWAP_DISK_NOT_CONFIGURED', 60)
+            if backend == 'zram' and disks.current():
+                # Changing an inherited default must not erase a host's configured disk.
+                raise Converging('SWAP_DISK_ALREADY_CONFIGURED', 60)
         if not self._managed_service_installed():
             return
         if not self._managed_service_never_used():
@@ -1867,6 +2993,104 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             # A backend prepared before its identity was kept, or on another disk: record it while it is active.
             self._writeback_inventory(self._load_host_uuid())
         self._converge_service(desired, generation, control, capabilities)
+
+    def _run_hot_memory_command(self, command, unit, starting):
+        try:
+            self._bounded_command_output(command, 30)
+        except (RuntimeError, subprocess.CalledProcessError):
+            state = self._unit_properties(unit, 'ActiveState', 'SubState')
+            active, sub = state.get('ActiveState'), state.get('SubState')
+            if starting and active == 'active' and sub == 'running':
+                return
+            if not starting and active in ('inactive', 'failed'):
+                return
+            if starting and active in ('inactive', 'failed'):
+                raise Rejected('HOT_MEMORY_SERVICE_START_FAILED')
+            if not starting and active == 'active' and sub == 'running':
+                raise Rejected('HOT_MEMORY_SERVICE_STOP_FAILED')
+            raise Converging('HOT_MEMORY_SERVICE_STARTING' if starting
+                             else 'HOT_MEMORY_SERVICE_STOPPING')
+
+    def _converge_hot_memory(self, desired):
+        enabled = desired.get('enabled')
+        if enabled is None:
+            return
+        unit = self.MANAGED_HOT_MEMORY_UNIT
+        state = self._unit_properties(unit, 'LoadState', 'ActiveState', 'UnitFileState')
+        if not state and not enabled:
+            # systemd did not answer: a running observer cannot be told from an absent one.
+            raise Converging('HOT_MEMORY_SERVICE_STATE_UNKNOWN')
+        if state.get('LoadState') != 'loaded':
+            if not enabled:
+                # Not installed, masked or unreadable: there is nothing to turn off, except
+                # an observer left running after its package was removed.
+                active = state.get('ActiveState')
+                if active == 'active':
+                    self._run_hot_memory_command(['systemctl', 'stop', unit], unit, False)
+                elif active not in (None, 'inactive', 'failed'):
+                    # e.g. a unit systemd cannot load reports an unknown state: it is not shown off.
+                    raise Converging('HOT_MEMORY_SERVICE_STATE_UNKNOWN')
+                return
+            raise Rejected('HOT_MEMORY_SERVICE_NOT_INSTALLED' if state.get('LoadState') == 'not-found'
+                           else 'HOT_MEMORY_SERVICE_STATE_UNKNOWN')
+        active = state.get('ActiveState')
+        if not enabled:
+            unit_file = state.get('UnitFileState')
+            if active not in ('inactive', 'failed') or unit_file in ('enabled', 'enabled-runtime'):
+                command = ['systemctl', 'disable', '--now', unit]
+                if unit_file == 'enabled-runtime':
+                    command.insert(2, '--runtime')
+                self._run_hot_memory_command(command, unit, False)
+            final = self._unit_properties(unit, 'ActiveState', 'UnitFileState')
+            if (final.get('ActiveState') not in ('inactive', 'failed')
+                    or final.get('UnitFileState') in ('enabled', 'enabled-runtime')):
+                raise Converging('HOT_MEMORY_SERVICE_STOPPING')
+            return
+        interval = desired.get('interval')
+        config = {}
+        try:
+            with open(self.HOT_MEMORY_CONFIG, 'r') as stream:
+                config = json.load(stream)
+        except (IOError, OSError) as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+        if not isinstance(config, dict):
+            raise Rejected('HOT_MEMORY_CONFIG_INVALID')
+        if not interval:
+            # A request without a period keeps the one on the Host.
+            interval = config.get('interval_seconds') or 600
+        # A running observer reads its interval only when it starts. The restart it owes is recorded
+        # before the new interval, so a request after a failed restart still makes it.
+        restart_pending = os.path.join(self.operation_dir, self.HOT_MEMORY_RESTART)
+        if config.get('interval_seconds') != interval:
+            if active == 'active':
+                self._atomic_write(restart_pending, b'')
+            config['interval_seconds'] = interval
+            self._atomic_write(self.HOT_MEMORY_CONFIG,
+                               json.dumps(config, sort_keys=True, indent=2).encode('utf-8') + b'\n')
+        if active == 'failed':
+            self._bounded_command_output(['systemctl', 'reset-failed', unit], 30)
+        if active != 'active' or state.get('UnitFileState') != 'enabled':
+            self._run_hot_memory_command(['systemctl', 'enable', '--now', unit], unit, True)
+        if active == 'active' and os.path.exists(restart_pending):
+            try:
+                self._bounded_command_output(['systemctl', 'restart', unit], 30)
+            except (RuntimeError, subprocess.CalledProcessError):
+                # Still running proves nothing here: the old process may keep the old interval.
+                raise Converging('HOT_MEMORY_SERVICE_STARTING')
+        current = self._unit_properties(unit, 'ActiveState', 'SubState', 'UnitFileState')
+        if current.get('ActiveState') == 'activating':
+            raise Converging('HOT_MEMORY_SERVICE_STARTING')
+        if current.get('ActiveState') != 'active' or current.get('SubState') != 'running':
+            raise Rejected('HOT_MEMORY_SERVICE_START_FAILED')
+        if current.get('UnitFileState') != 'enabled':
+            # Running now but not started at boot: the request is not done.
+            raise Rejected('HOT_MEMORY_SERVICE_ENABLE_FAILED')
+        try:
+            os.remove(restart_pending)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
 
     def _is_drained(self):
         native = self._drain_check()
@@ -2129,6 +3353,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if self._service_unit_state() == 'active':
             status = self._service('status')
             pool = (status.get('host_zram') or {}).get('pool_generation')
+            if (status.get('lifecycle') or {}).get('migrationHolds'):
+                # A VM is migrating to or from this Host. Withdrawing the pool's swap
+                # now would fail a cold-page direct migration that is putting pages
+                # into it; the drain starts once the migration has released its hold.
+                raise Converging('MIGRATION_IN_PROGRESS')
             self._service('lifecycle-pause', {'action': 'pause'})
             self._set_efficiency(self._service('host-cpu-state'), EfficiencyMode.DISABLED)
             if not pool and not self._no_recorded_pool():
@@ -2605,7 +3834,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                         'expectedPoolGeneration': command.get('expectedPoolGeneration'),
                         'backendCapacityBytes': command.get('backendCapacityBytes'),
                         'resetConfirmed': command.get('resetConfirmed')})
-                    self._stop_service_without_pool(inventory)
+                    if inventory.get('poolGeneration') == 'none' and self._service_unit_state() == 'active':
+                        self._stop_service_without_pool()
                     self._start_backend_maintenance(request)
                     reply.update({'success': True, 'status': 'Succeeded',
                                   'state': {'maintenance': self._receipt('backend')}})
@@ -2720,13 +3950,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             raise Converging('BACKEND_SERVICE_READBACK_PENDING')
         return False
 
-    def _stop_service_without_pool(self, inventory):
-        """A service without a pool holds no VM memory; stop it for the offline step, as a drain does."""
-        if inventory.get('poolGeneration') != 'none' or self._service_unit_state() != 'active':
-            return
+    def _stop_service_without_pool(self):
+        """Pause the service and verify it still has no pool before stopping it."""
         self._service('lifecycle-pause', {'action': 'pause'})
         self._set_efficiency(self._service('host-cpu-state'), EfficiencyMode.DISABLED)
-        if (self._service('status').get('host_zram') or {}).get('pool_generation'):
+        if (self._service('status').get('host_zram') or {}).get('pool_generation', 'unknown'):
             raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
         self._bounded_command_output(['systemctl', 'stop', self.MANAGED_ZRAM_UNIT], 60)
 

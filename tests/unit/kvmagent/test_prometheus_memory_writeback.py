@@ -111,8 +111,10 @@ def collect():
     tree = ast.parse(path.read_text())
     nodes = [node for node in tree.body
              if isinstance(node, ast.FunctionDef) and node.name == 'collect_memory_optimization_statistics']
-    reads, accounted, absent = [], [], set()
-    state = {'quality': 'partial_vm_attribution', 'epoch': 'epoch-a', 'change_epoch_during_quality': False}
+    reads, accounted, absent, swap_states, swap_checks = [], [], set(), [], []
+    state = {'quality': 'partial_vm_attribution', 'counters': {}, 'unread': set(),
+             'epoch': 'epoch-a', 'change_epoch_during_quality': False}
+    qemu_snapshots = {'reads': [], 'after': None}
 
     def report_quality(value, devices, now):
         if state['change_epoch_during_quality']:
@@ -122,24 +124,47 @@ def collect():
     scope = dict(GaugeMetricFamily=GaugeMetricFamily, PAGE_SIZE=4096, time=time, re=re,
                  os=SimpleNamespace(listdir=lambda path: ['zram0'],
                                     path=SimpleNamespace(exists=lambda path: path not in absent)),
-                 _read_memory_optimization_int=lambda path: None if path in absent or path in state['unread'] else 0,
+                 _read_qemu_anon_and_swap=lambda: qemu_snapshots['reads'].pop(0) if qemu_snapshots['reads'] else None,
+                 _read_active_qemu_processes=lambda: qemu_snapshots['after'],
+                 _read_memory_optimization_int=lambda path: None if path in absent or path in state['unread'] else state['counters'].get(path, 0),
                  _memory_optimization_epoch=lambda devices: state['epoch'],
                  _read_zram_saved_bytes=lambda path: reads.pop(0),
                  _accounting_report_quality=report_quality,
+                 _managed_swap_disk_active=lambda: swap_checks.append(True) or swap_states.pop(0),
                  collect_memory_optimization_vm_accounting=lambda value, quality: accounted.append(quality) or [])
     exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), 'exec'), scope)
 
     def run(before, after, quality='partial_vm_attribution', missing=(), unread=(), epoch_changed=False,
-            epoch='epoch-a'):
+            epoch='epoch-a', vm_memory_footprint='default', machine_slice_memory=None,
+            managed_swap_disk_active=False, ordinary_pages=0, zero_pages=0,
+            managed_swap_states=None, qemu_snapshot=None, qemu_processes_after=None, qemu_snapshot_after='same'):
+        if vm_memory_footprint == 'default':
+            vm_memory_footprint = 0
+        if machine_slice_memory is None:
+            machine_slice_memory = {'anon': 0, 'swap_current': 0, 'swapcached': 0}
         reads[:] = [before, after]
+        swap_checks[:] = []
+        swap_states[:] = list(managed_swap_states or [])
+        # The footprint is read before the slice and again after it.
+        qemu_snapshots['reads'] = [qemu_snapshot, qemu_snapshot if qemu_snapshot_after == 'same' else qemu_snapshot_after]
+        qemu_snapshots['after'] = qemu_processes_after
         state['quality'], state['unread'] = quality, set(unread)
         state['epoch'], state['change_epoch_during_quality'] = epoch, epoch_changed
+        state['counters'] = {
+            '/sys/kernel/mm/ksm/pages_sharing': ordinary_pages,
+            '/sys/kernel/mm/ksm/ksm_zero_pages': zero_pages,
+        }
         absent.clear(); absent.update(missing)
         del accounted[:]
-        samples = [s for family in scope['collect_memory_optimization_statistics'](report()) for s in family.samples]
+        samples = [s for family in scope['collect_memory_optimization_statistics'](
+            report(), vm_memory_footprint=vm_memory_footprint,
+            machine_slice_memory=machine_slice_memory,
+            managed_swap_disk_active=(None if managed_swap_states is not None
+                                      else managed_swap_disk_active)) for s in family.samples]
         value = lambda name, **labels: next((s.value for s in samples if s.name == name and
                                              all(s.labels.get(k) == v for k, v in labels.items())), None)
         value.accounted = list(accounted)
+        value.swap_check_count = len(swap_checks)
         return value
     return run
 
@@ -181,7 +206,255 @@ def test_a_failed_zram_read_gives_no_total(collect):
     value = collect(None, 71 << 30)
     assert value('host_zram_saved_estimate_bytes') is None
     assert value('host_memory_saved_estimate_bytes', mechanism='total') is None
+    assert value('host_memory_optimization_metric_quality', metric='total', quality='partial') == 0
     assert value('host_memory_optimization_metric_quality', metric='zram', quality='partial') == 0
+
+
+def test_disk_swap_and_qemu_delta_are_added_once(collect):
+    value = collect(0, 0, vm_memory_footprint=16384,
+                    machine_slice_memory={'anon': 4096, 'swap_current': 8192, 'swapcached': 4096},
+                    managed_swap_disk_active=True)
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 8192
+    assert value('host_disk_swap_saved_bytes') == 4096
+    assert value('host_memory_saved_estimate_bytes', mechanism='disk_swap') == 4096
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') == 12288
+
+
+def test_ksm_total_adds_zero_pages_to_the_larger_ordinary_or_qemu_estimate(collect):
+    value = collect(0, 0, ordinary_pages=2, zero_pages=3,
+                    vm_memory_footprint=20 * 4096,
+                    machine_slice_memory={'anon': 12 * 4096,
+                                          'swap_current': 8 * 4096,
+                                          'swapcached': 4 * 4096},
+                    managed_swap_disk_active=True)
+    # S is four pages; KSM total is three zero pages plus max(two native, four S).
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 7 * 4096
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') == 11 * 4096
+
+
+@pytest.mark.parametrize('running', [frozenset(), frozenset({('vm-a', 123, 456)}), None])
+def test_machine_slice_absence_is_an_observed_zero_only_when_no_vm_runs(collect, running):
+    value = collect(0, 0, vm_memory_footprint=20 * 4096,
+                    machine_slice_memory={'anon': 0, 'swap_current': 0,
+                                          'swapcached': 0, 'machine_slice_absent': True},
+                    managed_swap_disk_active=True, qemu_processes_after=running)
+    if running == frozenset():
+        assert value('host_disk_swap_saved_bytes') == 0
+        assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='observed') == 1
+    else:
+        # A VM outside machine.slice, or an unknown set, is not counted as a zero.
+        assert value('host_disk_swap_saved_bytes') is None
+        assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 0
+
+
+def test_a_vm_started_between_the_qemu_snapshots_is_no_observed_zero(collect):
+    value = collect(0, 0, vm_memory_footprint=None,
+                    qemu_snapshot=(0, frozenset()),
+                    qemu_snapshot_after=(4096, frozenset({('vm-a', 123, 456)})),
+                    machine_slice_memory={'anon': 0, 'swap_current': 0,
+                                          'swapcached': 0, 'machine_slice_absent': True},
+                    managed_swap_disk_active=True, qemu_processes_after=frozenset())
+    assert value('host_disk_swap_saved_bytes') is None
+    assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
+
+
+@pytest.mark.parametrize('cgroups, inside', [
+    ('0::/machine.slice/machine-qemu\\x2d1\\x2dvm.scope/libvirt/emulator\n', True),
+    ('0::/system.slice/custom-qemu.service\n', False),
+    ('12:memory:/machine.slice/machine-qemu.scope\n0::/\n', False),
+    ('', False),
+])
+def test_only_a_qemu_inside_machine_slice_is_compared_with_it(cgroups, inside):
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and
+                node.name == '_in_machine_slice')
+    scope = {}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(path), 'exec'), scope)
+    assert scope['_in_machine_slice'](cgroups) is inside
+
+
+def test_disk_swap_is_missing_when_a_vm_runs_outside_machine_slice(collect):
+    # The footprint read refuses a QEMU outside machine.slice: its swap is not in the slice's counters.
+    value = collect(0, 0, vm_memory_footprint=None, qemu_snapshot=None,
+                    machine_slice_memory={'anon': 0, 'swap_current': 0, 'swapcached': 0},
+                    managed_swap_disk_active=True)
+    assert value('host_disk_swap_saved_bytes') is None
+    assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
+
+
+def test_disk_swap_is_missing_when_the_slice_counters_changed_while_read(collect):
+    value = collect(0, 0, machine_slice_memory={'anon': 0, 'swap_current': 8 * 4096, 'swapcached': 0,
+                                                'footprint_consistent': False},
+                    managed_swap_disk_active=True)
+    assert value('host_disk_swap_saved_bytes') is None
+    assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
+
+
+def test_missing_machine_slice_directory_has_known_zero_swap():
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and
+                node.name == '_read_machine_slice_swap')
+    scope = {'os': SimpleNamespace(path=SimpleNamespace(isdir=lambda path: False,
+                                                        exists=lambda path: True))}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(path), 'exec'), scope)
+    assert scope['_read_machine_slice_swap']() == {
+        'anon': 0, 'swap_current': 0, 'swapcached': 0, 'machine_slice_absent': True}
+
+
+def test_cgroup_v1_without_machine_slice_is_distinguished_from_v2():
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and
+                node.name == '_read_machine_slice_swap')
+    scope = {'os': SimpleNamespace(path=SimpleNamespace(isdir=lambda path: False,
+                                                        exists=lambda path: False))}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(path), 'exec'), scope)
+    assert scope['_read_machine_slice_swap']() == {'cgroup_v1': True}
+
+
+@pytest.mark.parametrize('values,consistent,final_swap', [
+    (['anon 4096\nswapcached 0\n', '8192\n', 'anon 4096\nswapcached 0\n', '8192\n'], True, 8192),
+    (['anon 8192\nswapcached 0\n', '8192\n', 'anon 4096\nswapcached 0\n', '4096\n'], False, 4096),
+])
+def test_machine_slice_footprint_requires_stable_counter_bracket(values, consistent, final_swap):
+    import io
+
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and
+                node.name == '_read_machine_slice_swap')
+    reads = iter(values)
+    scope = {'os': SimpleNamespace(path=SimpleNamespace(isdir=lambda path: True)),
+             'open': lambda path, mode: io.StringIO(next(reads))}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(path), 'exec'), scope)
+    result = scope['_read_machine_slice_swap']()
+    assert result['footprint_consistent'] is consistent
+    assert result['anon'] == 4096 and result['swap_current'] == final_swap
+
+
+def test_inconsistent_machine_slice_counters_withhold_only_the_qemu_delta(collect):
+    value = collect(0, 0, ordinary_pages=1, zero_pages=0,
+                    vm_memory_footprint=4 * 4096,
+                    machine_slice_memory={'anon': 2 * 4096,
+                                          'swap_current': 0,
+                                          'swapcached': 0,
+                                          'footprint_consistent': False})
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 4096
+
+
+def test_qemu_set_change_withholds_only_the_qemu_delta(collect):
+    before = frozenset({('vm-a', 123, 456)})
+    value = collect(0, 0, ordinary_pages=1, zero_pages=0,
+                    vm_memory_footprint=None,
+                    qemu_snapshot=(4 * 4096, before),
+                    qemu_snapshot_after=(4 * 4096, frozenset()),
+                    machine_slice_memory={'anon': 2 * 4096,
+                                          'swap_current': 0,
+                                          'swapcached': 0,
+                                          'footprint_consistent': True})
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 4096
+
+
+def test_qemu_memory_freed_while_the_slice_is_read_is_not_counted_as_sharing(collect):
+    before = frozenset({('vm-a', 123, 456)})
+    value = collect(0, 0, ordinary_pages=1, zero_pages=0,
+                    vm_memory_footprint=None,
+                    qemu_snapshot=(4 * 4096, before),
+                    qemu_snapshot_after=(3 * 4096, before),
+                    machine_slice_memory={'anon': 2 * 4096,
+                                          'swap_current': 0,
+                                          'swapcached': 0,
+                                          'footprint_consistent': True})
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 4096
+
+
+def test_other_active_swap_gives_no_total_without_claiming_its_usage(collect):
+    value = collect(0, 0, machine_slice_memory={'anon': 0, 'swap_current': 4096,
+                                                'swapcached': 0},
+                    managed_swap_disk_active='unknown')
+    assert value('host_disk_swap_saved_bytes') is None
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') is None
+    assert value('host_memory_optimization_metric_quality', metric='total', quality='partial') == 0
+
+
+@pytest.mark.parametrize('host_uuid', ['host', None])
+@pytest.mark.parametrize('state', [True, False, None])
+def test_metric_swap_state_uses_the_lightweight_owned_disk_check(state, host_uuid):
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and
+                node.name == '_managed_swap_disk_active')
+
+    class Manager(object):
+        def active_for_metrics(self):
+            return state
+
+        def current(self):
+            raise AssertionError('metrics must not run the full inventory probe')
+
+    # The identity is read as the Agent's handlers read it, not from the field configure() set;
+    # before /host/connect there is none, and the local check still answers.
+    plugin = SimpleNamespace(host_uuid=None, _load_host_uuid=lambda: host_uuid,
+                             _swap_disk_manager=lambda host: Manager() if host == host_uuid else None)
+    registry = SimpleNamespace(get_plugin=lambda name: plugin)
+    service = SimpleNamespace(plugin_rgty=registry)
+    scope = {'kvmagent': SimpleNamespace(new_rest_service=lambda: service),
+             'logger': SimpleNamespace(debug=lambda *args: None)}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(path), 'exec'), scope)
+    assert scope['_managed_swap_disk_active']() is state
+
+
+def test_disk_swap_unknown_does_not_become_zero_or_enter_total(collect):
+    value = collect(0, 0, machine_slice_memory={}, managed_swap_disk_active=True)
+    assert value('host_disk_swap_saved_bytes') is None
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') is None
+    assert value('host_memory_optimization_metric_quality', metric='total', quality='partial') == 0
+    assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
+
+
+def test_unavailable_qemu_or_cgroup_footprint_keeps_native_ksm_total(collect):
+    value = collect(0, 0, vm_memory_footprint=None, machine_slice_memory={},
+                    managed_swap_disk_active=False)
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 0
+    assert value('host_memory_optimization_metric_quality', metric='ksm_total', quality='observed') == 1
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') == 0
+    assert value('host_memory_optimization_metric_quality', metric='total', quality='estimate') == 1
+
+
+@pytest.mark.parametrize('machine_slice', [{'cgroup_v1': True},
+                                           {'anon': 0, 'swap_current': 0,
+                                            'swapcached': 0, 'machine_slice_absent': True}])
+def test_native_ksm_and_known_components_remain_complete_without_s(collect, machine_slice):
+    value = collect(0, 0, vm_memory_footprint=None, machine_slice_memory=machine_slice,
+                    managed_swap_disk_active=False, ordinary_pages=3, zero_pages=2)
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 5 * 4096
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') == 5 * 4096
+    assert value('host_memory_optimization_metric_quality', metric='total', quality='estimate') == 1
+
+
+def test_disabled_ksm_with_negative_s_remains_a_known_zero_total(collect):
+    value = collect(0, 0, ordinary_pages=0, zero_pages=0,
+                    vm_memory_footprint=0,
+                    machine_slice_memory={'anon': 4096, 'swap_current': 0,
+                                          'swapcached': 0},
+                    managed_swap_disk_active=False)
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 0
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') == 0
+    assert value('host_memory_optimization_metric_quality', metric='total', quality='estimate') == 1
+
+
+def test_managed_disk_must_remain_active_across_machine_slice_swap_read(collect):
+    value = collect(0, 0, vm_memory_footprint=4096,
+                    machine_slice_memory={'anon': 0, 'swap_current': 4096,
+                                          'swapcached': 0},
+                    managed_swap_states=[True, False])
+
+    assert value.swap_check_count == 2
+    assert value('host_disk_swap_saved_bytes') is None
+    assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
 
 
 def test_a_stale_report_neither_splits_the_pool_nor_accounts_vms(collect):
@@ -267,3 +540,115 @@ def test_a_zero_page_counter_that_cannot_be_read_stays_missing(collect):
     value = collect(70 << 30, 70 << 30, unread=['/sys/kernel/mm/ksm/ksm_zero_pages'])
     assert value('host_memory_optimization_metric_quality', metric='ksm_zero', quality='missing') == 0
     assert value('host_memory_optimization_metric_quality', metric='ksm_zero', quality='unsupported') is None
+
+
+
+@pytest.fixture
+def hot_collect():
+    import math
+    from collections import defaultdict
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'collect_hot_memory_statistics']
+    scope = dict(GaugeMetricFamily=GaugeMetricFamily,
+                 math=SimpleNamespace(isinf=math.isinf, isnan=math.isnan), re=re, time=time,
+                 defaultdict=defaultdict, linux=SimpleNamespace(read_file=lambda path: 'hot-boot'))
+    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), 'exec'), scope)
+    return scope['collect_hot_memory_statistics']
+
+
+def hot_memory_fixture():
+    return {
+        'schema_version': 1, 'source': 'page_idle_thp_head_v1', 'interval_seconds': 600, 'quality': 'native',
+        'vms': [{
+            'identity': {'uuid': '01234567-89ab-cdef-0123-456789abcdef', 'host_boot_id': 'hot-boot',
+                         'instance_generation': 'instance-a', 'cgroup_inode': 10, 'start_time': 20},
+            'quality': 'native', 'sampled_at': 950, 'window_start': 890, 'window_end': 950, 'window_seconds': 60,
+            'hot_memory_bytes': 3 * 1024**2, 'hot_4k_bytes': 1024**2, 'hot_thp_bytes': 2 * 1024**2,
+            'observed_resident_bytes': 4 * 1024**2, 'unknown_bytes': 12 * 1024**2, 'shared_bytes': 1024**2,
+            'zero_bytes': 0, 'nonresident_bytes': 11 * 1024**2, 'changed_bytes': 0,
+        }],
+    }
+
+
+def test_hot_memory_keeps_observation_time_and_spec_denominator(hot_collect):
+    report = hot_memory_fixture()
+    metrics = hot_collect(report, {'0123456789abcdef0123456789abcdef':
+                            {'memory_bytes': 32 * 1024**2, 'start_time': 20}}, now=1000)
+    samples = {sample.name: sample.value for family in metrics for sample in family.samples}
+    assert samples['host_vm_hot_memory_ratio'] == 3 / 32.0
+    assert samples['host_vm_hot_memory_sample_timestamp_seconds'] == 950
+    assert samples['host_vm_hot_memory_thp_bytes'] == 2 * 1024**2
+    assert samples['host_vm_hot_memory_unknown_bytes'] == 12 * 1024**2
+
+
+@pytest.mark.parametrize('change', ['expired', 'wrong_boot', 'no_spec', 'bad_window', 'duplicate', 'null_hot', 'malformed_identity', 'nan', 'infinite', 'identity_changed', 'large_integer'])
+def test_invalid_hot_memory_is_absent_never_zero(hot_collect, change):
+    report = hot_memory_fixture()
+    specs = {'0123456789abcdef0123456789abcdef':
+             {'memory_bytes': 32 * 1024**2, 'start_time': 20}}
+    now = 1000
+    row = report['vms'][0]
+    if change == 'expired':
+        now = 2151
+    elif change == 'wrong_boot':
+        row['identity']['host_boot_id'] = 'old'
+    elif change == 'no_spec':
+        specs = {}
+    elif change == 'bad_window':
+        row['window_start'] = 940
+    elif change == 'duplicate':
+        report['vms'].append(row.copy())
+    elif change == 'null_hot':
+        row['hot_memory_bytes'] = None
+    elif change == 'malformed_identity':
+        row['identity'] = 'broken'
+    elif change in ('nan', 'infinite'):
+        row['hot_memory_bytes'] = float('nan' if change == 'nan' else 'inf')
+    elif change == 'identity_changed':
+        specs['0123456789abcdef0123456789abcdef']['start_time'] = 21
+    elif change == 'large_integer':
+        row['unknown_bytes'] = 10**400
+    metrics = hot_collect(report, specs, now=now)
+    samples = {sample.name: sample.value for family in metrics for sample in family.samples}
+    assert 'host_vm_hot_memory_bytes' not in samples
+    assert 'host_vm_hot_memory_ratio' not in samples
+
+
+@pytest.mark.parametrize('balloon_kib', [16 * 1024**2, 24 * 1024**2])
+def test_hot_memory_spec_ignores_balloon_target_and_hotplug_ceiling(monkeypatch, balloon_kib):
+    import sys
+    from contextlib import closing
+    from xml.etree import ElementTree
+
+    # Exercise the production XML reader with two live balloon targets. The
+    # configured RAM stays 32 GiB and the 1 TiB hotplug ceiling is not a spec.
+    domain_xml = ('<domain><memory unit="KiB">33554432</memory>'
+                  '<currentMemory unit="KiB">%s</currentMemory>'
+                  '<maxMemory unit="KiB">1073741824</maxMemory></domain>') % balloon_kib
+
+    def loads(value):
+        return SimpleNamespace(**{node.tag: SimpleNamespace(unit_=node.get('unit'), text_=node.text)
+                                  for node in ElementTree.fromstring(value)})
+
+    uuid = '01234567-89ab-cdef-0123-456789abcdef'
+    active = SimpleNamespace(isActive=lambda: True, XMLDesc=lambda flags: domain_xml, UUIDString=lambda: uuid)
+    stopped = SimpleNamespace(isActive=lambda: False)
+    closed = []
+    conn = SimpleNamespace(listAllDomains=lambda flags: [active, stopped], close=lambda: closed.append(True))
+    monkeypatch.setitem(sys.modules, 'libvirt', SimpleNamespace(openReadOnly=lambda uri: conn))
+    monkeypatch.setitem(sys.modules, 'zstacklib.utils', SimpleNamespace(
+        linux=SimpleNamespace(get_vm_pid=lambda vm: '1234'), xmlobject=SimpleNamespace(loads=loads)))
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    names = {'_hot_memory_process_start_time', '_hot_memory_vm_specs'}
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    stat_fields = 'S ' + '1 ' * 18 + '42'
+    def fake_open(path, mode):
+        assert path == '/proc/1234/stat'
+        return __import__('io').StringIO('1234 (qemu-system-x86) ' + stat_fields)
+    scope = dict(closing=closing, open=fake_open, re=re)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), str(path), 'exec'), scope)
+    assert scope['_hot_memory_vm_specs']() == {uuid.replace('-', ''):
+        {'memory_bytes': 32 * 1024**3, 'start_time': 42}}
+    assert closed == [True]
