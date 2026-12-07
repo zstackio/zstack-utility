@@ -38,6 +38,7 @@ from kvmagent import kvmagent
 from kvmagent.plugins import memory_writeback_backends
 from kvmagent.plugins.memory_writeback_backends import eligible, probe_writeback_backends, writeback_ready
 from kvmagent.plugins import memory_swap_disks
+from kvmagent.plugins import memory_service_protection
 from kvmagent.plugins.memory_writeback_maintenance import (
     build_backend_maintenance_request, read_backend_maintenance_status)
 from kvmagent.plugins.memory_optimization_ksm_native import (
@@ -178,6 +179,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     ACCOUNTING_PATH = '/memory/optimization/accounting'
     WRITEBACK_BACKENDS_PATH = '/memory/optimization/writeback-backends'
     SWAP_DISKS_PATH = '/memory/optimization/swap-disks'
+    SERVICE_PROTECTION_PATH = '/memory/optimization/service-protection'
 
     DEFAULT_SOCKET = '/run/zram-efficiency-admission/control.sock'
     DEFAULT_MONITOR_SOCKET = '/run/zram-efficiency-admission/monitor.sock'
@@ -195,6 +197,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     MAINTENANCE_BLOCK = 'maintenance-block'
     # The disk-swap backend's swap disk this Agent prepared.
     SWAP_DISK_RECORD = 'swap-disk'
+    # What the service protection wrote, so that it can be withdrawn exactly.
+    SERVICE_PROTECTION_RECORD = 'service-protection'
+    _service_protection_lock = threading.Lock()
     KSM_PAGES_TO_SCAN = 2000
     KSM_SLEEP_MILLIS = 20
     MANAGED_ZRAM_UNIT = 'zram-memory.service'
@@ -294,7 +299,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 (self.VM_EFFICIENCY_PATH, self.vm_efficiency),
                 (self.ACCOUNTING_PATH, self.accounting),
                 (self.WRITEBACK_BACKENDS_PATH, self.writeback_backends),
-                (self.SWAP_DISKS_PATH, self.swap_disks)):
+                (self.SWAP_DISKS_PATH, self.swap_disks),
+                (self.SERVICE_PROTECTION_PATH, self.service_protection)):
             server.register_async_uri(path, handler)
 
     def stop(self):
@@ -313,7 +319,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         """Move an earlier Agent's operation journal aside; nothing reads it now."""
         legacy = [name for name in self._listdir(self.operation_dir)
                   if name not in ('applied-generation', 'accepted-generation', self.BACKEND_IDENTITY,
-                                  self.MAINTENANCE_BLOCK, self.SWAP_DISK_RECORD, self.HOST_LOCK, 'executors',
+                                  self.MAINTENANCE_BLOCK, self.SWAP_DISK_RECORD, self.SERVICE_PROTECTION_RECORD,
+                                  self.HOST_LOCK, 'executors',
                                   self.HOT_MEMORY_RESTART)]
         if not legacy:
             return
@@ -2020,6 +2027,32 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                       'reason': str(exc), 'state': {}, 'hostUuid': host_uuid}
         return self._reply(result)
 
+    @kvmagent.replyerror
+    def service_protection(self, req):
+        """Keep the Host's own services from being swapped out, reclaimed first or killed first.
+
+        Sent whenever resource isolation is on, whatever the memory optimisation license or configuration.
+        """
+        command = self._request_body(req)
+        host_uuid = command.get('hostUuid') if isinstance(command, dict) else None
+        try:
+            self._check_host(command)
+            with self._service_protection_lock:
+                state = self._service_protection().apply(command)
+            result = {'success': True, 'status': 'Succeeded', 'hostUuid': host_uuid, 'state': state}
+        except (Rejected, memory_service_protection.Rejected) as exc:
+            result = {'success': False, 'status': 'Failed', 'reasonCode': exc.reason, 'state': {},
+                      'hostUuid': host_uuid}
+        except Exception as exc:
+            logger.error('Host[%s] service protection failed: %s\n%s' % (host_uuid, exc, traceback.format_exc()))
+            result = {'success': False, 'status': 'Failed', 'reasonCode': 'SERVICE_PROTECTION_FAILED',
+                      'reason': str(exc), 'state': {}, 'hostUuid': host_uuid}
+        return self._reply(result)
+
+    def _service_protection(self):
+        return memory_service_protection.ServiceProtection(
+            os.path.join(self.operation_dir, self.SERVICE_PROTECTION_RECORD), self._unit_properties)
+
     def _swap_disk_manager(self, host_uuid):
         return memory_swap_disks.SwapDisks(host_uuid, os.path.join(self.operation_dir, self.SWAP_DISK_RECORD),
                                            writeback_device=self._previous_backend_device())
@@ -2725,6 +2758,12 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         elif observer.get('LoadState') == 'loaded':
             service_state = observer.get('ActiveState') or 'unknown'
         state['hotMemory'] = {'serviceState': service_state}
+        try:
+            protection = self._service_protection().state()
+            if protection is not None:
+                state['serviceProtection'] = protection
+        except Exception as exc:
+            logger.error('Host[%s] failed to read the service protection: %s' % (self._load_host_uuid(), exc))
         unit = self._service_unit_state() if self._managed_service_installed() else 'absent'
         zram = {'serviceState': unit}
         state['zram'] = zram
