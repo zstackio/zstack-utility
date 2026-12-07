@@ -14,6 +14,15 @@ def libvirt_error(monkeypatch):
     monkeypatch.setattr(vm_plugin.libvirt, 'libvirtError', type('LibvirtError', (Exception,), {}))
 
 
+@pytest.fixture(autouse=True)
+def plugins(monkeypatch):
+    registry = {}
+    service = MagicMock()
+    service.plugin_rgty.get_plugin.side_effect = lambda name: registry[name]
+    monkeypatch.setattr(vm_plugin.kvmagent, 'new_rest_service', lambda: service)
+    return registry
+
+
 def make_vm(models, slots='16'):
     vm = vm_plugin.Vm.__new__(vm_plugin.Vm)
     vm.uuid = 'vm-memory-slots'
@@ -91,3 +100,19 @@ def test_attach_errors_remain_actionable(error, expected):
     vm.domain.attachDeviceFlags.side_effect = vm_plugin.libvirt.libvirtError(error)
     with pytest.raises(vm_plugin.kvmagent.KvmError, match=expected):
         vm.hotplug_mem(5 * GIB)
+
+
+def test_hot_plugged_memory_is_attached_through_the_memory_optimizer(plugins):
+    vm = make_vm(['dimm'])
+    attached = []
+
+    def keep(vm_uuid, attach):
+        vm.domain.attachDeviceFlags.assert_not_called()
+        attach()
+        attached.append(vm_uuid)
+    plugins['MemoryOptimizationPlugin'] = MagicMock(keep_vm_ksm_on_new_memory=keep)
+
+    vm.hotplug_mem(5 * GIB)
+
+    assert attached == ['vm-memory-slots']
+    vm.domain.attachDeviceFlags.assert_called_once()

@@ -6632,20 +6632,31 @@ class Vm(object):
 
         xml = "<memory model='dimm'><target><size unit='KiB'>%d</size><node>0</node></target></memory>" % mem_size
         logger.debug('hot plug memory: %d KiB' % mem_size)
+
+        def attach():
+            try:
+                self.domain.attachDeviceFlags(xml, libvirt.VIR_DOMAIN_AFFECT_LIVE | libvirt.VIR_DOMAIN_AFFECT_CONFIG)
+            except libvirt.libvirtError as ex:
+                err = str(ex)
+                logger.warn('unable to hotplug memory in vm[uuid:%s], %s' % (self.uuid, err))
+                if "cannot set up guest memory" in err:
+                    raise kvmagent.KvmError("No enough physical memory for guest")
+                elif "would exceed domain's maxMemory config" in err:
+                    raise kvmagent.KvmError(err + "; please check if you have rebooted the VM to make Instance Offering Online Modification take effect")
+                elif "no free memory device slot available" in err:
+                    raise kvmagent.KvmError(err + slot_hint)
+                else:
+                    raise kvmagent.KvmError(err)
+
         try:
-            self.domain.attachDeviceFlags(xml, libvirt.VIR_DOMAIN_AFFECT_LIVE | libvirt.VIR_DOMAIN_AFFECT_CONFIG)
-        except libvirt.libvirtError as ex:
-            err = str(ex)
-            logger.warn('unable to hotplug memory in vm[uuid:%s], %s' % (self.uuid, err))
-            if "cannot set up guest memory" in err:
-                raise kvmagent.KvmError("No enough physical memory for guest")
-            elif "would exceed domain's maxMemory config" in err:
-                raise kvmagent.KvmError(err + "; please check if you have rebooted the VM to make Instance Offering Online Modification take effect")
-            elif "no free memory device slot available" in err:
-                raise kvmagent.KvmError(err + slot_hint)
-            else:
-                raise kvmagent.KvmError(err)
-        return
+            optimizer = kvmagent.new_rest_service().plugin_rgty.get_plugin('MemoryOptimizationPlugin')
+        except KeyError:
+            optimizer = None
+        if optimizer is None:
+            attach()
+        else:
+            # The new memory gets the page sharing the VM's memory has now, not QEMU's default.
+            optimizer.keep_vm_ksm_on_new_memory(self.uuid, attach)
 
     def hotplug_cpu(self, cpu_num):
 
