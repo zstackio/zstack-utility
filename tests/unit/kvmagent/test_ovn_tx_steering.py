@@ -132,7 +132,13 @@ def test_ovn_vsctl_ensure_vnic_tx_steering_self_heals_only_when_drifted(isolated
 def _load_ovn_plugin_methods(ovn_mod):
     path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/ovn.py'
     tree = ast.parse(path.read_text())
-    wanted = {'ovn_add_port', 'ovn_sync_ports', '_get_iface_id', '_get_tx_steering'}
+    wanted = {
+        'ovn_add_port',
+        'ovn_sync_ports',
+        '_get_iface_id',
+        '_get_explicit_tx_steering',
+        '_get_tx_steering',
+    }
     methods = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == 'OvnNetworkPlugin':
@@ -155,6 +161,7 @@ def _load_ovn_plugin_methods(ovn_mod):
     scope = dict(
         ovn=SimpleNamespace(
             VsCtl=lambda: vsctl,
+            TX_STEERING_HASH=ovn_mod.TX_STEERING_HASH,
             normalizeInterfaceId=ovn_mod.normalizeInterfaceId,
             normalizeTxSteering=ovn_mod.normalizeTxSteering,
         ),
@@ -205,11 +212,26 @@ def test_ovn_plugin_add_and_sync_ports_propagate_tx_steering(isolated_ovn):
         'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='thread'
     )
 
+    # Gray upgrade / omitted txSteeringMap: do not overwrite existing port, still default new port to hash
+    vsctl.reset_mock()
+    vsctl.getVnicsByVmUuid.return_value = ['vnic1.0']
+    legacy_sync_payload = json.dumps({
+        'vmUuid': 'vm-1',
+        'nicMap': {'vnic1.0': 'nic-uuid-1', 'vnic1.1': 'nic-uuid-2'},
+        'ifaceIdMap': {},
+    })
+    plugin.ovn_sync_ports({'body': legacy_sync_payload})
+    vsctl.ensureVnicTxSteering.assert_not_called()
+    vsctl.addVnic.assert_called_once_with(
+        'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='hash'
+    )
+
 
 def test_ovs_and_dpdk_controllers_set_tx_steering_on_vhostuser_client():
     legacy_ctl = object.__new__(ovs_utils.OvsDpdkCtl)
     legacy_ctl.addPort = MagicMock()
     legacy_ctl.setIfaces = MagicMock()
+    legacy_ctl.delPort = MagicMock()
     nic = SimpleNamespace(bridgeName='br-int', nicInternalName='vnic2.0')
     legacy_ctl.createDpdkVhostUserClient(nic, '/var/run/openvswitch/vnic2.0')
     legacy_ctl.addPort.assert_called_once_with(
@@ -217,14 +239,37 @@ def test_ovs_and_dpdk_controllers_set_tx_steering_on_vhostuser_client():
         'vhost-server-path=/var/run/openvswitch/vnic2.0'
     )
     legacy_ctl.setIfaces.assert_called_once_with('vnic2.0', 'other_config:tx-steering=hash')
+    legacy_ctl.delPort.assert_not_called()
 
     modern_ctl = object.__new__(ModernOvsDpdkCtl)
     modern_ctl.add_port = MagicMock()
     modern_ctl.set_interface = MagicMock()
+    modern_ctl.del_port = MagicMock()
     modern_nic = SimpleNamespace(bridge_name='br-int', nic_internal_name='vnic3.0', tx_steering='thread')
     modern_ctl.create_dpdk_vhostuser_client(modern_nic, '/var/run/openvswitch/vnic3.0')
     modern_ctl.set_interface.assert_called_once_with('vnic3.0', 'other_config:tx-steering=thread')
+    modern_ctl.del_port.assert_not_called()
 
     bad_nic = SimpleNamespace(bridge_name='br-int', nic_internal_name='vnic3.0', tx_steering='bad')
     with pytest.raises(OvsError):
         modern_ctl.create_dpdk_vhostuser_client(bad_nic, '/var/run/openvswitch/vnic3.0')
+
+
+def test_ovs_and_dpdk_controllers_rollback_port_when_tx_steering_write_fails():
+    legacy_ctl = object.__new__(ovs_utils.OvsDpdkCtl)
+    legacy_ctl.addPort = MagicMock()
+    legacy_ctl.setIfaces = MagicMock(side_effect=ovs_utils.OvsError('set failed'))
+    legacy_ctl.delPort = MagicMock()
+    nic = SimpleNamespace(bridgeName='br-int', nicInternalName='vnic4.0')
+    with pytest.raises(ovs_utils.OvsError, match='set failed'):
+        legacy_ctl.createDpdkVhostUserClient(nic, '/var/run/openvswitch/vnic4.0')
+    legacy_ctl.delPort.assert_called_once_with('br-int', 'vnic4.0')
+
+    modern_ctl = object.__new__(ModernOvsDpdkCtl)
+    modern_ctl.add_port = MagicMock()
+    modern_ctl.set_interface = MagicMock(side_effect=OvsError('set_interface failed'))
+    modern_ctl.del_port = MagicMock()
+    modern_nic = SimpleNamespace(bridge_name='br-int', nic_internal_name='vnic5.0', tx_steering='hash')
+    with pytest.raises(OvsError, match='set_interface failed'):
+        modern_ctl.create_dpdk_vhostuser_client(modern_nic, '/var/run/openvswitch/vnic5.0')
+    modern_ctl.del_port.assert_called_once_with('br-int', 'vnic5.0')

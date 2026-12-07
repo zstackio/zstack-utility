@@ -60,11 +60,18 @@ def test_zcf_7368_kernel_vnic_single_queue_without_custom_ring_omits_driver_elem
     assert xml.find('driver') is None
 
 
-def test_zcf_7368_kernel_vnic_single_queue_with_custom_ring_emits_explicit_ring_depth():
+def test_zcf_7368_kernel_vnic_single_queue_with_custom_ring_preserves_legacy_behavior():
     device = _nic('VNIC', queue_num=1, rx_size='512', tx_size='512')
+    xml = vm_plugin.Vm._build_interface_xml(device, action='Update')
+    assert xml.find('driver') is None
+
+
+def test_zcf_7368_kernel_vnic_multiqueue_preserves_vhost_driver_and_custom_ring():
+    device = _nic('VNIC', queue_num=4, rx_size='512', tx_size='2048')
     xml = vm_plugin.Vm._build_interface_xml(device, action='Update')
     driver = xml.find('driver')
     assert driver is not None
-    assert driver.get('queues') is None
+    assert driver.get('name') == 'vhost'
+    assert driver.get('queues') == '4'
     assert driver.get('rx_queue_size') == '512'
-    assert driver.get('tx_queue_size') == '512'
+    assert driver.get('tx_queue_size') == '2048'

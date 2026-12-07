@@ -2261,7 +2261,16 @@ class OvsDpdkCtl(OvsBaseCtl):
             raise OvsError("Invalid tx-steering mode:{}".format(txSteering))
         self.addPort(bridgeName, nicInternalName, "dpdkvhostuserclient",
                      "vhost-server-path={}".format(sockPath))
-        self.setIfaces(nicInternalName, "other_config:tx-steering={}".format(txSteering))
+        try:
+            self.setIfaces(nicInternalName, "other_config:tx-steering={}".format(txSteering))
+        except Exception:
+            try:
+                self.delPort(bridgeName, nicInternalName)
+            except Exception as delErr:
+                logger.warning(
+                    "Failed to rollback port {} on bridge {}: {}".format(
+                        nicInternalName, bridgeName, delErr))
+            raise
 
     def _cleanSocket(self, sockPath):
         try:

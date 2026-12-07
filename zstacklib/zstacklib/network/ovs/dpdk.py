@@ -484,7 +484,16 @@ class OvsDpdkCtl(OvsBaseCtl):
             raise OvsError(f'Invalid tx-steering mode: {tx_steering}')
         self.add_port(bridge_name, nic_internal_name, 'dpdkvhostuserclient',
                       f'vhost-server-path={sock_path}')
-        self.set_interface(nic_internal_name, f'other_config:tx-steering={tx_steering}')
+        try:
+            self.set_interface(nic_internal_name, f'other_config:tx-steering={tx_steering}')
+        except OvsError:
+            try:
+                self.del_port(bridge_name, nic_internal_name)
+            except Exception as del_err:
+                logger.warning(
+                    f'Failed to rollback port {nic_internal_name} on bridge {bridge_name}: {del_err}'
+                )
+            raise
 
     def _do_create_backend(self, vm_uuid: str, nic, sock_path: str) -> None:
         """Create NIC backend based on type."""
