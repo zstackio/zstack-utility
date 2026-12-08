@@ -7,6 +7,8 @@ import re
 from zstacklib.utils import bash, log
 
 logger = log.get_logger(__name__)
+NVRAM_DIR = '/var/lib/libvirt/qemu/nvram'
+
 
 # /var/lib/libvirt/qemu/nvram/{vm_uuid} is a folder for NvRam type volume
 def build_nvram_mount_folder_path(vm_uuid):

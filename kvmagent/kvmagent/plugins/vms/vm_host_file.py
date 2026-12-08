@@ -33,12 +33,14 @@ class VmHostFileOperation(object):
 
 class VmHostFileTO(object):
     def __init__(self):
+        self.vmUuid = None
         self.path = ''
         self.type = ''
         self.fileFormat = ''
         self.operation = ''
         self.contentBase64 = ''
         self.error = None  # type: str
+
 
 class VmHostFileBackupJob(object):
     def __init__(self):
@@ -65,51 +67,61 @@ def is_allowed_paths(path):
 
     return False
 
-def read_vm_host_file_base64(to):
-    # type: (VmHostFileTO) -> None
-    if not is_allowed_paths(to.path):
-        to.error = "%s is not in allowed path" % to.path
+
+def read_vm_host_file_base64(to, path=None):
+    # type: (VmHostFileTO, str) -> None
+    path = to.path if path is None else path
+    if not is_allowed_paths(path):
+        to.error = "%s is not in allowed path" % path
         return
-    if not os.path.isfile(to.path):
-        to.error = "Path %s does not exist" % to.path
+    if not os.path.isfile(path):
+        to.error = "Path %s does not exist" % path
         return
 
     try:
-        file_size = os.path.getsize(to.path)
+        file_size = os.path.getsize(path)
         if file_size > ALLOWED_FILE_MAX_SIZE_BYTES:
-            to.error = "File %s size %d exceeds limit %d" % (to.path, file_size, ALLOWED_FILE_MAX_SIZE_BYTES)
+            to.error = "File %s size %d exceeds limit %d" % (
+                path, file_size, ALLOWED_FILE_MAX_SIZE_BYTES
+            )
             return
     except (OSError, IOError) as e:
         to.error = "Failed to get file size: %s" % str(e)
         return
 
     try:
-        with open(to.path, 'rb') as f:
+        with open(path, 'rb') as f:
             content = f.read()
     except (OSError, IOError) as e:
-        to.error = 'failed to read vm host file on %s: %s' % (to.path, str(e))
+        to.error = 'failed to read vm host file on %s: %s' % (path, str(e))
         return
 
     to.fileFormat = 'Raw'
     to.contentBase64 = base64.b64encode(content)
 
-def read_vm_host_file_targz(to):
-    # type: (VmHostFileTO) -> None
-    if not is_allowed_paths(to.path):
-        to.error = "%s is not in allowed path" % to.path
+
+def read_vm_host_file_targz(to, path=None):
+    # type: (VmHostFileTO, str) -> None
+    path = to.path if path is None else path
+    if not is_allowed_paths(path):
+        to.error = "%s is not in allowed path" % path
         return
-    if not os.path.exists(to.path):
-        to.error = "Path %s does not exist" % to.path
+    if not os.path.exists(path):
+        to.error = "Path %s does not exist" % path
         return
 
     tmp_dir = tempfile.mkdtemp(prefix="host_file_read_tgz_")
     tmp_tar_path = os.path.join(tmp_dir, "archive.tar.gz")
 
     try:
-        base_path = to.path.rstrip("/")
+        base_path = path.rstrip("/")
         base_dir = os.path.dirname(base_path)
         target_name = os.path.basename(base_path)
-        cmd = "tar -czf %s -C %s %s" % (pipes.quote(tmp_tar_path), pipes.quote(base_dir), pipes.quote(target_name))
+        cmd = "tar -czf %s -C %s %s" % (
+            pipes.quote(tmp_tar_path),
+            pipes.quote(base_dir),
+            pipes.quote(target_name),
+        )
         r, _, e = bash.bash_roe(cmd)
         if r != 0:
             to.error = "Failed to tar file: %s, stderr: %s" % (cmd, e)
@@ -121,7 +133,9 @@ def read_vm_host_file_targz(to):
 
         file_size = os.path.getsize(tmp_tar_path)
         if file_size > ALLOWED_FILE_MAX_SIZE_BYTES:
-            to.error = "Tar File size %d exceeds limit %d" % (file_size, ALLOWED_FILE_MAX_SIZE_BYTES)
+            to.error = "Tar File size %d exceeds limit %d" % (
+                file_size, ALLOWED_FILE_MAX_SIZE_BYTES
+            )
             return
 
         with open(tmp_tar_path, 'rb') as f:
@@ -130,10 +144,13 @@ def read_vm_host_file_targz(to):
         to.fileFormat = 'TarballGzip'
         to.contentBase64 = base64.b64encode(content)
     except Exception as ex:
-        to.error = "Internal error during read_vm_host_file_targz: %s" % str(ex)
+        to.error = (
+            "Internal error during read_vm_host_file_targz: %s" % str(ex)
+        )
     finally:
         if os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir)
+
 
 def _resolve_operation(to):
     # type: (VmHostFileTO) -> str
@@ -167,28 +184,50 @@ def write_vm_host_file(to, new_paths=None):
             path = os.path.normpath(to.path)
             if not os.path.lexists(path):
                 new_paths.append(path)
-        _write_vm_host_file(to)
+        _write_vm_host_file(to, to.path)
     else:
         raise ValueError("Unsupported operation: %s" % operation)
 
 
-def _write_vm_host_file(to):
-    # type: (VmHostFileTO) -> None
+def write_vm_host_file_atomically(to, path, validate, new_paths=None):
+    """Validate the decoded file before replacing the destination."""
+    if not is_allowed_paths(path):
+        raise ValueError('invalid host file path: %s' % path)
+
+    _prepare_vm_host_file(path)
+    stage = tempfile.mkdtemp(dir=os.path.dirname(path))
+    try:
+        staged_path = os.path.join(stage, os.path.basename(path))
+        _write_vm_host_file(to, staged_path)
+        validate(staged_path)
+        is_new = not os.path.lexists(path)
+        os.rename(staged_path, path)
+        if new_paths is not None and is_new:
+            new_paths.append(path)
+    finally:
+        shutil.rmtree(stage)
+
+
+def _write_vm_host_file(to, path):
+    # type: (VmHostFileTO, str) -> None
     if not to.contentBase64:
-        raise ValueError("contentBase64 is required for fileFormat: %s" % to.fileFormat)
+        raise ValueError(
+            "contentBase64 is required for fileFormat: %s" % to.fileFormat
+        )
     try:
         # raw_data is str in python 2.7
-        raw_data = base64.b64decode(to.contentBase64) # type: str
+        raw_data = base64.b64decode(to.contentBase64)  # type: str
     except Exception as e:
         raise ValueError("Failed to decode base64 content: %s" % str(e))
 
     file_format = to.fileFormat or VmHostFileContentFormat.RAW
     if file_format == VmHostFileContentFormat.RAW:
-        _write_vm_host_file_with_raw_format(to.path, raw_data)
+        _write_vm_host_file_with_raw_format(path, raw_data)
     elif file_format == VmHostFileContentFormat.TARBALL_GZIP:
-        _write_vm_host_file_with_targz_format(to.path, raw_data)
+        _write_vm_host_file_with_targz_format(path, raw_data)
     else:
         raise ValueError("Unsupported fileFormat: %s" % to.fileFormat)
+
 
 def _write_vm_host_file_with_raw_format(path, raw_data):
     # type: (str, str) -> None
