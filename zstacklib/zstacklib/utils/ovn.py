@@ -38,6 +38,19 @@ LACP_MODE_PASSIVE = "passive"
 
 SAFE_IFACE_ID = re.compile(r'^[A-Za-z0-9_.:-]+$')
 
+TX_STEERING_HASH = "hash"
+TX_STEERING_THREAD = "thread"
+VALID_TX_STEERING_MODES = (TX_STEERING_HASH, TX_STEERING_THREAD)
+
+
+def normalizeTxSteering(txSteering):
+    if txSteering is None or str(txSteering).strip() == "":
+        return TX_STEERING_HASH
+    mode = str(txSteering).strip().lower()
+    if mode not in VALID_TX_STEERING_MODES:
+        raise ValueError("invalid tx-steering mode: %s" % txSteering)
+    return mode
+
 
 def getInterfaceId(nicName, nicUuid, ifaceId=None):
     if ifaceId is not None and str(ifaceId).strip() != "":
@@ -344,34 +357,58 @@ class VsCtl(object):
 
     @bash.in_bash
     def addVnic(self, nicName, nicUuid, vmUuid, reinstall=False, brName="br-int", nicType="dpdkvhostuserclient",
-                ifaceId=None):
+                ifaceId=None, txSteering=TX_STEERING_HASH):
         try:
             if vmUuid is not None and vmUuid.strip() != "":
                 vmUuid = vmUuid.replace('-', '')
             srcPath = OVS_DPDK_SRC_PATH + nicName
             interfaceId = getInterfaceId(nicName, nicUuid, ifaceId)
             safeInterfaceId = shlex.quote(str(interfaceId))
+            txSteeringClause = ""
+            if nicType == "dpdkvhostuserclient":
+                mode = normalizeTxSteering(txSteering)
+                txSteeringClause = " -- set Interface {nicName} other_config:tx-steering={txSteering}".format(
+                    nicName=nicName, txSteering=mode)
             if reinstall:
                 cmd = '{cmd} del-port {brName} {nicName}; ' \
                       '{cmd} add-port {brName} {nicName} ' \
                       '-- set Interface {nicName} type={nicType} options:vhost-server-path={srcPath} ' \
                       '-- set interface {nicName} external-ids:iface-id={interfaceId} ' \
-                      '-- set interface {nicName} external-ids:vm-uuid={vmUuid}'.format(
+                      '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{txSteeringClause}'.format(
                     cmd=CtlBin, brName=brName, nicName=nicName, nicType=nicType, srcPath=srcPath,
-                    vmUuid=vmUuid, interfaceId=safeInterfaceId)
+                    vmUuid=vmUuid, interfaceId=safeInterfaceId, txSteeringClause=txSteeringClause)
             else:
                 cmd = CtlBin + '--may-exist add-port {brName} {nicName} ' \
                                '-- set Interface {nicName} type={nicType} options:vhost-server-path={srcPath} ' \
                                '-- set interface {nicName} external-ids:iface-id={interfaceId} ' \
-                               '-- set interface {nicName} external-ids:vm-uuid={vmUuid}'.format(
+                               '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{txSteeringClause}'.format(
                     brName=brName, nicName=nicName, nicType=nicType, srcPath=srcPath,
-                    vmUuid=vmUuid, interfaceId=safeInterfaceId)
+                    vmUuid=vmUuid, interfaceId=safeInterfaceId, txSteeringClause=txSteeringClause)
             bash.bash_r(cmd)
         except ValueError:
             raise
         except Exception as err:
             logger.error(
                 "Add port {} for bridge {} failed. {}".format(nicName, brName, err))
+
+    @bash.in_bash
+    def ensureVnicTxSteering(self, nicName, txSteering=TX_STEERING_HASH):
+        mode = normalizeTxSteering(txSteering)
+        try:
+            r, ifaceType, _ = bash.bash_roe(
+                CtlBin + "--if-exists get Interface {nicName} type".format(nicName=nicName))
+            if r != 0 or ifaceType.strip().strip('"') != "dpdkvhostuserclient":
+                return
+            r, currentMode, _ = bash.bash_roe(
+                CtlBin + "--if-exists get Interface {nicName} other_config:tx-steering".format(nicName=nicName))
+            if r == 0 and currentMode.strip().strip('"') == mode:
+                return
+            bash.bash_r(
+                CtlBin + "set Interface {nicName} other_config:tx-steering={txSteering}".format(
+                    nicName=nicName, txSteering=mode))
+        except Exception as err:
+            logger.error(
+                "Ensure tx-steering={} for port {} failed. {}".format(mode, nicName, err))
 
     @bash.in_bash
     def delVnic(self, nicName, brName="br-int"):
