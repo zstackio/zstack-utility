@@ -1,6 +1,7 @@
 import json
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -74,6 +75,33 @@ def test_zstac_86770_ha_vip_is_allowed_before_mysql_reject():
         in calls
     )
     assert "iptables -A INPUT -p tcp --dport 3306 -j REJECT" not in calls
+
+
+def test_zstac_92478_reads_db_vip_when_zsha2_is_outside_path(tmp_path):
+    path_bin = tmp_path / "bin"
+    path_bin.mkdir()
+    (path_bin / "python3").symlink_to(sys.executable)
+    zsha2 = tmp_path / "zsha2"
+    zsha2.write_text(
+        "#!/bin/bash\n"
+        '[ "$1" = show-config ] || exit 1\n'
+        "printf '%s\\n' '{\"dbvip\": \"192.0.2.10\"}'\n",
+        encoding="utf-8",
+    )
+    zsha2.chmod(0o755)
+    lookup = _shell_function("get_zsha2_db_vip").replace(
+        "/usr/local/bin/zsha2", shlex.quote(str(zsha2))
+    )
+
+    result = subprocess.run(
+        ["/bin/bash", "-c", lookup + "\nget_zsha2_db_vip"],
+        env={"PATH": str(path_bin)},
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.stdout.strip() == "192.0.2.10"
+    assert result.returncode == 0
 
 
 def test_zstac_86770_existing_ha_vip_rule_is_not_duplicated():
