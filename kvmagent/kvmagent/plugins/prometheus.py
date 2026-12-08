@@ -1754,15 +1754,32 @@ def _read_machine_slice_swap():
         swap_current = read_swap_current()
         if min(anon, swap_current, swap_cached) < 0 or swap_cached > swap_current:
             return None
+        # Running VMs move these counters between any two reads. The larger footprint bounds
+        # the QEMU difference from below: a change while reading never shows up as sharing.
         return {
             'anon': anon,
             'swap_current': swap_current,
             'swapcached': swap_cached,
-            'footprint_consistent': (anon_before == anon and
-                                     swapcached_before == swap_cached and
-                                     swap_current_before == swap_current),
+            'footprint_max': max(anon_before + swap_current_before - swapcached_before,
+                                 anon + swap_current - swap_cached),
+            # A page entering or leaving swap cache between two counter reads is not on disk.
+            'disk_swap_min': (min(swap_current_before, swap_current) -
+                              max(swapcached_before, swap_cached)),
         }
     except (IOError, OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _active_swap_devices():
+    """Return the names of the active swap devices, or None when /proc/swaps cannot be read."""
+    try:
+        lines = str(linux.read_file('/proc/swaps') or '').splitlines()
+        if not lines:
+            return None
+        entries = [line.split() for line in lines[1:]]
+        return set(os.path.basename(entry[0]) for entry in entries
+                   if len(entry) > 1 and entry[1] == 'partition' and entry[0].startswith('/dev/'))
+    except (IOError, OSError, TypeError):
         return None
 
 
@@ -2342,18 +2359,17 @@ def collect_memory_optimization_statistics(vm_accounting_report=None,
             vm_memory_footprint = qemu_snapshot
     if machine_slice_memory is None:
         machine_slice_memory = _read_machine_slice_swap()
-    # Whether the slice's own counters were read as one sample; the QEMU check below is separate.
-    slice_consistent = (isinstance(machine_slice_memory, dict) and
-                        machine_slice_memory.get('footprint_consistent', True))
     qemu_stable = True
     if qemu_processes_before is not None:
-        # Read the QEMU footprint again: memory freed between the two reads is not shared memory.
+        # Read the QEMU footprint again around the slice: the smaller read counts, so memory
+        # freed meanwhile is not shared memory. Another set of VMs leaves no comparable footprint.
         qemu_after = _read_qemu_anon_and_swap()
-        if qemu_after != (vm_memory_footprint, qemu_processes_before):
+        if (isinstance(qemu_after, tuple) and len(qemu_after) == 2 and
+                qemu_after[1] == qemu_processes_before and isinstance(qemu_after[0], int)):
+            vm_memory_footprint = min(vm_memory_footprint, qemu_after[0])
+        else:
             qemu_stable = False
-            if isinstance(machine_slice_memory, dict):
-                machine_slice_memory = dict(machine_slice_memory)
-                machine_slice_memory['footprint_consistent'] = False
+            vm_memory_footprint = None
     if managed_swap_disk_active is None:
         managed_swap_disk_active_after = _managed_swap_disk_active()
     else:
@@ -2364,12 +2380,11 @@ def collect_memory_optimization_statistics(vm_accounting_report=None,
     ksm_observed_extra = None
     if (isinstance(vm_memory_footprint, int) and not isinstance(vm_memory_footprint, bool) and
             isinstance(machine_slice_memory, dict) and
-            not machine_slice_memory.get('machine_slice_absent') and
-            machine_slice_memory.get('footprint_consistent', True)):
+            not machine_slice_memory.get('machine_slice_absent')):
         try:
-            host_footprint = (machine_slice_memory['anon'] +
-                              machine_slice_memory['swap_current'] -
-                              machine_slice_memory['swapcached'])
+            host_footprint = machine_slice_memory.get('footprint_max', (
+                machine_slice_memory['anon'] + machine_slice_memory['swap_current'] -
+                machine_slice_memory['swapcached']))
             candidate = vm_memory_footprint - host_footprint
             if candidate >= 0 and candidate % (PAGE_SIZE or 4096) == 0:
                 ksm_observed_extra = candidate
@@ -2394,12 +2409,13 @@ def collect_memory_optimization_statistics(vm_accounting_report=None,
         disk_swap_saved = 0
         disk_swap_quality = 'disabled'
     elif (managed_swap_disk_active is True and isinstance(machine_slice_memory, dict) and
-            not slice_absent and slice_consistent and qemu_stable and
+            not slice_absent and qemu_stable and
             isinstance(vm_memory_footprint, int) and not isinstance(vm_memory_footprint, bool)):
         # The QEMU footprint is read only when every running VM is in machine.slice: only then
         # is the slice's swap the VMs' swap.
         try:
-            disk_swap_saved = machine_slice_memory['swap_current'] - machine_slice_memory['swapcached']
+            disk_swap_saved = machine_slice_memory.get('disk_swap_min', (
+                machine_slice_memory['swap_current'] - machine_slice_memory['swapcached']))
             if disk_swap_saved >= 0 and disk_swap_saved % (PAGE_SIZE or 4096) == 0:
                 disk_swap_quality = 'observed'
             else:
@@ -2414,6 +2430,10 @@ def collect_memory_optimization_statistics(vm_accounting_report=None,
     try:
         zram_devices = sorted(name for name in os.listdir('/sys/block')
                                if re.match(r'^zram[0-9]+$', name))
+        active_swaps = _active_swap_devices()
+        if active_swaps is not None:
+            # A device left over after switching backends is not ZRAM's pool.
+            zram_devices = [name for name in zram_devices if name in active_swaps]
         inventory_known = True
     except (IOError, OSError):
         pass

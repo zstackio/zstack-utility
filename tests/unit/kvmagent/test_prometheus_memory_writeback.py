@@ -112,6 +112,7 @@ def collect():
     nodes = [node for node in tree.body
              if isinstance(node, ast.FunctionDef) and node.name == 'collect_memory_optimization_statistics']
     reads, accounted, absent, swap_states, swap_checks = [], [], set(), [], []
+    swaps = {'active': {'zram0'}}
     state = {'quality': 'partial_vm_attribution', 'counters': {}, 'unread': set(),
              'epoch': 'epoch-a', 'change_epoch_during_quality': False}
     qemu_snapshots = {'reads': [], 'after': None}
@@ -128,6 +129,7 @@ def collect():
                  _read_active_qemu_processes=lambda: qemu_snapshots['after'],
                  _read_memory_optimization_int=lambda path: None if path in absent or path in state['unread'] else state['counters'].get(path, 0),
                  _memory_optimization_epoch=lambda devices: state['epoch'],
+                 _active_swap_devices=lambda: swaps['active'],
                  _read_zram_saved_bytes=lambda path: reads.pop(0),
                  _accounting_report_quality=report_quality,
                  _managed_swap_disk_active=lambda: swap_checks.append(True) or swap_states.pop(0),
@@ -137,7 +139,9 @@ def collect():
     def run(before, after, quality='partial_vm_attribution', missing=(), unread=(), epoch_changed=False,
             epoch='epoch-a', vm_memory_footprint='default', machine_slice_memory=None,
             managed_swap_disk_active=False, ordinary_pages=0, zero_pages=0,
-            managed_swap_states=None, qemu_snapshot=None, qemu_processes_after=None, qemu_snapshot_after='same'):
+            managed_swap_states=None, qemu_snapshot=None, qemu_processes_after=None, qemu_snapshot_after='same',
+            active_swaps=frozenset({'zram0'})):
+        swaps['active'] = active_swaps
         if vm_memory_footprint == 'default':
             vm_memory_footprint = 0
         if machine_slice_memory is None:
@@ -284,9 +288,38 @@ def test_disk_swap_is_missing_when_a_vm_runs_outside_machine_slice(collect):
     assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
 
 
-def test_disk_swap_is_missing_when_the_slice_counters_changed_while_read(collect):
+def test_disk_swap_is_observed_while_running_vms_change_the_slice_counters(collect):
+    # A running VM moves the counters between any two reads; the last read still stands on its own.
+    value = collect(0, 0, machine_slice_memory={'anon': 0, 'swap_current': 8 * 4096, 'swapcached': 4096,
+                                                'footprint_max': 9 * 4096},
+                    managed_swap_disk_active=True)
+    assert value('host_disk_swap_saved_bytes') == 7 * 4096
+    assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='observed') == 1
+
+
+def test_disk_swap_counts_only_what_both_slice_reads_show_on_disk(collect):
     value = collect(0, 0, machine_slice_memory={'anon': 0, 'swap_current': 8 * 4096, 'swapcached': 0,
-                                                'footprint_consistent': False},
+                                                'footprint_max': 8 * 4096, 'disk_swap_min': 0},
+                    managed_swap_disk_active=True)
+    assert value('host_disk_swap_saved_bytes') == 0
+    assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='observed') == 1
+
+
+def test_disk_swap_is_observed_while_qemu_memory_changes_between_its_reads(collect):
+    running = frozenset({('vm-a', 123, 456)})
+    value = collect(0, 0, vm_memory_footprint=None,
+                    qemu_snapshot=(10 * 4096, running), qemu_snapshot_after=(9 * 4096, running),
+                    machine_slice_memory={'anon': 2 * 4096, 'swap_current': 6 * 4096, 'swapcached': 0},
+                    managed_swap_disk_active=True)
+    assert value('host_disk_swap_saved_bytes') == 6 * 4096
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') is not None
+
+
+def test_disk_swap_is_missing_when_the_running_vms_changed_while_read(collect):
+    value = collect(0, 0, vm_memory_footprint=None,
+                    qemu_snapshot=(4096, frozenset({('vm-a', 123, 456)})),
+                    qemu_snapshot_after=(4096, frozenset()),
+                    machine_slice_memory={'anon': 0, 'swap_current': 4096, 'swapcached': 0},
                     managed_swap_disk_active=True)
     assert value('host_disk_swap_saved_bytes') is None
     assert value('host_memory_optimization_metric_quality', metric='disk_swap', quality='missing') == 0
@@ -315,11 +348,13 @@ def test_cgroup_v1_without_machine_slice_is_distinguished_from_v2():
     assert scope['_read_machine_slice_swap']() == {'cgroup_v1': True}
 
 
-@pytest.mark.parametrize('values,consistent,final_swap', [
-    (['anon 4096\nswapcached 0\n', '8192\n', 'anon 4096\nswapcached 0\n', '8192\n'], True, 8192),
-    (['anon 8192\nswapcached 0\n', '8192\n', 'anon 4096\nswapcached 0\n', '4096\n'], False, 4096),
+@pytest.mark.parametrize('values,footprint_max,final_swap,disk_swap_min', [
+    (['anon 4096\nswapcached 0\n', '8192\n', 'anon 4096\nswapcached 0\n', '8192\n'], 12288, 8192, 8192),
+    (['anon 8192\nswapcached 0\n', '8192\n', 'anon 4096\nswapcached 0\n', '4096\n'], 16384, 4096, 4096),
+    # A page entering swap cache after swapcached was read is not on disk.
+    (['anon 4096\nswapcached 0\n', '0\n', 'anon 4096\nswapcached 0\n', '8192\n'], 12288, 8192, 0),
 ])
-def test_machine_slice_footprint_requires_stable_counter_bracket(values, consistent, final_swap):
+def test_machine_slice_footprint_keeps_the_larger_of_two_reads(values, footprint_max, final_swap, disk_swap_min):
     import io
 
     path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
@@ -331,18 +366,47 @@ def test_machine_slice_footprint_requires_stable_counter_bracket(values, consist
              'open': lambda path, mode: io.StringIO(next(reads))}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(path), 'exec'), scope)
     result = scope['_read_machine_slice_swap']()
-    assert result['footprint_consistent'] is consistent
+    assert result['footprint_max'] == footprint_max
     assert result['anon'] == 4096 and result['swap_current'] == final_swap
+    assert result['disk_swap_min'] == disk_swap_min
 
 
-def test_inconsistent_machine_slice_counters_withhold_only_the_qemu_delta(collect):
+def test_only_an_active_swap_block_device_is_an_active_device():
+    path = Path(__file__).resolve().parents[3] / 'kvmagent/kvmagent/plugins/prometheus.py'
+    tree = ast.parse(path.read_text())
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and
+                node.name == '_active_swap_devices')
+    swaps = ('Filename\tType\tSize\tUsed\tPriority\n'
+             '/var/swap/zram0\tfile\t1024\t0\t-2\n'
+             '/dev/zram1\tpartition\t1024\t0\t100\n')
+    scope = {'os': __import__('os'), 'linux': SimpleNamespace(read_file=lambda path: swaps)}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(path), 'exec'), scope)
+    assert scope['_active_swap_devices']() == {'zram1'}
+
+
+def test_changing_slice_counters_count_sharing_against_their_larger_read(collect):
+    # The larger of the two slice reads: a change while reading never shows up as sharing.
     value = collect(0, 0, ordinary_pages=1, zero_pages=0,
-                    vm_memory_footprint=4 * 4096,
+                    vm_memory_footprint=6 * 4096,
                     machine_slice_memory={'anon': 2 * 4096,
                                           'swap_current': 0,
                                           'swapcached': 0,
-                                          'footprint_consistent': False})
-    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 4096
+                                          'footprint_max': 3 * 4096})
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 3 * 4096
+
+
+def test_shared_pages_in_one_swap_slot_stay_counted_while_vms_run(collect):
+    # Native KSM counters miss sharing kept in one swap slot; QEMU footprints move between reads.
+    running = frozenset({('vm-a', 1, 2), ('vm-b', 3, 4)})
+    value = collect(0, 0, ordinary_pages=70, zero_pages=0,
+                    vm_memory_footprint=None,
+                    qemu_snapshot=(500 * 4096, running), qemu_snapshot_after=(498 * 4096, running),
+                    machine_slice_memory={'anon': 100 * 4096, 'swap_current': 160 * 4096,
+                                          'swapcached': 10 * 4096, 'footprint_max': 251 * 4096},
+                    managed_swap_disk_active=True)
+    # min(500, 498) - 251 = 247 pages, more than the 70 native ones.
+    assert value('host_memory_saved_estimate_bytes', mechanism='ksm_total') == 247 * 4096
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') == (247 + 150) * 4096
 
 
 def test_qemu_set_change_withholds_only_the_qemu_delta(collect):
@@ -360,7 +424,8 @@ def test_qemu_set_change_withholds_only_the_qemu_delta(collect):
 
 def test_qemu_memory_freed_while_the_slice_is_read_is_not_counted_as_sharing(collect):
     before = frozenset({('vm-a', 123, 456)})
-    value = collect(0, 0, ordinary_pages=1, zero_pages=0,
+    # min(4, 3) - 2 = 1 page, not the 2 the first QEMU read would give.
+    value = collect(0, 0, ordinary_pages=0, zero_pages=0,
                     vm_memory_footprint=None,
                     qemu_snapshot=(4 * 4096, before),
                     qemu_snapshot_after=(3 * 4096, before),
@@ -652,3 +717,10 @@ def test_hot_memory_spec_ignores_balloon_target_and_hotplug_ceiling(monkeypatch,
     assert scope['_hot_memory_vm_specs']() == {uuid.replace('-', ''):
         {'memory_bytes': 32 * 1024**3, 'start_time': 42}}
     assert closed == [True]
+
+
+def test_a_zram_device_no_longer_used_as_swap_is_not_a_saving(collect):
+    # After switching to disk swap, a leftover zram0 holds a few metadata pages: not ZRAM's saving.
+    value = collect(-8192, -8192, active_swaps=frozenset({'nvme0n1'}))
+    assert value('host_memory_saved_estimate_bytes', mechanism='zram') == 0
+    assert value('host_memory_optimization_metric_quality', metric='zram', quality='disabled') is not None
