@@ -1571,6 +1571,41 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             return {'pid': int(pid), 'startTime': start_time, 'domainId': domain_id,
                     'liveNoSharePages': xml.find('memoryBacking/nosharepages') is not None, 'backends': backends}
 
+    def keep_vm_ksm_on_new_memory(self, vm_uuid, attach):
+        """Attach memory with attach(); give the new backends the page sharing of the VM's other backends.
+
+        A runtime change (set-ksm) sets the backends that exist then; QEMU gives a later one the machine
+        default. Failing to align it does not undo the memory the guest already got: it is logged.
+        """
+        try:
+            before = self._vm_ksm_backend(vm_uuid)
+        except Exception as exc:
+            logger.debug('VM[%s] page sharing of new memory is left to QEMU: %s' % (vm_uuid, exc))
+            before = None
+        attach()
+        merges = set(item['merge'] for item in before['backends']) if before else set()
+        if len(merges) != 1:
+            return
+        enabled = merges.pop()
+        from zstacklib.utils import qmp
+        try:
+            with self._host_lock(min(15, self.communication_seconds)):
+                after = self._vm_ksm_backend(vm_uuid)
+                if any(after[key] != before[key] for key in ('pid', 'startTime', 'domainId')):
+                    raise Rejected('INSTANCE_GENERATION_CONFLICT')
+                known = set(item['path'] for item in before['backends'])
+                for item in after['backends']:
+                    if item['path'] in known or item['merge'] is enabled:
+                        continue
+                    qmp.execute_qmp_command(vm_uuid, 'qom-set', path=item['path'], property='merge', value=enabled,
+                                            command_timeout=self.KSM_QMP_SECONDS)
+                    if qmp.execute_qmp_command(vm_uuid, 'qom-get', path=item['path'], property='merge',
+                                               command_timeout=self.KSM_QMP_SECONDS) is not enabled:
+                        raise Rejected('KSM_RUNTIME_READBACK_MISMATCH')
+        except Exception as exc:
+            logger.error('VM[%s] new memory may not follow its page sharing setting (merge=%s): %s'
+                         % (vm_uuid, enabled, exc))
+
     @staticmethod
     def _mem_available(proc='/proc'):
         with open(os.path.join(proc, 'meminfo')) as stream:
@@ -1994,9 +2029,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             elif action in ('prepare', 'disable'):
                 with self._host_lock(self._lock_wait(command)):
                     if action == 'prepare':
-                        if self._managed_service_installed() and self._service_unit_state() not in ('inactive', 'failed'):
+                        unit = self._service_unit_state() if self._managed_service_installed() else 'inactive'
+                        if unit not in ('inactive', 'failed'):
                             # The ZRAM service runs only for ZRAM; it is drained and stopped first.
-                            raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
+                            # A drain of an empty pool leaves it running without a pool: stop it here.
+                            if unit == 'starting' or self._service_stop_blocker():
+                                raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
+                            self._stop_service_without_pool()
+                            if self._service_unit_state() not in ('inactive', 'failed'):
+                                raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
                         state = disks.prepare(command.get('candidateId'), command.get('overwrite') is True)
                     else:
                         state = disks.disable()
@@ -2282,7 +2323,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         activation_required = release in ('h84r', 'alinux4') and self._managed_service_never_used()
         if activation_required and interfaces.get('cgroupv2') and interfaces.get('memory_reclaim'):
             zram, reason = True, 'SERVICE_INACTIVE'
-        elif not interfaces.get('zram_mm_stat'):
+        elif not interfaces.get('zram_mm_stat') and (service_ready or not self._managed_service_installed()):
+            # A stopped service has not loaded its zram module yet; it qualifies the kernel when it starts.
             reason = 'ABI_INCOMPLETE'
         driver = None
         if release == 'alinux4' and not activation_required:
@@ -2910,16 +2952,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     if unit == 'starting':
                         raise Converging('SERVICE_STARTING')
                     # At boot systemd may start the daemon even on a Host using disk swap.
-                    if unit != 'active' or not self._no_recorded_pool() or not self._zram_device_reset():
-                        raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
-                    status = self._service('status')
-                    pool = status.get('host_zram') or {}
-                    if (pool.get('pool_generation', 'unknown') or
-                            not (pool.get('reason') or '').startswith('NO_QUALIFIED_MANAGED_POOL')):
-                        raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
-                    if (status.get('maintenance_blocks_activation') is not False or
-                            (status.get('lifecycle') or {}).get('migrationHolds') or status.get('pending_operations')):
-                        raise Converging('HOST_OPERATION_IN_PROGRESS')
+                    blocker = 'MEMORY_SERVICE_NOT_STOPPED' if unit != 'active' else self._service_stop_blocker()
+                    if blocker == 'HOST_OPERATION_IN_PROGRESS':
+                        raise Converging(blocker)
+                    if blocker:
+                        raise Rejected(blocker)
                     self._stop_service_without_pool()
                     if self._service_unit_state() not in ('inactive', 'failed'):
                         raise Converging('SERVICE_STOPPING')
@@ -3949,6 +3986,20 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if not ready:
             raise Converging('BACKEND_SERVICE_READBACK_PENDING')
         return False
+
+    def _service_stop_blocker(self):
+        """Why the running service may not be stopped, or None when it holds no pool and runs no operation."""
+        if not self._no_recorded_pool() or not self._zram_device_reset():
+            return 'MEMORY_SERVICE_NOT_STOPPED'
+        status = self._service('status')
+        pool = status.get('host_zram') or {}
+        if (pool.get('pool_generation', 'unknown') or
+                not (pool.get('reason') or '').startswith('NO_QUALIFIED_MANAGED_POOL')):
+            return 'MEMORY_SERVICE_NOT_STOPPED'
+        if (status.get('maintenance_blocks_activation') is not False or
+                (status.get('lifecycle') or {}).get('migrationHolds') or status.get('pending_operations')):
+            return 'HOST_OPERATION_IN_PROGRESS'
+        return None
 
     def _stop_service_without_pool(self):
         """Pause the service and verify it still has no pool before stopping it."""

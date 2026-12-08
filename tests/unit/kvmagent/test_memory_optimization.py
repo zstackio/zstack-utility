@@ -3516,6 +3516,63 @@ def test_a_swap_disk_is_not_prepared_while_the_zram_service_runs(host, monkeypat
     assert result['success'] is False and result['reasonCode'] == 'MEMORY_SERVICE_NOT_STOPPED' and disks.calls == []
 
 
+@pytest.mark.parametrize('pool,recorded,reset,maintenance,expected', [
+    (None, False, True, False, 'Succeeded'),
+    (POOL, False, True, False, 'MEMORY_SERVICE_NOT_STOPPED'),
+    (None, True, True, False, 'MEMORY_SERVICE_NOT_STOPPED'),
+    (None, False, False, False, 'MEMORY_SERVICE_NOT_STOPPED'),
+    (None, False, True, True, 'MEMORY_SERVICE_NOT_STOPPED'),
+])
+def test_a_swap_disk_prepare_stops_a_running_service_that_has_no_pool(host, monkeypatch, pool, recorded, reset,
+                                                                      maintenance, expected):
+    # A drain of an empty pool leaves the service running; prepare stops it as the swap policy does at boot.
+    plugin, service, world = host
+    service.pool, service.maintenance = pool, maintenance
+    world['zram_reset'] = reset
+    monkeypatch.setattr(plugin, '_no_recorded_pool', lambda: not recorded)
+    disks = FakeSwapDisks()
+    monkeypatch.setattr(plugin, '_swap_disk_manager', lambda host_uuid: disks)
+
+    result = swap_disk_request(plugin, action='prepare', candidateId='candidate:x')
+
+    assert result.get('reasonCode', result['status']) == expected, result
+    if expected == 'Succeeded':
+        assert world['unit'] == 'inactive' and service.paused
+        assert disks.calls == [('prepare', 'candidate:x', False)]
+    else:
+        assert world['unit'] == 'active' and not service.paused and disks.calls == []
+
+
+@pytest.mark.parametrize('installed,reason', [
+    (True, 'SERVICE_RECLAIM_CAPABILITY_UNKNOWN'),
+    (False, 'ABI_INCOMPLETE'),
+])
+def test_a_stopped_service_without_its_zram_device_leaves_the_reclaim_verdict_unknown(tmp_path, monkeypatch,
+                                                                                      installed, reason):
+    # On a disk swap Host after a reboot the service is stopped and the zram module is not loaded:
+    # only the service can tell, once started, whether ZRAM works.
+    plugin = MemoryOptimizationPlugin(service_call=FakeService())
+    plugin.configure({'hostUuid': HOST, 'operationDir': str(tmp_path / 'operations')})
+    present = {'/sys/kernel/mm/ksm/run', '/sys/kernel/mm/ksm/pages_to_scan', '/sys/kernel/mm/ksm/sleep_millisecs',
+               '/sys/fs/cgroup/cgroup.controllers', '/sys/fs/cgroup/memory.reclaim',
+               '/proc/pressure/memory', '/proc/pressure/io'}
+    monkeypatch.setattr(module.os.path, 'exists', lambda path: path in present)
+    monkeypatch.setattr(module.os.path, 'isfile', lambda path: True)
+    monkeypatch.setattr(module.os, 'sysconf', lambda name: 4096)
+    monkeypatch.setattr(module.platform, 'machine', lambda: 'x86_64')
+    monkeypatch.setattr(module.platform, 'release', lambda: '5.10.0-h84r')
+    monkeypatch.setattr(plugin, 'host_release_from_os_release', lambda content: 'h84r')
+    monkeypatch.setattr(plugin, '_service_available', lambda: False)
+    monkeypatch.setattr(plugin, '_managed_service_installed', lambda: installed)
+    monkeypatch.setattr(plugin, '_managed_service_never_used', lambda: False)
+    monkeypatch.setattr(plugin, 'installed_reclaim_candidate', lambda release, kernel: None)
+
+    capabilities = plugin.discover_capabilities()
+
+    assert capabilities['zramReasonCode'] == reason, capabilities
+    assert bool(plugin._reclaim_capability_unknown(capabilities)) is installed
+
+
 def test_a_refused_swap_disk_change_reports_its_reason_and_details(host, monkeypatch):
     plugin, _, world = host
     world['unit'] = 'failed'
@@ -4537,6 +4594,36 @@ def test_runtime_ksm_rolls_back_earlier_backend_when_later_update_fails(runtime_
     actions = [payload['action'] for action, payload in calls if action == 'ksm-recovery']
     assert actions == ['prepare-ksm-recovery', 'restore-ksm-recovery']
     assert [args['value'] for action, args in calls if action == 'qom-set'] == [False, True]
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_hot_plugged_memory_takes_the_page_sharing_of_the_vm_memory(runtime_ksm, enabled):
+    # A runtime change sets the backends that exist then; QEMU gives a new one the machine default.
+    plugin, command, merges, calls = runtime_ksm
+    for path in list(merges):
+        merges[path] = enabled
+
+    plugin.keep_vm_ksm_on_new_memory('b' * 32, lambda: merges.__setitem__('/objects/memdimm0', not enabled))
+
+    assert merges['/objects/memdimm0'] is enabled
+    assert [(args['path'], args['value']) for action, args in calls if action == 'qom-set'] == [
+        ('/objects/memdimm0', enabled)]
+
+
+@pytest.mark.parametrize('mixed,replaced', [(True, False), (False, True)])
+def test_hot_plugged_memory_is_left_alone_without_one_setting_or_with_another_instance(runtime_ksm, monkeypatch,
+                                                                                         mixed, replaced):
+    plugin, command, merges, calls = runtime_ksm
+    merges['/objects/guest-node0'] = False
+    merges['/objects/guest-node1'] = mixed
+    backend = plugin._vm_ksm_backend
+    instances = iter([1234, 4321 if replaced else 1234])
+    monkeypatch.setattr(plugin, '_vm_ksm_backend', lambda value: dict(backend(value), pid=next(instances)))
+
+    plugin.keep_vm_ksm_on_new_memory('b' * 32, lambda: merges.__setitem__('/objects/memdimm0', True))
+
+    assert merges['/objects/memdimm0'] is True
+    assert not any(action == 'qom-set' for action, _ in calls)
 
 
 def test_runtime_ksm_same_vm_can_retry_pending_recovery(runtime_ksm, monkeypatch):
