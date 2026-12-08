@@ -54,11 +54,11 @@ class TpmStateHostFile(object):
             result.fileFormat = ''
         return result
 
-    def write_file(self, to):
-        # type: (vm_host_file.VmHostFileTO) -> None
+    def write_file(self, to, new_paths=None):
+        # type: (vm_host_file.VmHostFileTO, list) -> None
         if not check_tpm_state_vm_host_file_path_format(to.path):
             raise Exception('invalid TPM state vm host file path ' + to.path)
-        vm_host_file.write_vm_host_file(to)
+        vm_host_file.write_vm_host_file(to, new_paths)
         if to.operation == vm_host_file.VmHostFileOperation.DELETE:
             _remove_snapshot_backup_folder(to.path)
 
