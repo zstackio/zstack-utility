@@ -3010,7 +3010,7 @@ tag:{{o.tag}},option6:domain-search,{{o.domainList}}
 
     def _batch_update_configurations(self, dhcp_path, dns_path, option_path,
                                      keys, dhcp_conf='', dns_conf='',
-                                     option_conf='', rebuild=False):
+                                     option_conf='', rebuild=False, restart_marker=None):
         with open(dhcp_path, 'r') as fd:
             old_dhcp = fd.read()
         with open(dns_path, 'r') as fd:
@@ -3035,6 +3035,10 @@ tag:{{o.tag}},option6:domain-search,{{o.domainList}}
             final_dhcp = self._merge_config_content(retained_dhcp, dhcp_conf)
             final_dns = self._merge_config_content(retained_dns, dns_conf)
             final_option = self._merge_config_content(retained_option, option_conf)
+
+        # A retry must restart even if a failed attempt already wrote the files.
+        if restart_marker and (old_dhcp != final_dhcp or old_dns != final_dns or old_option != final_option):
+            linux.touch_file(restart_marker)
 
         # Keep DHCP last so its stale addresses remain discoverable after a partial failure.
         changed_files = 0
@@ -3097,13 +3101,18 @@ tag:{{o.tag}},option6:domain-search,{{o.domainList}}
 
             namespace_name = dhcp[0].namespaceName
             conf_file_path, dhcp_path, dns_path, option_path, _ = self._make_conf_path(namespace_name)
+            restart_marker = conf_file_path + '.release-pending'
             stats = self._batch_update_configurations(
                 dhcp_path=dhcp_path,
                 dns_path=dns_path,
                 option_path=option_path,
                 keys=config_keys,
+                restart_marker=restart_marker,
             )
-            self._restart_dnsmasq(namespace_name, conf_file_path)
+            restart_required = stats['changed_files'] > 0 or os.path.exists(restart_marker)
+            self._sync_dnsmasq(namespace_name, conf_file_path, restart_required=restart_required, refresh_required=False)
+            if restart_required:
+                linux.rm_file_force(restart_marker)
             logger.debug(
                 'batch updated dnsmasq configs, operation: release, namespace: %s, '
                 'input count: %s, deduplicated count: %s, removed dhcp: %s, '
