@@ -117,37 +117,57 @@ class NvRamHostFile(object):
         # type: (vm_host_file.VmHostFileTO) -> vm_host_file.VmHostFileTO
         result = vm_host_file.VmHostFileTO()
         result.path = to.path
+        result.vmUuid = to.vmUuid
         result.type = to.type
 
-        if not nvram_common.check_nvram_vm_host_file_path_format(result.path):
-            result.error = 'invalid nvram vm host file path ' + result.path
-            return result
-
-        # Check file size and choose appropriate reading method
-        # If file size > 10KB, use read_vm_host_file_targz, else read_vm_host_file_base64
         try:
-            file_size = os.path.getsize(result.path)
-            nvram_secure_boot.check_firmware_volume(result.path)
+            path = self._resolve_path(to)
+            file_size = os.path.getsize(path)
+            nvram_secure_boot.check_firmware_volume(path)
             if file_size > 10 * 1024:  # 10KB
-                vm_host_file.read_vm_host_file_targz(result)
+                vm_host_file.read_vm_host_file_targz(result, path)
             else:
-                vm_host_file.read_vm_host_file_base64(result)
+                vm_host_file.read_vm_host_file_base64(result, path)
+        except (ValueError, TypeError) as e:
+            result.error = str(e)
         except nvram_secure_boot.InvalidFirmwareVolumeError as e:
-            result.error = 'invalid nvram file %s: %s' % (result.path, e)
+            result.error = 'invalid nvram file %s: %s' % (path, e)
             logger.warning(result.error)
         except OSError as e:
             result.error = 'failed to read nvram file: ' + str(e)
-            logger.warning('failed to read nvram file %s: %s' % (result.path, str(e)))
+            logger.warning(
+                'failed to read nvram file %s: %s' % (to.vmUuid or to.path, e)
+            )
 
         return result
 
     def write_file(self, to, new_paths=None):
         # type: (vm_host_file.VmHostFileTO, list) -> None
-        if not nvram_common.check_nvram_vm_host_file_path_format(to.path):
-            raise Exception('invalid nvram vm host file path ' + to.path)
+        path = self._resolve_path(to)
+        if to.vmUuid is not None:
+            vm_host_file.write_vm_host_file_atomically(
+                to, path, nvram_secure_boot.check_firmware_volume, new_paths
+            )
+            return
         vm_host_file.write_vm_host_file(to, new_paths)
         if to.operation == vm_host_file.VmHostFileOperation.DELETE:
-            self._remove_folder_if_nvram_deleted(to.path)
+            self._remove_folder_if_nvram_deleted(path)
+
+    def _resolve_path(self, to):
+        if to.vmUuid is None:
+            if not nvram_common.check_nvram_vm_host_file_path_format(to.path):
+                raise ValueError(
+                    'invalid nvram vm host file path: %s' % to.path
+                )
+            return to.path
+
+        path = build_nvram_fd_path(to.vmUuid)
+        if (
+            os.path.dirname(path) != nvram_common.NVRAM_DIR
+            or os.path.islink(path)
+        ):
+            raise ValueError('invalid nvram file path ' + path)
+        return path
 
     def _remove_folder_if_nvram_deleted(self, path):
         # type: (str) -> None
@@ -168,10 +188,11 @@ def cleanup_nvram_links_if_needed(install_path):
     extension.nvram_install_path = install_path
     extension.cleanup()
 
+
 # use for libvirt
-def build_nvram_fd_path(vm_uuid, need_register_nvram = False):
+def build_nvram_fd_path(vm_uuid, need_register_nvram=False):
     # type: (str, bool) -> str
-    nvram_fd_path = '/var/lib/libvirt/qemu/nvram/%s.fd' % vm_uuid
+    nvram_fd_path = '%s/%s.fd' % (nvram_common.NVRAM_DIR, vm_uuid)
     if not need_register_nvram:
         return nvram_fd_path
 
