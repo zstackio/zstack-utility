@@ -249,7 +249,6 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         self._swap_direct_type_cache = None
         self._swap_direct_capability_cache = None
         self._swap_direct_libvirt_cache = None
-        self._swap_direct_unproven_cache = None
         self._swap_direct_digest_cache = {}
 
     def configure(self, config):
@@ -1054,6 +1053,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
 
     # A pool holding less than this tells too little about how well guest memory compresses.
     SWAP_DIRECT_POOL_RATIO_MIN_BYTES = 64 << 20
+    # libvirt's <zstack_swap_direct version='2'/>: shown only when the QEMU binary has the parameters.
+    SWAP_DIRECT_PROTOCOL = 2
 
     @classmethod
     def _swap_direct_cold_pool_bytes(cls, cold_bytes, mm_stat):
@@ -1105,26 +1106,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             if generation != self._swap_direct_process_generation(pid, emulator):
                 raise Rejected('SWAP_DIRECT_QEMU_IDENTITY_CHANGED')
             return ({'qemuSha256': actual_hash, 'probeVmUuid': name,
+                     'sourceOnly': 'x-swap-direct-source-only' in parameters,
                      '_pid': pid, '_emulator': emulator, '_generation': generation}, domain)
         # Only a QEMU that answered without the protocol is worth remembering.
         raise Rejected('SWAP_DIRECT_RUNNING_QEMU_BUSY' if unanswered else 'SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED')
-
-    def _swap_direct_running_qemus(self, conn):
-        """The running QEMU processes and their executables: while none has changed,
-        asking them again proves nothing new."""
-        from xml.etree import ElementTree
-        found = []
-        for domain in conn.listAllDomains(0):
-            if not domain.isActive():
-                continue
-            pid = linux.get_vm_pid(_product_vm_uuid(domain.UUIDString()))
-            try:
-                emulator = ElementTree.fromstring(domain.XMLDesc(0)).findtext('devices/emulator')
-                if pid and emulator:
-                    found.append(self._swap_direct_process_generation(pid, emulator))
-            except (IOError, OSError, ValueError, IndexError, Rejected):
-                continue
-        return tuple(sorted(found))
 
     @staticmethod
     def _swap_direct_guest_memory(domain):
@@ -1150,8 +1135,13 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         """Explicit experimental preflight, never part of periodic observation.
 
         libvirt's cookie and incoming QEMU perform the final peer protocol/FD
-        checks before transferring RAM. Here we verify the held native pool and
-        a running QEMU with the exact executable the destination will launch.
+        checks before transferring RAM. Here we verify the held native pool and,
+        on the source, the VM's running QEMU. A destination needs no running QEMU:
+        libvirt's version 2 marker proves the QEMU binary it will launch.
+
+        swapDirectMode 'source' asks only whether this source can read its cold
+        pages back and send them as ordinary pages (source-direct read); 'full'
+        (the default) whether both ends can move them as cold pages.
         """
         import libvirt
 
@@ -1168,7 +1158,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         # A cache read by the MN may predate a reboot or pool replacement.
         # Re-evaluate the Host gate against this observation before device access.
         capability = self._swap_direct_capability(state)
-        if capability.get('supported') is not True:
+        source_read = command.get('swapDirectMode') == 'source'
+        if source_read and capability.get('sourceRead') is not True:
+            raise Rejected(capability.get('sourceReasonCode') or capability.get('reasonCode')
+                           or 'SWAP_DIRECT_HOST_CAPABILITY_UNCONFIRMED')
+        if not source_read and capability.get('supported') is not True:
             raise Rejected(capability.get('reasonCode') or 'SWAP_DIRECT_HOST_CAPABILITY_UNCONFIRMED')
         device = pool.get('device')
         if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
@@ -1228,7 +1222,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     or (backend and backing_free < cold_bytes) \
                     or (mm[3] > 0 and mm[3] - mm[2] < cold_pool_bytes):
                 raise Rejected('SWAP_DIRECT_DESTINATION_CAPACITY_INSUFFICIENT')
-        self._swap_direct_kernel_abi(device, device_stat)
+        if not source_read:
+            # Reading cold pages back goes through the normal swap-in path, not the kernel object interface.
+            self._swap_direct_kernel_abi(device, device_stat)
         cache_key = (state['bootId'], generation, device_stat.st_rdev, device_stat.st_ino)
         if not self._swap_direct_type_cache or self._swap_direct_type_cache[0] != cache_key:
             self._swap_direct_type_cache = (cache_key, self._probe_swap_type())
@@ -1245,10 +1241,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
 
         with closing(libvirt.openReadOnly('qemu:///system')) as conn:
             libvirt_version = conn.getLibVersion()
-            proof, domain = self._swap_direct_qemu(conn, vm_uuid if source else None)
-            pid = proof['_pid']
-            emulator = proof['_emulator']
-            qemu_generation = proof['_generation']
+            proof = {}
+            if source:
+                proof, domain = self._swap_direct_qemu(conn, vm_uuid)
+                # A VM started before its QEMU package was upgraded cannot read its cold pages back.
+                if not proof.pop('sourceOnly') and source_read:
+                    raise Rejected('SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED')
+                pid = proof.pop('_pid')
+                emulator = proof.pop('_emulator')
+                qemu_generation = proof.pop('_generation')
             # Re-read the VM identity after the QEMU probe; the observation may have gone stale.
             fresh = self._service('vm-identities', {'vm_uuids': [vm_uuid]})
             identity = next((value for key, value in (fresh.get('identities') or {}).items()
@@ -1258,13 +1259,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
                 if (int(identity.get('pid') or 0), str(identity.get('start_time'))) != qemu_generation[:2]:
                     raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
+                if self._swap_direct_process_generation(pid, emulator) != qemu_generation:
+                    raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
             elif identity:
                 raise Rejected('SWAP_DIRECT_DESTINATION_VM_PRESENT')
-            if self._swap_direct_process_generation(pid, emulator) != qemu_generation:
-                raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
-            proof.pop('_pid')
-            proof.pop('_emulator')
-            proof.pop('_generation')
             if source:
                 self._swap_direct_guest_memory(domain)
                 with open('/proc/%s/status' % pid) as stream:
@@ -1274,16 +1272,18 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     mm = [int(value) for value in stream.read().split()]
                 proof.update(memoryBytes=str(memory_bytes), coldBytes=str(cold_bytes),
                              coldPoolBytes=str(self._swap_direct_cold_pool_bytes(cold_bytes, mm)))
-                if estimate_backing and not backend:
+                # Only a full direct migration tells the destination how much it must write back.
+                if estimate_backing and not source_read and not backend:
                     # Nothing can be written back without a writeback disk.
                     proof.update(backingPages='0', backingEstimate='no_backing_device')
-                elif estimate_backing:
+                elif estimate_backing and not source_read:
                     pages, quality = self._swap_direct_backing_pages(pid, memory_bytes, device,
                                                                     device_stat.st_rdev, self._swap_direct_type_cache[1])
                     proof.update(backingPages=str(pages), backingEstimate=quality)
         backend = dict((key, str(value) if isinstance(value, INTEGER_TYPES) and not isinstance(value, bool) else value)
                        for key, value in backend.items())
-        return dict(proof, supported=True, protocol=1, hostUuid=self._load_host_uuid(), bootId=state['bootId'],
+        return dict(proof, supported=True, protocol=self.SWAP_DIRECT_PROTOCOL, backend='zram',
+                    backendGeneration=generation, hostUuid=self._load_host_uuid(), bootId=state['bootId'],
                     kernelRelease=platform.release(), libvirtVersion=libvirt_version,
                     poolGeneration=generation, instanceGeneration=identity.get('instance_generation'),
                     device=int(os.path.basename(device)[4:]), rdev=str(device_stat.st_rdev),
@@ -1295,9 +1295,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             raise Rejected('SWAP_DIRECT_OPERATION_REQUIRED')
         source = request.get('source') or {}
         destination = request.get('destination') or {}
+        # 'source': read the cold pages back and send them as ordinary pages; the destination takes no part.
+        # Without a mode (an older management node) it is the zram full direct migration.
+        mode = request.get('mode') or 'zram'
+        if mode not in ('zram', 'source'):
+            raise Rejected('SWAP_DIRECT_PEER_NOT_PREPARED')
         if source.get('hostUuid') != self._load_host_uuid():
             raise Rejected('SWAP_DIRECT_SOURCE_HOST_MISMATCH')
         query = {'resourceUuid': vm_uuid, 'operationUuid': request['operationUuid'], 'swapDirectSource': True,
+                 'swapDirectMode': 'source' if mode == 'source' else 'full',
                  'poolGeneration': source.get('poolGeneration'),
                  'expectedInstanceGeneration': source.get('instanceGeneration')}
         with self._host_lock():
@@ -1306,18 +1312,26 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     'compressor', 'qemuSha256', 'backendIdentity'):
             if actual.get(key) != source.get(key):
                 raise Rejected('SWAP_DIRECT_PREPARED_IDENTITY_CHANGED:%s' % key)
+        if mode == 'source':
+            # libvirt sends the destination nothing of this mode.
+            return {'x-swap-direct': True, 'x-swap-direct-mode': 'source',
+                    'x-swap-direct-source-type': self._swap_direct_number(source.get('swapType'), 31)}
         if destination.get('supported') is not True or source['compressor'] != destination.get('compressor'):
             raise Rejected('SWAP_DIRECT_PEER_NOT_PREPARED')
         params = {'x-swap-direct': True, 'x-swap-direct-compressor': source['compressor']}
         for side, info in (('source', source), ('dest', destination)):
             for field, key, maximum in (('type', 'swapType', 31), ('device', 'device', 65535), ('rdev', 'rdev', (1 << 64) - 1)):
-                value = info.get(key)
-                if isinstance(value, float) and value.is_integer():
-                    value = int(value)
-                if isinstance(value, bool) or not re.match(r'^(0|[1-9][0-9]*)\Z', str(value)) or not 0 <= int(value) <= maximum:
-                    raise Rejected('SWAP_DIRECT_INVALID_DEVICE_IDENTITY')
-                params['x-swap-direct-%s-%s' % (side, field)] = int(value)
+                params['x-swap-direct-%s-%s' % (side, field)] = self._swap_direct_number(info.get(key), maximum)
         return params
+
+    @staticmethod
+    def _swap_direct_number(value, maximum):
+        # Java generic maps may round-trip small, exact integral values as doubles.
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, bool) or not re.match(r'^(0|[1-9][0-9]*)\Z', str(value)) or not 0 <= int(value) <= maximum:
+            raise Rejected('SWAP_DIRECT_INVALID_DEVICE_IDENTITY')
+        return int(value)
 
     @kvmagent.replyerror
     def apply_request(self, req):
@@ -2652,17 +2666,30 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         return receipt
 
     def _swap_direct_capability(self, state):
-        """Cache Host evidence, independently of migration holds and VM page scans."""
+        """Cache Host evidence, independently of migration holds and VM page scans.
+
+        sourceRead: this Host can read its cold pages back and send them as ordinary pages. It needs the
+        managed pool and libvirt's version 2 marker, which libvirt shows only when the QEMU binary it
+        probed has the cold-page parameters; so no running QEMU is needed, an empty Host qualifies too.
+        targetInstall: this Host can also move cold pages as compressed objects (the kernel object
+        interface), both as a source and as a destination of a full direct migration. supported keeps
+        that full direct meaning for older management nodes.
+        """
         import libvirt
         from xml.etree import ElementTree
         boot = state.get('bootId')
         pool = (state.get('zram') or {}).get('poolGeneration')
-        capability = {'supported': False, 'bootId': boot, 'poolGeneration': pool}
-        if not boot or not pool:
-            capability['reasonCode'] = ('SWAP_DIRECT_HOST_IDENTITY_UNKNOWN' if not boot else
-                                        'SWAP_DIRECT_MANAGED_POOL_REQUIRED')
-            self._swap_direct_capability_cache = None
+        capability = {'supported': False, 'bootId': boot, 'poolGeneration': pool, 'backend': 'zram',
+                      'backendGeneration': pool, 'sourceRead': False, 'targetInstall': False}
+
+        def refuse(reason):
+            capability.update(supported=False, reasonCode=reason, sourceRead=False, sourceReasonCode=reason,
+                              targetInstall=False, targetReasonCode=reason)
+            capability.pop('protocol', None)
             return capability
+        if not boot or not pool:
+            self._swap_direct_capability_cache = None
+            return refuse('SWAP_DIRECT_HOST_IDENTITY_UNKNOWN' if not boot else 'SWAP_DIRECT_MANAGED_POOL_REQUIRED')
         try:
             if platform.machine() != 'x86_64' or os.sysconf('SC_PAGE_SIZE') != 4096:
                 raise Rejected('SWAP_DIRECT_PAGE_SIZE_UNSUPPORTED')
@@ -2673,78 +2700,63 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             key = (boot, pool, daemon)
             if boot != self._current_boot_id():
                 raise Rejected('SWAP_DIRECT_HOST_IDENTITY_UNKNOWN')
+            marker = self._swap_direct_libvirt_cache
+            # libvirt probes a replaced QEMU binary again: so is its marker read again.
+            if marker is not None and (marker[0] != key or self._file_identity(marker[1]) != marker[2]):
+                marker = None
             cached = self._swap_direct_capability_cache
-            if cached is not None and cached[0] == key:
-                proof = cached[2]
-                try:
-                    current = proof is None or proof['_generation'] == self._swap_direct_process_generation(
-                        proof['_pid'], proof['_emulator'])
-                except (IOError, OSError, ValueError, IndexError, Rejected):
-                    current = False
-                if current:
-                    return dict(cached[1])
+            if marker is not None and cached is not None and cached[0] == key:
+                return dict(cached[1])
             self._swap_direct_capability_cache = None
-            proof = None
-            with closing(libvirt.openReadOnly('qemu:///system')) as conn:
-                marker = self._swap_direct_libvirt_cache
-                if marker is not None and marker[0] == key:
-                    marked = marker[1]
-                else:
+            if marker is None:
+                with closing(libvirt.openReadOnly('qemu:///system')) as conn:
                     root = ElementTree.fromstring(conn.getCapabilities())
-                    hosts = root.findall('host')
-                    features = root.findall('host/migration_features')
-                    markers = root.findall('host/migration_features/zstack_swap_direct')
-                    marked = (root.tag == 'capabilities' and len(hosts) == 1 and len(features) == 1
-                              and len(markers) == 1 and markers[0].attrib == {'version': '1'}
-                              and len(markers[0]) == 0)
-                    if boot != self._current_boot_id() or daemon != self._swap_direct_process_generation(linux.get_libvirtd_pid()):
-                        raise Rejected('SWAP_DIRECT_LIBVIRT_IDENTITY_CHANGED')
-                    # A missing QEMU later must not discard this daemon's proof.
-                    self._swap_direct_libvirt_cache = (key, marked)
-                if not marked:
-                    capability['reasonCode'] = 'SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED'
-                else:
-                    device = native.get('device')
-                    if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
-                            or self._read_service_config().get('device') != device:
-                        raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
-                    device_stat = os.lstat(device)
-                    if not stat.S_ISBLK(device_stat.st_mode):
-                        raise Rejected('SWAP_DIRECT_BLOCK_DEVICE_REQUIRED')
-                    try:
-                        self._swap_direct_kernel_abi(device, device_stat)
-                    except (IOError, OSError) as exc:
-                        if exc.errno != errno.ENOTTY:
-                            raise
-                        capability['reasonCode'] = 'SWAP_DIRECT_KERNEL_ABI_UNSUPPORTED'
-                    else:
-                        # The same running QEMUs that did not prove the protocol are not asked
-                        # again at every observation; a new or restarted one is, and so are all
-                        # after ten minutes (a monitor may only have been busy).
-                        running = self._swap_direct_running_qemus(conn)
-                        unproven = self._swap_direct_unproven_cache
-                        if unproven is not None and unproven[:2] == (key, running) \
-                                and linux.monotime() - unproven[2] < 600:
-                            raise Rejected('SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED')
-                        try:
-                            proof, _ = self._swap_direct_qemu(conn)
-                        except Rejected as exc:
-                            if exc.reason == 'SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED':
-                                self._swap_direct_unproven_cache = (key, running, linux.monotime())
-                            raise
-                        self._swap_direct_unproven_cache = None
-                        capability.update(supported=True, reasonCode=None)
+                hosts = root.findall('host')
+                features = root.findall('host/migration_features')
+                markers = root.findall('host/migration_features/zstack_swap_direct')
+                marked = (root.tag == 'capabilities' and len(hosts) == 1 and len(features) == 1
+                          and len(markers) == 1 and markers[0].attrib == {'version': str(self.SWAP_DIRECT_PROTOCOL)}
+                          and len(markers[0]) == 0)
+                emulator = root.findtext("guest/arch[@name='x86_64']/emulator")
+                if boot != self._current_boot_id() or daemon != self._swap_direct_process_generation(linux.get_libvirtd_pid()):
+                    raise Rejected('SWAP_DIRECT_LIBVIRT_IDENTITY_CHANGED')
+                marker = (key, emulator, self._file_identity(emulator), marked)
+                self._swap_direct_libvirt_cache = marker
+            if not marker[3]:
+                refuse('SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED')
+            else:
+                device = native.get('device')
+                if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
+                        or self._read_service_config().get('device') != device:
+                    raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
+                device_stat = os.lstat(device)
+                if not stat.S_ISBLK(device_stat.st_mode):
+                    raise Rejected('SWAP_DIRECT_BLOCK_DEVICE_REQUIRED')
+                capability.update(protocol=self.SWAP_DIRECT_PROTOCOL, sourceRead=True, sourceReasonCode=None,
+                                  targetInstall=True, targetReasonCode=None)
+                try:
+                    self._swap_direct_kernel_abi(device, device_stat)
+                except (IOError, OSError) as exc:
+                    if exc.errno != errno.ENOTTY:
+                        raise
+                    capability.update(targetInstall=False, targetReasonCode='SWAP_DIRECT_KERNEL_ABI_UNSUPPORTED')
+                capability.update(supported=capability['targetInstall'], reasonCode=capability['targetReasonCode'])
             if boot != self._current_boot_id() or daemon != self._swap_direct_process_generation(linux.get_libvirtd_pid()):
                 raise Rejected('SWAP_DIRECT_LIBVIRT_IDENTITY_CHANGED')
-            self._swap_direct_capability_cache = (key, dict(capability), proof)
+            self._swap_direct_capability_cache = (key, dict(capability))
         except Exception as exc:
-            # Unknown evidence (including no usable running QEMU) is retried by
-            # the next ordinary Host observation, without creating a new timer.
+            # Unknown evidence is retried by the next ordinary Host observation, without creating a new timer.
             self._swap_direct_capability_cache = None
-            capability.update(supported=False, reasonCode=(str(exc) if isinstance(exc, Rejected) else
-                                                          'SWAP_DIRECT_HOST_CAPABILITY_UNKNOWN'))
+            refuse(str(exc) if isinstance(exc, Rejected) else 'SWAP_DIRECT_HOST_CAPABILITY_UNKNOWN')
         return capability
 
+    @staticmethod
+    def _file_identity(path):
+        try:
+            value = os.stat(path)
+        except (TypeError, IOError, OSError):
+            return None
+        return value.st_dev, value.st_ino, value.st_size, value.st_mtime, value.st_ctime
 
     def _observe(self):
         """Report the host as it is; unknown values are omitted, never zero."""

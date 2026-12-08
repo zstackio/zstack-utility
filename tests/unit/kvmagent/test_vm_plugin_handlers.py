@@ -40,7 +40,9 @@ def _make_req(body_dict=None):
                                                     (True, 'cancel-during-dispatch'), (True, 'cancel-long-before-the-job'),
                                                     (True, 'deregister-fails'), (True, 'recheck'),
                                                     (True, 'cancelled'), (True, 'unknown'), (True, 'dest-error'),
-                                                    (True, 'baseline-unknown'), (True, 'stale'), (True, 'stale-positive')])
+                                                    (True, 'baseline-unknown'), (True, 'stale'), (True, 'stale-positive'),
+                                                    (True, 'negotiated'), (True, 'negotiated-started'),
+                                                    (True, 'pageout-refused')])
 @pytest.mark.parametrize('dest_xml', [None, '<domain/>'])
 def test_migration_uses_existing_uri_path_and_captures_completed_cold_stats(monkeypatch, direct, transfer_fails, dest_xml):
     from types import SimpleNamespace
@@ -264,6 +266,35 @@ def test_migration_uses_existing_uri_path_and_captures_completed_cold_stats(monk
         with pytest.raises(libvirt_error):
             vm_plugin.Vm.migrate(vm, cmd)
         vm.domain.migrateToURI2.assert_not_called()
+        return
+    if transfer_fails in ('negotiated', 'negotiated-started'):
+        # libvirt refuses the cold-page parameters before the source QEMU starts a job, e.g. a destination
+        # whose QEMU package is older than its libvirt: the ordinary way, unless QEMU's job moved.
+        libvirt_error = type('LibvirtError', (Exception,), {})
+        monkeypatch.setattr(vm_plugin.libvirt, 'libvirtError', libvirt_error)
+        error = 'argument unsupported: Peer does not support managed cold-page migration protocol'
+        sent.clear()
+        if transfer_fails == 'negotiated-started':
+            sent.update({'status': 'active', 'ram': {'transferred': 0}})
+        vm.domain.migrateToURI3.side_effect = libvirt_error(error)
+        if transfer_fails == 'negotiated-started':
+            with pytest.raises(libvirt_error):
+                vm_plugin.Vm.migrate(vm, cmd)
+            vm.domain.migrateToURI2.assert_not_called()
+            return
+        vm_plugin.Vm.migrate(vm, cmd)
+        vm.domain.migrateToURI2.assert_called_once()
+        assert cmd.swapDirectStats == {'fallback': error}
+        return
+    if transfer_fails == 'pageout-refused':
+        # The source QEMU cannot give pages back (Q3): refused before it opened its socket.
+        libvirt_error = type('LibvirtError', (Exception,), {})
+        monkeypatch.setattr(vm_plugin.libvirt, 'libvirtError', libvirt_error)
+        error = "internal error: unable to execute QEMU command 'migrate': x-swap-direct: MADV_PAGEOUT unavailable"
+        vm.domain.migrateToURI3.side_effect = libvirt_error(error)
+        vm_plugin.Vm.migrate(vm, cmd)
+        vm.domain.migrateToURI2.assert_called_once()
+        assert cmd.swapDirectStats == {'fallback': error}
         return
     if transfer_fails in ('refused', 'deregister-fails'):
         # This exact source-side QEMU error is raised by ram_swap_direct_take_fds

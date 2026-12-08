@@ -3920,13 +3920,15 @@ def direct_host(host, tmp_path, monkeypatch):
     import stat
     from zstacklib.utils import qmp
     plugin, service, world = host
-    world.update(boot='boot', daemon=901, active=True,
-                 xml="<capabilities><host><migration_features><live/>"
-                     "<zstack_swap_direct version='1'/></migration_features></host></capabilities>",
-                 parameters={'x-swap-direct-type': -1, 'x-swap-direct-zobj': True},
-                 qemu_caps=[{'capability': 'x-swap-direct', 'state': False}])
     vm = '3' * 32
     emulator, running = tmp_path / 'qemu', tmp_path / 'running-qemu'
+    # libvirt shows the version 2 marker only when the host emulator it probed has the parameters
+    world.update(boot='boot', daemon=901, active=True,
+                 xml="<capabilities><host><migration_features><live/>"
+                     "<zstack_swap_direct version='2'/></migration_features></host>"
+                     "<guest><arch name='x86_64'><emulator>%s</emulator></arch></guest></capabilities>" % emulator,
+                 parameters={'x-swap-direct-type': -1, 'x-swap-direct-zobj': True},
+                 qemu_caps=[{'capability': 'x-swap-direct', 'state': False}])
     emulator.write_bytes(b'prototype'); running.write_bytes(b'prototype')
     paths = {'/proc/902/exe': str(running)}
     for pid in (901, 902, 903):
@@ -3992,40 +3994,40 @@ def test_swap_direct_host_gate_is_cached_by_boot_pool_and_daemon_without_side_ef
     plugin._swap_direct_preflight.assert_not_called(); plugin._probe_swap_type.assert_not_called()
 
 
-@pytest.mark.parametrize('change', ['boot', 'pool', 'daemon-pid', 'daemon-start', 'qemu-start', 'binary'])
+@pytest.mark.parametrize('change', ['boot', 'pool', 'daemon-pid', 'daemon-start', 'binary'])
 def test_swap_direct_positive_cache_requires_current_process_and_binary_evidence(direct_host, change):
     plugin, service, world, state, conn, query, kernel, emulator, running, paths = direct_host
     first = plugin._swap_direct_capability(state)
     assert first['supported'] is True
     first['supported'] = False
     assert plugin._swap_direct_capability(state)['supported'] is True
-    assert (conn.getCapabilities.call_count, kernel.call_count, query.call_count) == (1, 1, 2)
+    assert (conn.getCapabilities.call_count, kernel.call_count) == (1, 1)
     if change == 'boot':
         state['bootId'] = world['boot'] = 'new-boot'
     elif change == 'pool':
         state['zram']['poolGeneration'] = state['zram']['pool']['pool_generation'] = 'new-pool'
     elif change == 'daemon-pid':
         world['daemon'] = 903
-    elif change in ('daemon-start', 'qemu-start'):
-        pid = 901 if change == 'daemon-start' else 902
-        with open(paths['/proc/%d/stat' % pid], 'w') as stream:
-            stream.write('%d (qemu) ' % pid + ' '.join(['0'] * 19 + ['66']))
+    elif change == 'daemon-start':
+        with open(paths['/proc/901/stat'], 'w') as stream:
+            stream.write('901 (libvirtd) ' + ' '.join(['0'] * 19 + ['66']))
     else:
-        emulator.write_bytes(b'replaced prototype'); running.write_bytes(b'replaced prototype')
+        # A replaced QEMU package: libvirt probes it again, and so is its marker read again.
+        emulator.write_bytes(b'replaced prototype')
     assert plugin._swap_direct_capability(state)['supported'] is True
-    xml_reads = 1 if change in ('qemu-start', 'binary') else 2
-    assert (conn.getCapabilities.call_count, kernel.call_count, query.call_count) == (xml_reads, 2, 4)
-    assert all(call.args[1] in ('query-migrate-parameters', 'query-migrate-capabilities') for call in query.call_args_list)
+    assert (conn.getCapabilities.call_count, kernel.call_count) == (2, 2)
+    # The marker proves the QEMU binary: no running QEMU is asked.
+    query.assert_not_called()
     assert service.calls == []
 
 
 @pytest.mark.parametrize('xml', [
-    '<capabilities><host><migration_features><zstack_swap_direct version="2"/></migration_features></host></capabilities>',
-    '<capabilities><host><migration_features><zstack_swap_direct version="1"/><zstack_swap_direct version="1"/></migration_features></host></capabilities>',
-    '<capabilities><host><zstack_swap_direct version="1"/></host></capabilities>',
+    '<capabilities><host><migration_features><zstack_swap_direct version="1"/></migration_features></host></capabilities>',
+    '<capabilities><host><migration_features><zstack_swap_direct version="2"/><zstack_swap_direct version="2"/></migration_features></host></capabilities>',
+    '<capabilities><host><zstack_swap_direct version="2"/></host></capabilities>',
     '<capabilities><host><migration_features><zstack_swap_direct/></migration_features></host></capabilities>',
-    '<capabilities><host><migration_features><zstack_swap_direct version="1"><extra/></zstack_swap_direct></migration_features></host></capabilities>',
-    '<capabilities><host/><host><migration_features><zstack_swap_direct version="1"/></migration_features></host></capabilities>',
+    '<capabilities><host><migration_features><zstack_swap_direct version="2"><extra/></zstack_swap_direct></migration_features></host></capabilities>',
+    '<capabilities><host/><host><migration_features><zstack_swap_direct version="2"/></migration_features></host></capabilities>',
     '<broken'])
 def test_swap_direct_unproven_libvirt_never_reaches_kernel_or_qemu(direct_host, xml):
     plugin, _, world, state, _, query, kernel, _, _, _ = direct_host
@@ -4051,52 +4053,25 @@ def test_swap_direct_libvirt_failure_and_restart_are_not_permanent_negative_evid
     assert plugin._swap_direct_capability(state)['supported'] is True
 
 
-@pytest.mark.parametrize('missing', ['no-vm', 'qemu-protocol', 'executable-match', 'kernel'])
-def test_swap_direct_marker_does_not_replace_kernel_or_running_qemu_proof(direct_host, missing):
-    plugin, _, world, state, conn, query, kernel, emulator, running, paths = direct_host
-    if missing == 'no-vm':
+@pytest.mark.parametrize('case', ['no-vm', 'old-running-qemu', 'kernel'])
+def test_swap_direct_marker_proves_source_read_without_a_running_qemu(direct_host, case):
+    # FR-40: a Host with no running VM qualifies; the kernel decides whether it can take cold pages.
+    plugin, _, world, state, conn, query, kernel, _, _, _ = direct_host
+    if case == 'no-vm':
         world['active'] = False
-    elif missing == 'qemu-protocol':
+    elif case == 'old-running-qemu':
         world['parameters'] = {}
-    elif missing == 'executable-match':
-        emulator.write_bytes(b'unmatched installed binary')
     else:
         kernel.side_effect = OSError(errno.ENOTTY, 'unsupported')
-    assert plugin._swap_direct_capability(state)['supported'] is False
-    if missing == 'kernel':
-        assert plugin._swap_direct_capability(state)['supported'] is False
-        assert kernel.call_count == 1
-        query.assert_not_called()
-        state['zram']['poolGeneration'] = state['zram']['pool']['pool_generation'] = 'reloaded-pool'
-        kernel.side_effect = None
+    result = plugin._swap_direct_capability(state)
+    assert (result['sourceRead'], result['sourceReasonCode'], result['protocol']) == (True, None, 2)
+    assert (result['backend'], result['backendGeneration']) == ('zram', POOL)
+    if case == 'kernel':
+        assert (result['targetInstall'], result['supported']) == (False, False)
+        assert result['targetReasonCode'] == result['reasonCode'] == 'SWAP_DIRECT_KERNEL_ABI_UNSUPPORTED'
     else:
-        assert plugin._swap_direct_capability_cache is None
-        # The same QEMUs and executables are not asked or hashed again at the next observation.
-        asked = query.call_count
-        assert plugin._swap_direct_capability(state)['reasonCode'] == 'SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED'
-        assert query.call_count == asked
-        world['active'] = True
-        world['parameters'] = {'x-swap-direct-type': -1, 'x-swap-direct-zobj': True}
-        emulator.write_bytes(b'prototype')
-        if missing == 'qemu-protocol':
-            # A QEMU that speaks the protocol is another process: the VM was started again.
-            with open(paths['/proc/902/stat'], 'w') as stream:
-                stream.write('902 (worker (qemu)) ' + ' '.join(['0'] * 19 + ['56']))
-    assert plugin._swap_direct_capability(state)['supported'] is True
-    assert conn.getCapabilities.call_count == (2 if missing == 'kernel' else 1)
-
-
-def test_swap_direct_busy_qemu_is_asked_again_at_the_next_observation(direct_host):
-    # A QEMU that cannot answer now (an incoming migration holds its monitor) is not remembered as unproven.
-    plugin, _, world, state, conn, query, kernel, emulator, running, paths = direct_host
-    world['parameters'] = None
-    assert plugin._swap_direct_capability(state)['reasonCode'] == 'SWAP_DIRECT_RUNNING_QEMU_BUSY'
-    assert plugin._swap_direct_unproven_cache is None
-    asked = query.call_count
-    assert plugin._swap_direct_capability(state)['reasonCode'] == 'SWAP_DIRECT_RUNNING_QEMU_BUSY'
-    assert query.call_count > asked
-    world['parameters'] = {'x-swap-direct-type': -1, 'x-swap-direct-zobj': True}
-    assert plugin._swap_direct_capability(state)['supported'] is True
+        assert (result['targetInstall'], result['supported'], result['reasonCode']) == (True, True, None)
+    query.assert_not_called()
 
 
 def test_host_observation_publishes_negative_direct_gate_without_preflight(direct_host, monkeypatch):
@@ -4106,8 +4081,11 @@ def test_host_observation_publishes_negative_direct_gate_without_preflight(direc
     monkeypatch.setattr(plugin, '_complete_vm_inventory', lambda native: ({}, True))
     state = MemoryOptimizationPlugin._observe(plugin)
     capability = state['capabilities']['swapDirect']
-    assert capability == {'supported': False, 'reasonCode': 'SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED',
-                          'bootId': state['bootId'], 'poolGeneration': state['zram']['poolGeneration']}
+    reason = 'SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED'
+    pool = state['zram']['poolGeneration']
+    assert capability == {'supported': False, 'reasonCode': reason, 'bootId': state['bootId'], 'poolGeneration': pool,
+                          'backend': 'zram', 'backendGeneration': pool, 'sourceRead': False,
+                          'sourceReasonCode': reason, 'targetInstall': False, 'targetReasonCode': reason}
     assert 'migration-hold' not in service.actions()
     plugin._swap_direct_preflight.assert_not_called()
 
@@ -4122,19 +4100,7 @@ def test_swap_direct_lost_host_identity_invalidates_a_positive_cache(direct_host
         world['daemon'] = None
     assert plugin._swap_direct_capability(state)['supported'] is False
     assert plugin._swap_direct_capability_cache is None
-    assert (conn.getCapabilities.call_count, query.call_count, kernel.call_count) == (1, 2, 1)
-
-
-def test_swap_direct_disappeared_probe_is_rediscovered_in_the_same_observation(direct_host):
-    plugin, _, world, state, conn, query, kernel, _, _, paths = direct_host
-    assert plugin._swap_direct_capability(state)['supported'] is True
-    os.unlink(paths['/proc/902/stat'])
-    world['active'] = False
-    result = plugin._swap_direct_capability(state)
-    assert result['supported'] is False
-    assert result['reasonCode'] == 'SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED'
-    assert plugin._swap_direct_capability_cache is None
-    assert conn.getCapabilities.call_count == 1
+    assert (conn.getCapabilities.call_count, query.call_count, kernel.call_count) == (1, 0, 1)
 
 
 def test_swap_direct_rechecks_identity_and_forwards_different_local_types(host, monkeypatch):
@@ -4155,6 +4121,126 @@ def test_swap_direct_rechecks_identity_and_forwards_different_local_types(host, 
     monkeypatch.setattr(plugin, '_swap_direct_preflight', lambda query, state, **kwargs: dict(source, poolGeneration='new-pool'))
     with pytest.raises(Rejected, match='PREPARED_IDENTITY_CHANGED:poolGeneration'):
         plugin.prepare_swap_direct('3' * 32, request)
+
+
+def test_swap_direct_running_qemu_proof_says_whether_it_reads_cold_pages_back(direct_host):
+    # A VM started before its QEMU package was upgraded runs a QEMU without source-only reads.
+    plugin, _, world, state, conn, query, kernel, _, _, _ = direct_host
+    assert plugin._swap_direct_qemu(conn, '3' * 32)[0]['sourceOnly'] is False
+    world['parameters'] = dict(world['parameters'], **{'x-swap-direct-source-only': False})
+    assert plugin._swap_direct_qemu(conn, '3' * 32)[0]['sourceOnly'] is True
+
+
+@pytest.fixture
+def preflight_host(host, tmp_path, monkeypatch):
+    import io
+    import stat
+    import libvirt
+    plugin, service, world = host
+    gib = 1 << 30
+    vm = '3' * 32
+    status = {'host_zram': {'pool_generation': POOL, 'device': '/dev/zram0', 'backend': {}},
+              'lifecycle': {'migrationHolds': [{'operation_id': OPERATION, 'pool_generation': POOL}]}}
+    world.update(vm_identities={vm: {'instance_generation': 'vm-generation', 'pid': 902, 'start_time': '55'}},
+                 capability={'supported': True, 'sourceRead': True, 'targetInstall': True},
+                 proof={'qemuSha256': 'qemu-hash', 'probeVmUuid': vm, 'sourceOnly': True})
+
+    def call(action, payload=None):
+        if action == 'status':
+            return status
+        if action == 'vm-identities':
+            return {'identities': dict(world['vm_identities'])}
+        raise AssertionError('unexpected service call %s' % action)
+    monkeypatch.setattr(plugin, '_service', call)
+    monkeypatch.setattr(plugin, '_swap_direct_capability', lambda state: dict(world['capability']))
+    swaps = tmp_path / 'preflight-swaps'
+    swaps.write_text('Filename Type Size Used Priority\n/dev/zram0 partition %d 0 100\n' % (gib // 1024))
+    monkeypatch.setattr(plugin, 'PROC_SWAPS_PATH', str(swaps))
+    monkeypatch.setattr(plugin, 'SYS_BLOCK_PATH', str(tmp_path))
+    sysfs = tmp_path / 'zram0'
+    sysfs.mkdir()
+    (sysfs / 'comp_algorithm').write_text('[lzo] lzo-rle')
+    (sysfs / 'backing_dev').write_text('none')
+    (sysfs / 'mm_stat').write_text('0 0 0 %d' % gib)
+    original_lstat, original_open = os.lstat, open
+    monkeypatch.setattr(module.os, 'lstat', lambda path: SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=65024, st_ino=1)
+                        if path == '/dev/zram0' else original_lstat(path))
+    files = {'/proc/meminfo': 'MemAvailable: %d kB\n' % (2 * gib // 1024), '/proc/902/status': 'VmSwap: 1024 kB\n'}
+    monkeypatch.setattr(module, 'open', lambda path, *args, **kwargs: io.StringIO(files[path]) if path in files
+                        else original_open(path, *args, **kwargs), raising=False)
+    monkeypatch.setattr(module.platform, 'machine', lambda: 'x86_64')
+    kernel = Mock()
+    monkeypatch.setattr(plugin, '_swap_direct_kernel_abi', kernel)
+    monkeypatch.setattr(plugin, '_probe_swap_type', lambda: 3)
+    domain = SimpleNamespace(maxMemory=lambda: gib // 1024, XMLDesc=lambda flags: '<domain/>')
+    qemu = Mock(side_effect=lambda conn, name=None: (dict(world['proof'], _pid=902, _emulator='/usr/libexec/qemu-kvm',
+                                                         _generation=(902, '55')), domain))
+    monkeypatch.setattr(plugin, '_swap_direct_qemu', qemu)
+    monkeypatch.setattr(plugin, '_swap_direct_process_generation', lambda pid, emulator=None: (902, '55'))
+    monkeypatch.setattr(libvirt, 'openReadOnly', Mock(return_value=SimpleNamespace(
+        getLibVersion=lambda: 8000000, close=Mock())), raising=False)
+    state = {'bootId': 'boot', 'inventoryComplete': True, 'vms': {vm: {'instanceGeneration': 'vm-generation'}}}
+    return plugin, world, kernel, qemu, state, vm
+
+
+def test_swap_direct_source_read_preflight_needs_only_the_source_side(preflight_host):
+    plugin, world, kernel, qemu, state, vm = preflight_host
+    world['capability'] = {'supported': False, 'sourceRead': True, 'targetInstall': False,
+                           'reasonCode': 'SWAP_DIRECT_KERNEL_ABI_UNSUPPORTED'}
+    command = {'operationUuid': OPERATION, 'poolGeneration': POOL, 'resourceUuid': vm, 'swapDirectSource': True,
+               'swapDirectMode': 'source', 'expectedInstanceGeneration': 'vm-generation'}
+    result = plugin._swap_direct_preflight(command, state)
+    assert (result['supported'], result['protocol'], result['backend'], result['backendGeneration']) == \
+        (True, 2, 'zram', POOL)
+    assert (result['swapType'], result['instanceGeneration'], result['coldBytes']) == (3, 'vm-generation', str(1 << 20))
+    # Reading cold pages back needs no kernel object interface and no estimate for a destination pool.
+    kernel.assert_not_called()
+    assert 'backingPages' not in result
+    # A full direct migration from the same Host needs the kernel interface too.
+    with pytest.raises(Rejected, match='SWAP_DIRECT_KERNEL_ABI_UNSUPPORTED'):
+        plugin._swap_direct_preflight(dict(command, swapDirectMode='full'), state)
+    world['proof']['sourceOnly'] = False
+    with pytest.raises(Rejected, match='SWAP_DIRECT_RUNNING_QEMU_PROTOCOL_UNCONFIRMED'):
+        plugin._swap_direct_preflight(command, state)
+    world['proof']['sourceOnly'] = True
+    world['capability'] = {'supported': False, 'sourceRead': False,
+                           'sourceReasonCode': 'SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED'}
+    with pytest.raises(Rejected, match='SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED'):
+        plugin._swap_direct_preflight(command, state)
+
+
+def test_swap_direct_destination_preflight_needs_no_running_qemu(preflight_host):
+    # FR-40: libvirt's marker proves the QEMU binary the destination starts.
+    plugin, world, kernel, qemu, state, vm = preflight_host
+    world['vm_identities'] = {}
+    command = {'operationUuid': OPERATION, 'poolGeneration': POOL, 'resourceUuid': vm, 'swapDirectSource': False,
+               'swapDirectMemoryBytes': str(1 << 30), 'swapDirectColdBytes': str(1 << 26)}
+    result = plugin._swap_direct_preflight(command, {'bootId': 'boot', 'inventoryComplete': True, 'vms': {}})
+    assert (result['supported'], result['protocol'], result['backend'], result['compressor']) == (True, 2, 'zram', 'lzo')
+    qemu.assert_not_called()
+    kernel.assert_called_once()
+    world['vm_identities'] = {vm: {'instance_generation': 'elsewhere'}}
+    with pytest.raises(Rejected, match='SWAP_DIRECT_DESTINATION_VM_PRESENT'):
+        plugin._swap_direct_preflight(command, {'bootId': 'boot', 'inventoryComplete': True, 'vms': {}})
+
+
+def test_swap_direct_source_read_command_names_only_the_source(host, monkeypatch):
+    plugin, service, world = host
+    source = {'hostUuid': HOST, 'bootId': 'boot', 'poolGeneration': POOL, 'instanceGeneration': 'vm-generation',
+              'device': 0, 'rdev': '65024', 'swapType': 3, 'compressor': 'lzo-rle', 'qemuSha256': 'qemu-hash',
+              'backendIdentity': {}, 'supported': True}
+    queries = []
+    monkeypatch.setattr(plugin, '_swap_direct_preflight',
+                        lambda query, state, **kwargs: queries.append(query) or dict(source))
+    params = plugin.prepare_swap_direct('3' * 32, {'operationUuid': OPERATION, 'mode': 'source', 'source': source})
+    assert params == {'x-swap-direct': True, 'x-swap-direct-mode': 'source', 'x-swap-direct-source-type': 3}
+    assert queries[-1]['swapDirectMode'] == 'source'
+    # A full direct migration keeps the parameters a version 1 peer understands.
+    destination = dict(source, hostUuid='2' * 32, swapType=7, device=1, rdev='65025')
+    full = plugin.prepare_swap_direct('3' * 32, {'operationUuid': OPERATION, 'source': source,
+                                                 'destination': destination})
+    assert 'x-swap-direct-mode' not in full and full['x-swap-direct-dest-type'] == 7
+    assert queries[-1].get('swapDirectMode') == 'full'
 
 
 @pytest.mark.parametrize('held', [False, True])
