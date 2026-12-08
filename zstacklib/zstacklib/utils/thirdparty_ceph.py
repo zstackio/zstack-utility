@@ -418,6 +418,84 @@ class RbdDeviceOperator(object):
                 return client_group.id
         return None
 
+    def revoke_client_ip(self, client_ip, volume_paths):
+        group_ids = set()
+        for path in volume_paths:
+            volume_name = self._normalize_install_path(path).split('/')[1]
+            volume = self.get_volume_by_name(volume_name)
+            if volume.volume_name != volume_name:
+                raise ValueError(
+                    'XSKY block volume does not match %s; keep the IP reserved'
+                    % volume_name
+                )
+            group_ids.update(
+                group.id
+                for group in self._list_all(
+                    self.client_group_api.list_client_groups,
+                    'client_groups',
+                    block_volume_id=volume.id,
+                )
+            )
+
+        groups = [
+            group
+            for group in self._list_all(
+                self.client_group_api.list_client_groups, 'client_groups'
+            )
+            if any(client.code == client_ip for client in group.clients)
+        ]
+        if any(group.id not in group_ids for group in groups):
+            raise ValueError(
+                'client IP remains in an XSKY group outside this instance; '
+                'keep the IP reserved'
+            )
+        for group in groups:
+            clients = self.client_group_api.get_client_group(
+                group.id
+            ).client_group.clients
+            remaining = [
+                client for client in clients if client.code != client_ip
+            ]
+            if remaining:
+                self.client_group_api.update_client_group(
+                    {"client_group": {"clients": remaining}}, group.id
+                )
+                self._retry_until(
+                    lambda group_id: all(
+                        client.code != client_ip
+                        for client in self.client_group_api.get_client_group(
+                            group_id
+                        ).client_group.clients
+                    ),
+                    group.id,
+                )
+                continue
+
+            mappings = self._list_all(
+                self.mapping_groups_api.list_mapping_groups,
+                'mapping_groups',
+                client_group_id=group.id,
+            )
+            for mapping in mappings:
+                self.delete_mapping_group(mapping.id)
+            self.delete_client_group(group.id)
+
+    def _list_all(self, list_method, field, **filters):
+        items = []
+        seen = set()
+        while True:
+            page = getattr(
+                list_method(limit=100, offset=len(items), **filters), field
+            )
+            if not page:
+                return items
+            if any(item.id in seen for item in page):
+                raise ValueError(
+                    'XSKY pagination repeated an item; keep the IP reserved'
+                )
+            items.extend(page)
+            seen.update(item.id for item in page)
+
     def is_client_group_status_active(self, client_group_id):
         return self.client_group_api.get_client_group(client_group_id).client_group.status == "active"
 
