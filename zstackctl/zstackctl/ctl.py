@@ -2518,7 +2518,7 @@ if command -v docker >/dev/null 2>&1; then
         END { if (NR == 0) exit 1 }
     ' || { echo 'Docker 20.10 or newer is required for cgroup v2' >&2; exit 1; }
 fi
-grubby --update-kernel=ALL --args="systemd.unified_cgroup_hierarchy=1"
+grubby --update-kernel=ALL --args="systemd.unified_cgroup_hierarchy=1 psi=1"
 grubby --info=ALL
 '''
 
@@ -2585,17 +2585,18 @@ grubby --info=ALL
             else:
                 entries = [line[5:].strip('"').split() for line in result.get('stdout', '').splitlines()
                            if line.startswith('args=')]
-                option = 'systemd.unified_cgroup_hierarchy='
-                if not entries or any([v for v in entry if v.startswith(option)] != [option + '1'] for entry in entries):
-                    reason = 'Failed to verify cgroup v2 boot arguments'
+                options = ['systemd.unified_cgroup_hierarchy=1', 'psi=1']
+                if not entries or any([v for v in entry if v.startswith(option.split('=')[0] + '=')] != [option]
+                                      for entry in entries for option in options):
+                    reason = 'Failed to verify cgroup v2 and PSI boot arguments'
             if reason:
                 failures += 1
                 warn('%s: %s' % (identity, reason))
             else:
-                info('%s: cgroup v2 boot arguments verified; running system unchanged, reboot manually to apply' % identity)
+                info('%s: cgroup v2 and PSI boot arguments verified; running system unchanged, reboot manually to apply' % identity)
 
         if failures:
-            error('Failed to configure cgroup v2 boot arguments on %d of %d hosts' % (failures, len(hosts)))
+            error('Failed to configure cgroup v2 and PSI boot arguments on %d of %d hosts' % (failures, len(hosts)))
 
 
 class ShowGrayscaleUpgradeStatusCmd(Command):
