@@ -5,6 +5,7 @@ import pipes
 import shutil
 import tarfile
 import tempfile
+import time
 
 from zstacklib.utils import bash
 from zstacklib.utils import log
@@ -122,10 +123,17 @@ def read_vm_host_file_targz(to, path=None):
             pipes.quote(base_dir),
             pipes.quote(target_name),
         )
-        r, _, e = bash.bash_roe(cmd)
-        if r != 0:
-            to.error = "Failed to tar file: %s, stderr: %s" % (cmd, e)
-            return
+        attempts = 6 if to.type == 'NvRam' else 1
+        for attempt in range(attempts):
+            r, _, e = bash.bash_roe(cmd)
+            if r == 0:
+                break
+            if attempt + 1 == attempts:
+                to.error = "Failed to tar file: %s, stderr: %s" % (cmd, e)
+                return
+            logger.debug("tar failed for %s (attempt %d/%d), retrying in 3 seconds: %s" %
+                         (path, attempt + 1, attempts, e))
+            time.sleep(3)
 
         if not os.path.isfile(tmp_tar_path):
             to.error = "Tarball was not created at %s" % tmp_tar_path
