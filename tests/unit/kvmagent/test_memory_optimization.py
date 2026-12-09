@@ -1140,6 +1140,27 @@ def test_ordinary_pause_and_resume_use_the_lifecycle_gate(host):
     assert 'lifecycle-activate-maintenance' not in service.actions()
 
 
+@pytest.mark.parametrize('zram', [False, True])
+def test_a_pause_after_the_preparation_was_activated_resumes_through_the_lifecycle_gate(host, tmp_path, zram):
+    plugin, service, world = host
+    service.pool = None
+    request = 'pool-9-' + POOL[:16]
+    service.receipts['pool'] = {'stage': 'APPLIED', 'request_id': request, 'pool_generation': POOL,
+                                'expected_control_operation_uuid': request, 'host_boot_id': 'boot'}
+    # The service already opened this preparation and recorded so; the later pause is an ordinary one.
+    service.activated.add('activate-' + request)
+    receipt = tmp_path / 'service-state' / 'maintenance-activations' / ('activate-' + request) / 'receipt.json'
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps({'request_id': 'activate-' + request, 'stage': 'UNPAUSED',
+                                   'host_boot_id': 'boot', 'pool_generation': POOL}))
+    assert apply(plugin, 22, desired(control='paused', zram=zram, ksm=True))['status'] == 'Succeeded'
+    assert service.paused
+    apply(plugin, 23, desired(zram=zram, ksm=True))
+    assert ('lifecycle-pause', {'action': 'resume'}) in service.calls
+    assert 'lifecycle-activate-maintenance' not in service.actions()
+    assert service.paused is False
+
+
 def test_a_maintenance_needing_review_is_reported_not_retried(host):
     plugin, service, world = host
     service.receipts['backend'] = {'stage': 'FAILED_REQUIRES_REVIEW', 'reason': 'BACKEND_TARGET_CHANGED'}
