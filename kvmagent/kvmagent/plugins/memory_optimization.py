@@ -195,6 +195,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     MAINTENANCE_BLOCK = 'maintenance-block'
     # The disk-swap backend's swap disk this Agent prepared.
     SWAP_DISK_RECORD = 'swap-disk'
+    # Migration holds on that swap disk. The ZRAM service keeps the holds of a ZRAM pool; with the
+    # disk-swap backend it is stopped, so the Agent keeps them: operation id -> reserved bytes.
+    SWAP_MIGRATION_HOLDS = 'swap-migration-holds'
     KSM_PAGES_TO_SCAN = 2000
     KSM_SLEEP_MILLIS = 20
     MANAGED_ZRAM_UNIT = 'zram-memory.service'
@@ -1022,6 +1025,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 generation += ((value.st_dev, value.st_ino, value.st_size, value.st_mtime, value.st_ctime),)
         return generation
 
+    def _qemu_instance_generation(self, vm_uuid):
+        return 'qemu:%d:%s' % self._swap_direct_process_generation(linux.get_vm_pid(vm_uuid))[:2]
+
     @staticmethod
     def _swap_direct_kernel_abi(device, device_stat):
         # GET/PUT with nr=0 proves the ABI without reading or writing any pages.
@@ -1031,6 +1037,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 raise Rejected('SWAP_DIRECT_DEVICE_CHANGED')
             fcntl.ioctl(fd, 0xc0305aa0, batch, True)
             fcntl.ioctl(fd, 0xc0305aa1, batch, True)
+
+    @staticmethod
+    def _swap_direct_swap_abi(device, device_stat):
+        # BLKSWAPPUT with nr=0 proves the zs kernel's disk swap put without writing any page.
+        batch = bytearray(struct.pack('=QII', 0, 0, 0))
+        with _Descriptor(device, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC) as fd:
+            if os.fstat(fd).st_rdev != device_stat.st_rdev:
+                raise Rejected('SWAP_DIRECT_DEVICE_CHANGED')
+            fcntl.ioctl(fd, 0xc01012a0, batch, True)
 
     # Seconds a read-only monitor query may take. A VM whose monitor is busy (it is being
     # migrated, say) or stuck is skipped, not waited for.
@@ -1147,14 +1162,25 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
 
         if platform.machine() != 'x86_64' or os.sysconf('SC_PAGE_SIZE') != 4096:
             raise Rejected('SWAP_DIRECT_PAGE_SIZE_UNSUPPORTED')
-        status = self._service('status')
-        pool = status.get('host_zram') or {}
-        generation = pool.get('pool_generation')
-        if not generation or generation != command.get('poolGeneration') or not state.get('bootId'):
-            raise Rejected('SWAP_DIRECT_POOL_IDENTITY_CHANGED')
-        holds = (status.get('lifecycle') or {}).get('migrationHolds') or []
-        if not any(h.get('operation_id') == command.get('operationUuid') and h.get('pool_generation') == generation for h in holds):
-            raise Rejected('SWAP_DIRECT_MIGRATION_HOLD_MISSING')
+        # The disk-swap backend: the ZRAM service is stopped and the Agent keeps the holds of its swap disk.
+        disk = self._swap_backend_disk() if (state.get('reclaim') or {}).get('backend') == 'swap' else None
+        if disk is not None:
+            generation = disk['uuid']
+            if generation != command.get('poolGeneration') or not state.get('bootId'):
+                raise Rejected('SWAP_DIRECT_POOL_IDENTITY_CHANGED')
+            swap_holds = self._swap_holds(generation)
+            if command.get('operationUuid') not in swap_holds:
+                raise Rejected('SWAP_DIRECT_MIGRATION_HOLD_MISSING')
+        else:
+            status = self._service('status')
+            pool = status.get('host_zram') or {}
+            generation = pool.get('pool_generation')
+            if not generation or generation != command.get('poolGeneration') or not state.get('bootId'):
+                raise Rejected('SWAP_DIRECT_POOL_IDENTITY_CHANGED')
+            holds = (status.get('lifecycle') or {}).get('migrationHolds') or []
+            if not any(h.get('operation_id') == command.get('operationUuid') and h.get('pool_generation') == generation
+                       for h in holds):
+                raise Rejected('SWAP_DIRECT_MIGRATION_HOLD_MISSING')
         # A cache read by the MN may predate a reboot or pool replacement.
         # Re-evaluate the Host gate against this observation before device access.
         capability = self._swap_direct_capability(state)
@@ -1164,33 +1190,52 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                            or 'SWAP_DIRECT_HOST_CAPABILITY_UNCONFIRMED')
         if not source_read and capability.get('supported') is not True:
             raise Rejected(capability.get('reasonCode') or 'SWAP_DIRECT_HOST_CAPABILITY_UNCONFIRMED')
-        device = pool.get('device')
-        if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
-                or self._read_service_config().get('device') != device:
+        device = disk['device'] if disk is not None else pool.get('device')
+        if disk is None and (not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device)
+                             or self._read_service_config().get('device') != device):
             raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
         with open(self.PROC_SWAPS_PATH) as stream:
             swaps = [line.split() for line in stream.readlines()[1:] if line.strip()]
         if len(swaps) != 1 or swaps[0][0] != device:
-            raise Rejected('SWAP_DIRECT_EXCLUSIVE_ZRAM_REQUIRED')
+            raise Rejected('SWAP_DIRECT_EXCLUSIVE_SWAP_REQUIRED' if disk is not None else 'SWAP_DIRECT_EXCLUSIVE_ZRAM_REQUIRED')
         device_stat = os.lstat(device)
         if not stat.S_ISBLK(device_stat.st_mode):
             raise Rejected('SWAP_DIRECT_BLOCK_DEVICE_REQUIRED')
         base = os.path.join(self.SYS_BLOCK_PATH, os.path.basename(device))
-        with open(os.path.join(base, 'comp_algorithm')) as stream:
-            selected = re.findall(r'\[([A-Za-z0-9_-]{1,31})\]', stream.read())
-        if len(selected) != 1:
-            raise Rejected('SWAP_DIRECT_COMPRESSOR_UNKNOWN')
-        backend = (pool.get('backend') or {}).get('identity') or {}
-        with open(os.path.join(base, 'backing_dev')) as stream:
-            backing = stream.read().strip()
-        # A pool without a writeback disk moves only compressed objects; one with a
-        # disk must be the disk the service prepared in this boot.
-        if backing == 'none':
-            backend = {}
-        elif not backend or backend.get('boot_id') != state['bootId']:
-            raise Rejected('SWAP_DIRECT_BACKEND_IDENTITY_UNKNOWN')
+        # A swap disk stores plain pages: no compressor, no writeback disk.
+        selected, backend = [None], {}
+        if disk is None:
+            with open(os.path.join(base, 'comp_algorithm')) as stream:
+                selected = re.findall(r'\[([A-Za-z0-9_-]{1,31})\]', stream.read())
+            if len(selected) != 1:
+                raise Rejected('SWAP_DIRECT_COMPRESSOR_UNKNOWN')
+            backend = (pool.get('backend') or {}).get('identity') or {}
+            with open(os.path.join(base, 'backing_dev')) as stream:
+                backing = stream.read().strip()
+            # A pool without a writeback disk moves only compressed objects; one with a
+            # disk must be the disk the service prepared in this boot.
+            if backing == 'none':
+                backend = {}
+            elif not backend or backend.get('boot_id') != state['bootId']:
+                raise Rejected('SWAP_DIRECT_BACKEND_IDENTITY_UNKNOWN')
         source = command.get('swapDirectSource') is True
-        if not source:
+        if not source and disk is not None:
+            # Cold pages go straight onto the swap disk: its free space less what other incoming
+            # migrations reserved must hold them, and the guest RAM must fit in memory.
+            try:
+                memory_bytes = int(command['swapDirectMemoryBytes'])
+                cold_bytes = int(command['swapDirectColdBytes'])
+                if memory_bytes <= 0 or cold_bytes < 0:
+                    raise ValueError('invalid source sizes')
+                swap_free = (int(swaps[0][2]) - int(swaps[0][3])) * 1024
+                reserved = sum(value for key, value in swap_holds.items() if key != command.get('operationUuid'))
+                with open('/proc/meminfo') as stream:
+                    mem_available = next(int(line.split()[1]) * 1024 for line in stream if line.startswith('MemAvailable:'))
+            except (KeyError, ValueError, IndexError, StopIteration):
+                raise Rejected('SWAP_DIRECT_CAPACITY_UNKNOWN')
+            if mem_available < memory_bytes or swap_free - reserved < cold_bytes:
+                raise Rejected('SWAP_DIRECT_DESTINATION_CAPACITY_INSUFFICIENT')
+        elif not source:
             # This experimental profile admits the full guest RAM plus enough
             # native pool/backend capacity for every currently swapped page.
             try:
@@ -1223,8 +1268,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     or (mm[3] > 0 and mm[3] - mm[2] < cold_pool_bytes):
                 raise Rejected('SWAP_DIRECT_DESTINATION_CAPACITY_INSUFFICIENT')
         if not source_read:
-            # Reading cold pages back goes through the normal swap-in path, not the kernel object interface.
-            self._swap_direct_kernel_abi(device, device_stat)
+            # Reading cold pages back goes through the normal swap-in path, not the kernel put interface.
+            (self._swap_direct_swap_abi if disk is not None else self._swap_direct_kernel_abi)(device, device_stat)
         cache_key = (state['bootId'], generation, device_stat.st_rdev, device_stat.st_ino)
         if not self._swap_direct_type_cache or self._swap_direct_type_cache[0] != cache_key:
             self._swap_direct_type_cache = (cache_key, self._probe_swap_type())
@@ -1251,9 +1296,20 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 emulator = proof.pop('_emulator')
                 qemu_generation = proof.pop('_generation')
             # Re-read the VM identity after the QEMU probe; the observation may have gone stale.
-            fresh = self._service('vm-identities', {'vm_uuids': [vm_uuid]})
-            identity = next((value for key, value in (fresh.get('identities') or {}).items()
-                             if _product_vm_uuid(key) == vm_uuid), {})
+            if disk is not None and source:
+                # No ZRAM service: the source's instance is the QEMU process just probed.
+                identity = {'instance_generation': 'qemu:%d:%s' % qemu_generation[:2],
+                            'pid': qemu_generation[0], 'start_time': qemu_generation[1]}
+            elif disk is not None:
+                # A destination asks libvirt again whether the VM runs here.
+                running, complete = self._libvirt_vm_generations()
+                if not complete:
+                    raise Rejected('SWAP_DIRECT_VM_IDENTITY_UNKNOWN')
+                identity = {'running': True} if vm_uuid in running else {}
+            else:
+                fresh = self._service('vm-identities', {'vm_uuids': [vm_uuid]})
+                identity = next((value for key, value in (fresh.get('identities') or {}).items()
+                                 if _product_vm_uuid(key) == vm_uuid), {})
             if source:
                 if identity.get('instance_generation') != command.get('expectedInstanceGeneration'):
                     raise Rejected('SWAP_DIRECT_VM_IDENTITY_CHANGED')
@@ -1268,25 +1324,33 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 with open('/proc/%s/status' % pid) as stream:
                     cold_bytes = next(int(line.split()[1]) * 1024 for line in stream if line.startswith('VmSwap:'))
                 memory_bytes = domain.maxMemory() * 1024
-                with open(os.path.join(base, 'mm_stat')) as stream:
-                    mm = [int(value) for value in stream.read().split()]
+                if disk is None:
+                    with open(os.path.join(base, 'mm_stat')) as stream:
+                        mm = [int(value) for value in stream.read().split()]
+                    cold_pool_bytes = self._swap_direct_cold_pool_bytes(cold_bytes, mm)
+                else:
+                    # Plain pages on a swap disk: the destination's disk needs them all.
+                    cold_pool_bytes = cold_bytes
                 proof.update(memoryBytes=str(memory_bytes), coldBytes=str(cold_bytes),
-                             coldPoolBytes=str(self._swap_direct_cold_pool_bytes(cold_bytes, mm)))
-                # Only a full direct migration tells the destination how much it must write back.
-                if estimate_backing and not source_read and not backend:
+                             coldPoolBytes=str(cold_pool_bytes))
+                # Only a full direct migration tells the destination how much it must write back. A swap
+                # source gives none: the management node then reserves room for every swapped page.
+                estimate = estimate_backing and not source_read and disk is None
+                if estimate and not backend:
                     # Nothing can be written back without a writeback disk.
                     proof.update(backingPages='0', backingEstimate='no_backing_device')
-                elif estimate_backing and not source_read:
+                elif estimate:
                     pages, quality = self._swap_direct_backing_pages(pid, memory_bytes, device,
                                                                     device_stat.st_rdev, self._swap_direct_type_cache[1])
                     proof.update(backingPages=str(pages), backingEstimate=quality)
         backend = dict((key, str(value) if isinstance(value, INTEGER_TYPES) and not isinstance(value, bool) else value)
                        for key, value in backend.items())
-        return dict(proof, supported=True, protocol=self.SWAP_DIRECT_PROTOCOL, backend='zram',
+        return dict(proof, supported=True, protocol=self.SWAP_DIRECT_PROTOCOL,
+                    backend='swap' if disk is not None else 'zram',
                     backendGeneration=generation, hostUuid=self._load_host_uuid(), bootId=state['bootId'],
                     kernelRelease=platform.release(), libvirtVersion=libvirt_version,
                     poolGeneration=generation, instanceGeneration=identity.get('instance_generation'),
-                    device=int(os.path.basename(device)[4:]), rdev=str(device_stat.st_rdev),
+                    device=None if disk is not None else int(os.path.basename(device)[4:]), rdev=str(device_stat.st_rdev),
                     swapType=self._swap_direct_type_cache[1], compressor=selected[0], backendIdentity=backend)
 
     def prepare_swap_direct(self, vm_uuid, request):
@@ -1296,9 +1360,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         source = request.get('source') or {}
         destination = request.get('destination') or {}
         # 'source': read the cold pages back and send them as ordinary pages; the destination takes no part.
-        # Without a mode (an older management node) it is the zram full direct migration.
-        mode = request.get('mode') or 'zram'
-        if mode not in ('zram', 'source'):
+        # Without a mode it is the full direct migration of the source's backend: zram, or swap between
+        # two swap disks.
+        mode = request.get('mode') or ('swap' if source.get('backend') == 'swap' else 'zram')
+        if mode not in ('zram', 'swap', 'source'):
             raise Rejected('SWAP_DIRECT_PEER_NOT_PREPARED')
         if source.get('hostUuid') != self._load_host_uuid():
             raise Rejected('SWAP_DIRECT_SOURCE_HOST_MISMATCH')
@@ -1316,8 +1381,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             # libvirt sends the destination nothing of this mode.
             return {'x-swap-direct': True, 'x-swap-direct-mode': 'source',
                     'x-swap-direct-source-type': self._swap_direct_number(source.get('swapType'), 31)}
-        if destination.get('supported') is not True or source['compressor'] != destination.get('compressor'):
+        if destination.get('supported') is not True or source.get('backend') != destination.get('backend') \
+                or source.get('compressor') != destination.get('compressor'):
             raise Rejected('SWAP_DIRECT_PEER_NOT_PREPARED')
+        if mode == 'swap':
+            # libvirt opens the destination's swap disk by its device number; no compressor travels.
+            return {'x-swap-direct': True, 'x-swap-direct-mode': 'swap',
+                    'x-swap-direct-source-type': self._swap_direct_number(source.get('swapType'), 31),
+                    'x-swap-direct-dest-type': self._swap_direct_number(destination.get('swapType'), 31),
+                    'x-swap-direct-dest-rdev': self._swap_direct_number(destination.get('rdev'), (1 << 64) - 1)}
         params = {'x-swap-direct': True, 'x-swap-direct-compressor': source['compressor']}
         for side, info in (('source', source), ('dest', destination)):
             for field, key, maximum in (('type', 'swapType', 31), ('device', 'device', 65535), ('rdev', 'rdev', (1 << 64) - 1)):
@@ -1460,22 +1532,15 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         try:
             self._check_host(command)
             with self._host_lock(self._lock_wait(command)):
-                try:
-                    request = {'action': command.get('holdAction', 'acquire'),
-                               'operation_id': command.get('operationUuid'),
-                               'pool_generation': command.get('poolGeneration', '')}
-                    # Only a cold-page direct destination asks for a writeback quota. A service
-                    # without that field rejects it, so an ordinary hold must not carry it.
-                    if request['action'] == 'acquire':
-                        pages = int(command.get('writebackPages') or 0)
-                        if pages > 0:
-                            request['writeback_pages'] = pages
-                    result = self._service('migration-hold', request)
-                except Rejected as exc:
-                    if exc.reason == 'MIGRATION_HOLD_WAITING_FOR_IN_FLIGHT':
-                        # A reclaim runs for a few seconds; the hold is taken between two of them.
-                        raise Converging(exc.reason, 1)
-                    raise
+                disk = self._swap_backend_disk()
+                if disk is None and command.get('holdAction') == 'release' \
+                        and command.get('operationUuid') in self._swap_holds():
+                    # A swap disk that is no longer healthy still lets go of its holds, so it can be replaced.
+                    disk = {'uuid': self._swap_hold_record()['generation']}
+                if disk is not None:
+                    result = self._swap_hold(command, disk)
+                else:
+                    result = self._service_hold(command)
             reply = {'success': True, 'status': 'Succeeded', 'state': result}
         except Converging as exc:
             reply = {'success': True, 'status': 'Converging', 'reasonCode': exc.reason,
@@ -1487,6 +1552,94 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                      'reason': str(exc), 'state': {}}
         reply['operationUuid'] = command.get('operationUuid') if isinstance(command, dict) else None
         return self._reply(reply)
+
+    def _service_hold(self, command):
+        try:
+            request = {'action': command.get('holdAction', 'acquire'),
+                       'operation_id': command.get('operationUuid'),
+                       'pool_generation': command.get('poolGeneration', '')}
+            # Only a cold-page direct destination asks for a writeback quota. A service
+            # without that field rejects it, so an ordinary hold must not carry it.
+            if request['action'] == 'acquire':
+                pages = int(command.get('writebackPages') or 0)
+                if pages > 0:
+                    request['writeback_pages'] = pages
+            return self._service('migration-hold', request)
+        except Rejected as exc:
+            if exc.reason == 'MIGRATION_HOLD_WAITING_FOR_IN_FLIGHT':
+                # A reclaim runs for a few seconds; the hold is taken between two of them.
+                raise Converging(exc.reason, 1)
+            raise
+
+    def _swap_backend_disk(self):
+        """The disk-swap backend's swap disk while it serves as this Host's only swap, or None."""
+        unit = self._service_unit_state() if self._managed_service_installed() else 'absent'
+        if unit not in ('inactive', 'failed', 'absent'):
+            return None
+        disk = self._swap_disk_manager(self._load_host_uuid()).current()
+        if not disk or disk.get('reasons') or not disk.get('uuid') or not disk.get('device'):
+            return None
+        return disk
+
+    def _swap_hold_record(self):
+        """This boot's hold record, or None."""
+        try:
+            with open(os.path.join(self.operation_dir, self.SWAP_MIGRATION_HOLDS)) as stream:
+                record = json.load(stream)
+        except (IOError, OSError) as exc:
+            if getattr(exc, 'errno', None) == errno.ENOENT:
+                return None
+            raise
+        except ValueError:
+            raise Rejected('SWAP_MIGRATION_HOLD_RECORD_INVALID')
+        if not isinstance(record, dict) or not isinstance(record.get('holds'), dict):
+            raise Rejected('SWAP_MIGRATION_HOLD_RECORD_INVALID')
+        return record if record.get('bootId') == self._current_boot_id() else None
+
+    def _swap_holds(self, generation=None):
+        """Holds taken in this boot (on this swap disk when given): operation id -> reserved bytes."""
+        record = self._swap_hold_record()
+        if record is None or (generation is not None and record.get('generation') != generation):
+            return {}
+        return dict(record['holds'])
+
+    def _swap_free_bytes(self, device):
+        with open(self.PROC_SWAPS_PATH) as stream:
+            swaps = [line.split() for line in stream.readlines()[1:] if line.strip()]
+        for fields in swaps:
+            if fields[0] == device:
+                return (int(fields[2]) - int(fields[3])) * 1024
+        raise Rejected('SWAP_DISK_NOT_ENABLED')
+
+    def _swap_hold(self, command, disk):
+        """A migration hold on the disk-swap backend: the swap disk is neither disabled nor replaced while
+        it is held. A destination also reserves room for its incoming cold pages (writebackPages)."""
+        action = command.get('holdAction', 'acquire')
+        operation = command.get('operationUuid')
+        if not self._valid_identifier(operation):
+            raise Rejected('MIGRATION_HOLD_OPERATION_REQUIRED')
+        generation = disk['uuid']
+        holds = self._swap_holds(generation)
+        if action == 'release':
+            holds.pop(operation, None)
+        elif action == 'acquire':
+            if command.get('poolGeneration') != generation:
+                raise Rejected('MIGRATION_HOLD_POOL_CHANGED')
+            pages = int(command.get('writebackPages') or 0)
+            if pages > 0:
+                reserved = pages * 4096
+                others = sum(value for key, value in holds.items() if key != operation)
+                if self._swap_free_bytes(disk['device']) - others < reserved:
+                    raise Rejected('MIGRATION_HOLD_SWAP_SPACE_INSUFFICIENT')
+                holds[operation] = reserved
+            else:
+                holds.setdefault(operation, 0)
+        else:
+            raise Rejected('INVALID_MIGRATION_HOLD_ACTION')
+        self._atomic_write(os.path.join(self.operation_dir, self.SWAP_MIGRATION_HOLDS), json.dumps(
+            {'bootId': self._current_boot_id(), 'generation': generation, 'holds': holds}).encode('utf-8'))
+        return {'operation_id': operation, 'pool_generation': generation, 'held': operation in holds,
+                'reserved_bytes': holds.get(operation, 0)}
 
     @kvmagent.replyerror
     def vm_efficiency(self, req):
@@ -2042,6 +2195,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 state = disks.inventory()
             elif action in ('prepare', 'disable'):
                 with self._host_lock(self._lock_wait(command)):
+                    if self._swap_holds():
+                        # A migration is moving cold pages to or from this swap disk.
+                        raise Rejected('SWAP_DISK_MIGRATION_HELD')
                     if action == 'prepare':
                         unit = self._service_unit_state() if self._managed_service_installed() else 'inactive'
                         if unit not in ('inactive', 'failed'):
@@ -2678,26 +2834,29 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         import libvirt
         from xml.etree import ElementTree
         boot = state.get('bootId')
-        pool = (state.get('zram') or {}).get('poolGeneration')
-        capability = {'supported': False, 'bootId': boot, 'poolGeneration': pool, 'backend': 'zram',
-                      'backendGeneration': pool, 'sourceRead': False, 'targetInstall': False}
+        reclaim = state.get('reclaim') or {}
+        # The disk-swap backend is named by its swap disk, never by a ZRAM pool generation.
+        swap = reclaim.get('generation') if reclaim.get('backend') == 'swap' else None
+        pool = None if swap else (state.get('zram') or {}).get('poolGeneration')
+        capability = {'supported': False, 'bootId': boot, 'poolGeneration': pool, 'backend': 'swap' if swap else 'zram',
+                      'backendGeneration': swap or pool, 'sourceRead': False, 'targetInstall': False}
 
         def refuse(reason):
             capability.update(supported=False, reasonCode=reason, sourceRead=False, sourceReasonCode=reason,
                               targetInstall=False, targetReasonCode=reason)
             capability.pop('protocol', None)
             return capability
-        if not boot or not pool:
+        if not boot or not (swap or pool):
             self._swap_direct_capability_cache = None
             return refuse('SWAP_DIRECT_HOST_IDENTITY_UNKNOWN' if not boot else 'SWAP_DIRECT_MANAGED_POOL_REQUIRED')
         try:
             if platform.machine() != 'x86_64' or os.sysconf('SC_PAGE_SIZE') != 4096:
                 raise Rejected('SWAP_DIRECT_PAGE_SIZE_UNSUPPORTED')
             native = (state.get('zram') or {}).get('pool') or {}
-            if native.get('pool_generation') != pool:
+            if not swap and native.get('pool_generation') != pool:
                 raise Rejected('SWAP_DIRECT_POOL_IDENTITY_CHANGED')
             daemon = self._swap_direct_process_generation(linux.get_libvirtd_pid())
-            key = (boot, pool, daemon)
+            key = (boot, swap or pool, daemon)
             if boot != self._current_boot_id():
                 raise Rejected('SWAP_DIRECT_HOST_IDENTITY_UNKNOWN')
             marker = self._swap_direct_libvirt_cache
@@ -2725,17 +2884,23 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             if not marker[3]:
                 refuse('SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED')
             else:
-                device = native.get('device')
-                if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
-                        or self._read_service_config().get('device') != device:
-                    raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
+                if swap:
+                    disk = self._swap_backend_disk()
+                    if not disk or disk['uuid'] != swap:
+                        raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
+                    device, kernel_abi = disk['device'], self._swap_direct_swap_abi
+                else:
+                    device, kernel_abi = native.get('device'), self._swap_direct_kernel_abi
+                    if not isinstance(device, STRING_TYPES) or not re.match(r'^/dev/zram[0-9]+\Z', device) \
+                            or self._read_service_config().get('device') != device:
+                        raise Rejected('SWAP_DIRECT_MANAGED_DEVICE_REQUIRED')
                 device_stat = os.lstat(device)
                 if not stat.S_ISBLK(device_stat.st_mode):
                     raise Rejected('SWAP_DIRECT_BLOCK_DEVICE_REQUIRED')
                 capability.update(protocol=self.SWAP_DIRECT_PROTOCOL, sourceRead=True, sourceReasonCode=None,
                                   targetInstall=True, targetReasonCode=None)
                 try:
-                    self._swap_direct_kernel_abi(device, device_stat)
+                    kernel_abi(device, device_stat)
                 except (IOError, OSError) as exc:
                     if exc.errno != errno.ENOTTY:
                         raise
@@ -2818,7 +2983,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         try:
             disk = self._swap_disk_manager(self._load_host_uuid()).current()
             if disk and not disk['reasons'] and unit in ('inactive', 'failed', 'absent'):
-                state['reclaim'] = {'backend': 'swap'}
+                state['reclaim'] = {'backend': 'swap', 'generation': disk.get('uuid')}
             elif disk:
                 state['reclaim'] = {'reasons': disk['reasons'] or ['MEMORY_SERVICE_NOT_STOPPED']}
             elif zram.get('poolGeneration'):
@@ -2826,7 +2991,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         except Exception as exc:
             state['reclaim'] = {'reason': str(exc)}
         state['managed'] = unit == 'active'
-        state['vms'], state['inventoryComplete'] = self._complete_vm_inventory(native_vms)
+        state['vms'], state['inventoryComplete'] = self._complete_vm_inventory(
+            native_vms, swap=(state.get('reclaim') or {}).get('backend') == 'swap')
         state['capabilities']['swapDirect'] = self._swap_direct_capability(state)
         return state
 
@@ -2855,12 +3021,20 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             return 'stopped'
         return 'absent' if unit == 'absent' else 'unknown'
 
-    def _complete_vm_inventory(self, native_vms):
+    def _complete_vm_inventory(self, native_vms, swap=False):
         native_vms = native_vms if isinstance(native_vms, dict) else {}
         domains, complete = self._libvirt_vm_generations()
         if not complete:
             return native_vms, False
         inventory = dict((key, {'identityReason': 'VM_IDENTITY_UNAVAILABLE'}) for key in domains)
+        if domains and swap and not self._service_available():
+            # The disk-swap backend runs without the ZRAM service: a VM's running instance is its QEMU process.
+            for key in domains:
+                try:
+                    inventory[key] = {'instanceGeneration': self._qemu_instance_generation(key)}
+                except (Rejected, IOError, OSError, ValueError, IndexError):
+                    pass
+            return inventory, True
         if not domains or not self._service_available():
             return inventory, True
         # Batch by the existing transport byte budget, not a VM count limit.

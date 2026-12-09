@@ -3439,8 +3439,11 @@ def test_a_host_without_writeback_answers_the_query_also_without_a_readable_rece
 
 
 class FakeSwapDisks(object):
-    def __init__(self, refuse=None):
-        self.calls, self.refuse = [], refuse
+    def __init__(self, refuse=None, disk=None):
+        self.calls, self.refuse, self.disk = [], refuse, disk
+
+    def current(self):
+        return self.disk
 
     def inventory(self):
         self.calls.append(('inventory',))
@@ -4078,7 +4081,7 @@ def test_host_observation_publishes_negative_direct_gate_without_preflight(direc
     plugin, service, world, _, _, _, _, _, _, _ = direct_host
     world['xml'] = '<capabilities><host/></capabilities>'
     monkeypatch.setattr(plugin, '_observe_ksm', lambda: {})
-    monkeypatch.setattr(plugin, '_complete_vm_inventory', lambda native: ({}, True))
+    monkeypatch.setattr(plugin, '_complete_vm_inventory', lambda native, swap=False: ({}, True))
     state = MemoryOptimizationPlugin._observe(plugin)
     capability = state['capabilities']['swapDirect']
     reason = 'SWAP_DIRECT_LIBVIRT_CAPABILITY_UNCONFIRMED'
@@ -5074,3 +5077,203 @@ def test_vm_reclaim_readback_cannot_claim_a_replaced_instance(host, monkeypatch)
                'expectedInstanceGeneration': 'g1', 'participation': 'deny'}
     reply = json.loads(plugin.vm_efficiency({'body': json.dumps(command)}))
     assert not reply['success'] and reply['reasonCode'] == 'VM_POLICY_READBACK_MISMATCH'
+
+
+SWAP = 'c0ffee00-0000-4000-8000-000000000001'
+SWAP_DISK = {'device': '/dev/nvme1n1', 'uuid': SWAP, 'stage': 'ACTIVE', 'reasons': []}
+
+
+@pytest.fixture
+def swap_host(host, tmp_path, monkeypatch):
+    """A Host reclaiming to its swap disk: the ZRAM service is stopped."""
+    import stat
+    plugin, service, world = host
+    world['unit'] = 'inactive'
+    disks = FakeSwapDisks(disk=dict(SWAP_DISK))
+    monkeypatch.setattr(plugin, '_swap_disk_manager', lambda host_uuid: disks)
+    swaps = tmp_path / 'swap-backend-swaps'
+    # 4 GiB swap disk with 1 GiB in use.
+    swaps.write_text('Filename Type Size Used Priority\n/dev/nvme1n1 partition %d %d -2\n' % (4 << 20, 1 << 20))
+    monkeypatch.setattr(plugin, 'PROC_SWAPS_PATH', str(swaps))
+    original_lstat = os.lstat
+    monkeypatch.setattr(module.os, 'lstat', lambda path, *args, **kwargs:
+                        SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=66305, st_ino=2)
+                        if path == '/dev/nvme1n1' else original_lstat(path, *args, **kwargs))
+    return plugin, service, world, disks, swaps
+
+
+def swap_hold(plugin, action='acquire', operation=OPERATION, generation=SWAP, pages=None):
+    command = dict(hostUuid=HOST, operationUuid=operation, resourceUuid='v' * 32, holdAction=action,
+                   poolGeneration=generation)
+    if pages is not None:
+        command['writebackPages'] = str(pages)
+    return json.loads(plugin.migration_hold({module.http.REQUEST_BODY: json.dumps(command)}))
+
+
+def test_a_swap_backend_migration_hold_is_kept_by_the_agent_and_blocks_swap_disk_changes(swap_host):
+    plugin, service, world, disks, _ = swap_host
+    other = 'f' * 32
+    assert swap_hold(plugin)['status'] == 'Succeeded'
+    # The ZRAM service is stopped: the Agent keeps the hold itself.
+    assert [action for action, _ in service.calls if action == 'migration-hold'] == []
+    for action in ('disable', 'prepare'):
+        refused = swap_disk_request(plugin, action=action, candidateId='candidate:x')
+        assert (refused['success'], refused['reasonCode']) == (False, 'SWAP_DISK_MIGRATION_HELD')
+    assert disks.calls == []
+    # A destination reserves its incoming cold pages: 3 GiB are free on the disk.
+    assert swap_hold(plugin, pages=(2 << 30) // 4096)['status'] == 'Succeeded'
+    refused = swap_hold(plugin, operation=other, pages=(2 << 30) // 4096)
+    assert (refused['status'], refused['reasonCode']) == ('Failed', 'MIGRATION_HOLD_SWAP_SPACE_INSUFFICIENT')
+    assert swap_hold(plugin, operation=other, pages=(1 << 30) // 4096)['status'] == 'Succeeded'
+    stale = swap_hold(plugin, operation='e' * 32, generation='another-disk')
+    assert (stale['status'], stale['reasonCode']) == ('Failed', 'MIGRATION_HOLD_POOL_CHANGED')
+    assert swap_hold(plugin, action='release')['status'] == 'Succeeded'
+    assert swap_hold(plugin, action='release', operation=other)['status'] == 'Succeeded'
+    assert swap_disk_request(plugin, action='disable')['success'] is True
+    assert disks.calls == [('disable',)]
+
+
+def test_a_swap_disk_that_turned_unhealthy_still_releases_its_hold(swap_host):
+    plugin, service, world, disks, _ = swap_host
+    assert swap_hold(plugin)['status'] == 'Succeeded'
+    # Say another swap device became active: the disk no longer serves as the backend.
+    disks.disk['reasons'] = ['OTHER_SWAP_ACTIVE']
+    assert swap_hold(plugin, action='release')['status'] == 'Succeeded'
+    assert [action for action, _ in service.calls if action == 'migration-hold'] == []
+    assert plugin._swap_holds() == {}
+    disks.disk['reasons'] = []
+    assert swap_disk_request(plugin, action='disable', candidateId='candidate:x').get('reasonCode') \
+        != 'SWAP_DISK_MIGRATION_HELD'
+
+
+def test_a_swap_backend_hold_does_not_survive_a_reboot(swap_host):
+    plugin, service, world, disks, _ = swap_host
+    assert swap_hold(plugin)['status'] == 'Succeeded'
+    plugin._current_boot_id = lambda: 'next-boot'
+    assert swap_disk_request(plugin, action='disable')['success'] is True
+
+
+def test_the_disk_swap_backend_is_reported_with_its_swap_disk_generation(swap_host, monkeypatch):
+    plugin, service, world, disks, _ = swap_host
+    monkeypatch.setattr(plugin, '_observe_ksm', lambda: {})
+    monkeypatch.setattr(plugin, '_unit_properties', lambda *args: {})
+    monkeypatch.setattr(plugin, '_complete_vm_inventory', lambda native, swap=False: ({}, True))
+    monkeypatch.setattr(plugin, '_observed_control', lambda unit, zram: 'drained')
+    monkeypatch.setattr(plugin, '_no_recorded_pool', lambda: True)
+    monkeypatch.setattr(plugin, '_swap_direct_capability', lambda state: {})
+    state = MemoryOptimizationPlugin._observe(plugin)
+    assert state['reclaim'] == {'backend': 'swap', 'generation': SWAP}
+
+
+def test_swap_direct_capability_of_the_disk_swap_backend(direct_host, monkeypatch):
+    import errno
+    import stat
+    plugin, service, world, state, conn, query, kernel, _, _, _ = direct_host
+    state = {'bootId': 'boot', 'reclaim': {'backend': 'swap', 'generation': SWAP}, 'zram': {'poolGeneration': 'none'}}
+    monkeypatch.setattr(plugin, '_swap_backend_disk', lambda: dict(SWAP_DISK))
+    original_lstat = module.os.lstat
+    monkeypatch.setattr(module.os, 'lstat', lambda path, *args, **kwargs:
+                        SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=66305, st_ino=2)
+                        if path == '/dev/nvme1n1' else original_lstat(path, *args, **kwargs))
+    swap_abi = Mock()
+    monkeypatch.setattr(plugin, '_swap_direct_swap_abi', swap_abi)
+    capability = plugin._swap_direct_capability(state)
+    assert (capability['backend'], capability['backendGeneration'], capability['poolGeneration']) == ('swap', SWAP, None)
+    assert (capability['sourceRead'], capability['targetInstall'], capability['supported']) == (True, True, True)
+    swap_abi.assert_called_once()
+    kernel.assert_not_called()
+    plugin._swap_direct_capability_cache = None
+    swap_abi.side_effect = IOError(errno.ENOTTY, 'not a zs kernel')
+    capability = plugin._swap_direct_capability(state)
+    assert (capability['sourceRead'], capability['targetInstall']) == (True, False)
+    assert capability['targetReasonCode'] == 'SWAP_DIRECT_KERNEL_ABI_UNSUPPORTED'
+
+
+def test_swap_direct_preflight_on_the_disk_swap_backend(preflight_host, swap_host, monkeypatch):
+    plugin, world, zram_abi, qemu, state, vm = preflight_host
+    _, service, _, disks, swaps = swap_host
+    gib = 1 << 30
+    # The ZRAM service is stopped: the VM's instance is its QEMU process, as the observation reports it.
+    state = dict(state, reclaim={'backend': 'swap', 'generation': SWAP}, vms={vm: {'instanceGeneration': 'qemu:902:55'}})
+    swap_abi = Mock()
+    monkeypatch.setattr(plugin, '_swap_direct_swap_abi', swap_abi)
+    stopped = Mock(side_effect=IOError(errno.ENOENT, 'no service socket'))
+    monkeypatch.setattr(plugin, '_service', stopped)
+    command = {'operationUuid': OPERATION, 'poolGeneration': SWAP, 'resourceUuid': vm, 'swapDirectSource': True,
+               'swapDirectMode': 'source', 'expectedInstanceGeneration': 'qemu:902:55'}
+    with pytest.raises(Rejected, match='SWAP_DIRECT_MIGRATION_HOLD_MISSING'):
+        plugin._swap_direct_preflight(command, state)
+    assert swap_hold(plugin)['status'] == 'Succeeded'
+    result = plugin._swap_direct_preflight(command, state)
+    assert (result['backend'], result['backendGeneration'], result['poolGeneration']) == ('swap', SWAP, SWAP)
+    assert result['instanceGeneration'] == 'qemu:902:55'
+    with pytest.raises(Rejected, match='SWAP_DIRECT_VM_IDENTITY_CHANGED'):
+        plugin._swap_direct_preflight(dict(command, expectedInstanceGeneration='qemu:902:54'), state)
+    assert (result['device'], result['rdev'], result['compressor'], result['swapType']) == (None, '66305', None, 3)
+    assert result['coldPoolBytes'] == result['coldBytes'] == str(1 << 20)
+    assert 'backingPages' not in result
+    swap_abi.assert_not_called(); zram_abi.assert_not_called()
+    full = plugin._swap_direct_preflight(dict(command, swapDirectMode='full'), state)
+    assert full['backend'] == 'swap' and 'backingPages' not in full
+    swap_abi.assert_called_once(); zram_abi.assert_not_called()
+    with pytest.raises(Rejected, match='SWAP_DIRECT_POOL_IDENTITY_CHANGED'):
+        plugin._swap_direct_preflight(dict(command, poolGeneration='another-disk'), state)
+    # A destination: 3 GiB free, 1 GiB reserved by another incoming migration.
+    world['vm_identities'] = {}
+    assert swap_hold(plugin, operation='f' * 32, pages=gib // 4096)['status'] == 'Succeeded'
+    incoming = {'operationUuid': OPERATION, 'poolGeneration': SWAP, 'resourceUuid': vm, 'swapDirectSource': False,
+                'swapDirectMemoryBytes': str(gib), 'swapDirectColdBytes': str(2 * gib)}
+    empty = dict(state, vms={})
+    monkeypatch.setattr(plugin, '_libvirt_vm_generations', lambda: ({}, True))
+    assert plugin._swap_direct_preflight(incoming, empty)['supported'] is True
+    # The VM started here after the observation: libvirt is asked again, as the service would be.
+    monkeypatch.setattr(plugin, '_libvirt_vm_generations', lambda: ({vm: {}}, True))
+    with pytest.raises(Rejected, match='SWAP_DIRECT_DESTINATION_VM_PRESENT'):
+        plugin._swap_direct_preflight(incoming, empty)
+    monkeypatch.setattr(plugin, '_libvirt_vm_generations', lambda: ({}, True))
+    with pytest.raises(Rejected, match='SWAP_DIRECT_DESTINATION_CAPACITY_INSUFFICIENT'):
+        plugin._swap_direct_preflight(dict(incoming, swapDirectColdBytes=str(2 * gib + 4096)), empty)
+    swaps.write_text(swaps.read_text() + '/dev/zram0 partition 1024 0 100\n')
+    with pytest.raises(Rejected, match='SWAP_DIRECT_EXCLUSIVE_SWAP_REQUIRED'):
+        plugin._swap_direct_preflight(incoming, empty)
+    stopped.assert_not_called()
+
+
+def test_a_disk_swap_host_reports_each_vm_instance_by_its_qemu_process(swap_host, monkeypatch):
+    plugin, service, world, disks, _ = swap_host
+    vm, gone = '3' * 32, '4' * 32
+    monkeypatch.setattr(plugin, '_libvirt_vm_generations', lambda: ({vm: {}, gone: {}}, True))
+    monkeypatch.setattr(plugin, '_service_available', lambda: False)
+    monkeypatch.setattr(module.linux, 'get_vm_pid', lambda uuid: '902' if uuid == vm else None, raising=False)
+    real = MemoryOptimizationPlugin._swap_direct_process_generation
+    monkeypatch.setattr(plugin, '_swap_direct_process_generation',
+                        lambda pid, emulator=None: (int(pid), '55') if pid else real(pid))
+    inventory, complete = plugin._complete_vm_inventory({}, swap=True)
+    assert complete and inventory[vm] == {'instanceGeneration': 'qemu:902:55'}
+    assert inventory[gone] == {'identityReason': 'VM_IDENTITY_UNAVAILABLE'}
+    # Without the disk-swap backend, a stopped service still leaves the instance unknown.
+    inventory, _ = plugin._complete_vm_inventory({}, swap=False)
+    assert inventory[vm] == {'identityReason': 'VM_IDENTITY_UNAVAILABLE'}
+
+
+def test_swap_direct_swap_mode_names_both_swap_types_and_the_destination_disk(host, monkeypatch):
+    plugin, service, world = host
+    source = {'hostUuid': HOST, 'bootId': 'boot', 'poolGeneration': SWAP, 'instanceGeneration': 'vm-generation',
+              'device': None, 'rdev': '66305', 'swapType': 1, 'compressor': None, 'qemuSha256': 'qemu-hash',
+              'backendIdentity': {}, 'supported': True, 'backend': 'swap'}
+    queries = []
+    monkeypatch.setattr(plugin, '_swap_direct_preflight',
+                        lambda query, state, **kwargs: queries.append(query) or dict(source))
+    destination = dict(source, hostUuid='2' * 32, swapType=2, rdev='66306')
+    params = plugin.prepare_swap_direct('3' * 32, {'operationUuid': OPERATION, 'source': source,
+                                                   'destination': destination})
+    assert params == {'x-swap-direct': True, 'x-swap-direct-mode': 'swap', 'x-swap-direct-source-type': 1,
+                      'x-swap-direct-dest-type': 2, 'x-swap-direct-dest-rdev': 66306}
+    assert queries[-1]['swapDirectMode'] == 'full'
+    # Two different backends never move cold pages as cold pages.
+    with pytest.raises(Rejected, match='SWAP_DIRECT_PEER_NOT_PREPARED'):
+        plugin.prepare_swap_direct('3' * 32, {'operationUuid': OPERATION, 'source': source,
+                                              'destination': dict(destination, backend='zram', compressor='lzo')})
+    # A swap source reads its cold pages back like a ZRAM one.
+    assert plugin.prepare_swap_direct('3' * 32, {'operationUuid': OPERATION, 'mode': 'source', 'source': source}) == \
+        {'x-swap-direct': True, 'x-swap-direct-mode': 'source', 'x-swap-direct-source-type': 1}
