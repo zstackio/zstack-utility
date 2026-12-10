@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 import base64
+import io
 import os
 import struct
 import subprocess
+import tarfile
+import time
 
 import pytest
 
@@ -46,6 +49,53 @@ def test_valid_nvram_is_read(nvram_file):
 
     assert result.error is None
     assert base64.b64decode(result.contentBase64) == _var_store(0x2000)
+
+
+@pytest.mark.parametrize('failures', [0, 1, 5])
+def test_nvram_tar_retries_until_success(nvram_file, monkeypatch, failures):
+    data = _var_store()
+    _write(nvram_file, data)
+    calls = []
+
+    def run_tar(cmd):
+        calls.append('tar')
+        if calls.count('tar') <= failures:
+            return 2, '', 'cannot create archive'
+        proc = subprocess.run(cmd, shell=True, capture_output=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    monkeypatch.setattr(vm_host_file.bash, 'bash_roe', run_tar)
+    monkeypatch.setattr(time, 'sleep', calls.append)
+
+    result = _read(nvram_file)
+
+    assert calls == ['tar', 3] * failures + ['tar']
+    assert result.error is None
+    assert result.fileFormat == 'TarballGzip'
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(result.contentBase64))) as archive:
+        assert archive.extractfile(os.path.basename(nvram_file)).read() == data
+
+
+@pytest.mark.parametrize(('file_type', 'attempts'), [('NvRam', 6), ('TpmState', 1)])
+def test_tar_failure_returns_last_error(nvram_file, monkeypatch, file_type, attempts):
+    _write(nvram_file, _var_store())
+    calls = []
+
+    def fail_tar(cmd):
+        calls.append('tar')
+        attempt = calls.count('tar')
+        return attempt, '', 'archive failure %d' % attempt
+
+    monkeypatch.setattr(vm_host_file.bash, 'bash_roe', fail_tar)
+    monkeypatch.setattr(time, 'sleep', calls.append)
+    result = vm_host_file.VmHostFileTO()
+    result.type = file_type
+    result.path = nvram_file
+    vm_host_file.read_vm_host_file_targz(result)
+
+    assert calls == ['tar', 3] * (attempts - 1) + ['tar']
+    assert result.error.endswith('archive failure %d' % attempts)
+    assert not result.contentBase64
 
 
 @pytest.mark.parametrize(

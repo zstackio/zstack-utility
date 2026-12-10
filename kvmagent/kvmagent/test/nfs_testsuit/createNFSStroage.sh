@@ -1,4 +1,6 @@
-yum -y install nfs-utils rpcbind
+if ! rpm -q nfs-utils rpcbind >/dev/null; then
+    yum -y install nfs-utils rpcbind || exit 1
+fi
 [ ! -d /nfs_root ] && mkdir /nfs_root
 echo "/nfs_root *(rw,sync,no_root_squash)" >/etc/exports
 systemctl restart nfslock.service
