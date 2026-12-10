@@ -3161,22 +3161,20 @@ IP_ADDR_LIST_CMD = "ip a | grep -E 'mtu| inet | inet6 '"
 
 def get_eth_ips():
     nics = shell.call(IP_ADDR_LIST_CMD)
-    # Match by index because ip addr renders linked devices as name@parent.
-    names_by_index = {link.index: link.ifname for link in iproute.query_links()}
+    # Read the real name by index because ip addr can display name@parent.
+    names_by_index = dict(socket.if_nameindex())
     result = dict()
-    interf = None
+    interf = ''
 
     for i in nics.splitlines():
-        fields = i.split()
-        if not fields:
-            continue
-        if fields[0].endswith(':') and fields[0][:-1].isdigit():
+        fields = i.strip().split()
+        if i[:1].isdigit():
             interf = names_by_index.get(int(fields[0][:-1]))
             if interf is None:
                 continue
             status = True if re.findall(r'UP', i) else False
             result[interf] = Interface({'name':interf, 'status':status, 'ips':list()})
-        elif interf is not None and fields[0] in IP_ADDR_ADDRESS_FAMILIES:
+        elif interf and fields and fields[0] in IP_ADDR_ADDRESS_FAMILIES:
             result[interf].ips.append(fields[1].split('/')[0])
 
     return result

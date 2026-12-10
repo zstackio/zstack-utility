@@ -2,7 +2,6 @@
 import importlib.util
 import socket
 from pathlib import Path
-from types import SimpleNamespace
 
 from zstacklib.utils import network_ipv6
 from tests.unit.zstacklib.real_linux import load_real_linux
@@ -360,11 +359,7 @@ def test_get_ceph_mon_addr_keeps_ipv4_route_table(monkeypatch):
 
 def test_get_nics_by_cidr_matches_ipv6_addresses(monkeypatch):
     monkeypatch.setattr(linux.shell, 'call', lambda cmd: TEST_IP_ADDR_OUTPUT)
-    monkeypatch.setattr(linux.iproute, 'query_links', lambda: [
-        SimpleNamespace(index=1, ifname='lo'),
-        SimpleNamespace(index=2, ifname='ens3'),
-        SimpleNamespace(index=3, ifname='ens4'),
-    ])
+    monkeypatch.setattr(linux.socket, 'if_nameindex', lambda: [(1, 'lo'), (2, 'ens3'), (3, 'ens4')])
 
     assert linux.get_nics_by_cidr('fd00:172:24:249::/64') == [
         {'ens3': 'fd00:172:24:249::186'}
@@ -385,10 +380,8 @@ def test_get_nics_by_cidr_uses_kernel_interface_names(monkeypatch):
     inet 192.0.2.11/24 scope global eth2@backup
 """
     monkeypatch.setattr(linux.shell, 'call', lambda cmd: output)
-    monkeypatch.setattr(linux.iproute, 'query_links', lambda: [
-        SimpleNamespace(index=4, ifname='eth2.3926'),
-        SimpleNamespace(index=5, ifname='eth2'),
-        SimpleNamespace(index=6, ifname='eth2@backup'),
+    monkeypatch.setattr(linux.socket, 'if_nameindex', lambda: [
+        (4, 'eth2.3926'), (5, 'eth2'), (6, 'eth2@backup'),
     ])
 
     assert linux.get_nics_by_cidr('10.233.26.0/24') == [{'eth2.3926': '10.233.26.11'}]
