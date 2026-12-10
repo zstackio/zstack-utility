@@ -1,5 +1,6 @@
 import mock
 import os
+from oslo_concurrency import processutils
 
 from bm_instance_agent.common import utils as bm_utils
 from bm_instance_agent import exception
@@ -11,29 +12,46 @@ from bm_instance_agent.tests.unit import fake
 
 class TestCentOSDriver(base.TestCase):
 
+    @mock.patch('os.path.isdir', return_value=True)
     @mock.patch('oslo_concurrency.processutils.execute')
-    def test_reboot(self, mock_execute):
-        mock_execute.return_value = None, None
-        instance_obj = objects.BmInstanceObj.from_json(
-            bm_utils.camel_obj_to_snake(fake.BM_INSTANCE1))
-
+    def test_systemd_power_commands_do_not_wait_for_shutdown(self, mock_execute, mock_isdir):
         driver = centos.CentOSDriver()
-        driver.reboot(instance_obj)
+        driver.stop(None)
+        with mock.patch('bm_instance_agent.systems.linux.driver.open', mock.mock_open(read_data='0\n')):
+            driver.reboot(None)
+        mock_isdir.assert_called_with('/run/systemd/system')
+        self.assertEqual([mock.call('systemctl', '--no-block', 'poweroff'),
+                          mock.call('systemctl', '--no-block', 'reboot')], mock_execute.call_args_list)
 
-        cmd = ['shutdown', '-r', 'now']
-        mock_execute.assert_called_once_with(*cmd)
-
+    @mock.patch('os.path.isdir', return_value=False)
     @mock.patch('oslo_concurrency.processutils.execute')
-    def test_stop(self, mock_execute):
-        mock_execute.return_value = None, None
-        instance_obj = objects.BmInstanceObj.from_json(
-            bm_utils.camel_obj_to_snake(fake.BM_INSTANCE1))
-
+    def test_legacy_power_commands_without_systemd(self, mock_execute, mock_isdir):
         driver = centos.CentOSDriver()
-        driver.stop(instance_obj)
+        driver.stop(None)
+        driver.reboot(None)
+        self.assertEqual([mock.call('shutdown', '-h', 'now'), mock.call('shutdown', '-r', 'now')],
+                         mock_execute.call_args_list)
 
-        cmd = ['shutdown', '-h', 'now']
-        mock_execute.assert_called_once_with(*cmd)
+    @mock.patch('os.path.isdir', return_value=True)
+    @mock.patch('oslo_concurrency.processutils.execute')
+    def test_reboot_uses_loaded_kexec_kernel(self, mock_execute, mock_isdir):
+        with mock.patch('bm_instance_agent.systems.linux.driver.open', mock.mock_open(read_data='1\n')) as flag:
+            centos.CentOSDriver().reboot(None)
+        flag.assert_called_once_with('/sys/kernel/kexec_loaded')
+        mock_execute.assert_called_once_with('systemctl', '--no-block', 'kexec')
+
+    @mock.patch('os.path.isdir', return_value=True)
+    @mock.patch('oslo_concurrency.processutils.execute')
+    def test_power_commands_propagate_shutdown_error(self, mock_execute, mock_isdir):
+        driver = centos.CentOSDriver()
+        for action, verb in [(driver.stop, 'poweroff'), (driver.reboot, 'reboot')]:
+            mock_execute.reset_mock()
+            error = processutils.ProcessExecutionError(cmd='systemctl --no-block %s' % verb, exit_code=1, stderr='denied')
+            mock_execute.side_effect = error
+            with mock.patch('bm_instance_agent.systems.linux.driver.open', side_effect=IOError):
+                raised = self.assertRaises(processutils.ProcessExecutionError, action, None)
+            self.assertIs(error, raised)
+            mock_execute.assert_called_once_with('systemctl', '--no-block', verb)
 
     @mock.patch('bm_instance_agent.systems.linux.driver.open')
     @mock.patch('oslo_concurrency.processutils.execute')
