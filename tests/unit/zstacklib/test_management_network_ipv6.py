@@ -366,3 +366,15 @@ def test_get_nics_by_cidr_matches_ipv6_addresses(monkeypatch):
     assert linux.get_nics_by_cidr('172.24.192.0/20') == [
         {'ens3': '172.24.194.186'}
     ]
+
+
+def test_get_nics_by_cidr_returns_real_vlan_name(monkeypatch):
+    output = TEST_IP_ADDR_OUTPUT + """
+4: eth2.3926@eth2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP
+    inet 10.233.26.11/24 scope global eth2.3926
+    inet6 fd00:233:26::11/64 scope global
+"""
+    monkeypatch.setattr(linux.shell, 'call', lambda cmd: output)
+
+    assert linux.get_nics_by_cidr('10.233.26.0/24') == [{'eth2.3926': '10.233.26.11'}]
+    assert linux.get_nics_by_cidr('fd00:233:26::/64') == [{'eth2.3926': 'fd00:233:26::11'}]

@@ -3168,7 +3168,7 @@ def get_eth_ips():
     for i in nics.splitlines():
         fields = i.strip().split()
         if i.find(IP_ADDR_INTERFACE_MARKER) >= 0:
-            interf = re.findall(r':\ .*:\ ', i)[0].split(': ')[1]
+            interf = re.findall(r':\ .*:\ ', i)[0].split(': ')[1].split('@')[0]
             status = True if re.findall(r'UP', i) else False
             result[interf] = Interface({'name':interf, 'status':status, 'ips':list()})
         elif fields and fields[0] in IP_ADDR_ADDRESS_FAMILIES:
