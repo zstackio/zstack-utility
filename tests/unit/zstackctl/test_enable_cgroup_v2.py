@@ -78,7 +78,7 @@ def test_batch_queries_once_continues_after_failure_and_cleans_inventory(command
         inventory = Path(host.host_inventory).read_text()
         assert inventory == '%s ansible_host=%s\n' % (host.host, hosts[len(calls) - 1]['managementIp'])
         assert 'secret' not in inventory
-        result = {'rc': 0, 'stdout': 'args="ro systemd.unified_cgroup_hierarchy=1"'}
+        result = {'rc': 0, 'stdout': 'args="ro systemd.unified_cgroup_hierarchy=1 psi=1"'}
         if host.host == hosts[1]['uuid']:
             result = {'failed': True, 'msg': 'Host unreachable'}
         return SimpleNamespace(run=lambda: {'contacted': {host.host: result}})
@@ -119,7 +119,7 @@ def test_selected_hosts_are_scoped_and_deduplicated(command_module, command_args
     query.query.return_value = [dict(uuid=host_uuid, managementIp='192.0.2.1', username='root', port='22')]
     runner = Mock()
     runner.return_value.run.return_value = {
-        'contacted': {host_uuid: {'rc': 0, 'stdout': 'args="ro systemd.unified_cgroup_hierarchy=1"'}}}
+        'contacted': {host_uuid: {'rc': 0, 'stdout': 'args="ro systemd.unified_cgroup_hierarchy=1 psi=1"'}}}
     command_module['ZstackRunner'] = runner
     command_module['EnableCgroupV2Cmd']()(command_args)
     query.query.assert_called_once()
@@ -156,7 +156,7 @@ def test_invalid_uuid_is_rejected_before_query(command_module, command_args, fie
 def boot_script(command_module, tmp_path):
     script = command_module['EnableCgroupV2Cmd'].boot_script
     state = tmp_path / 'entries.json'
-    state.write_text(json.dumps(['ro quiet systemd.unified_cgroup_hierarchy=0', 'ro console=ttyS0']))
+    state.write_text(json.dumps(['ro quiet systemd.unified_cgroup_hierarchy=0', 'ro console=ttyS0 psi=0']))
     log = tmp_path / 'commands'
     commands = {
         'uname': '#!/bin/sh\necho "${HOST_ARCH:-x86_64}"\n',
@@ -181,8 +181,9 @@ if '--update-kernel=ALL' in args:
     if os.environ.get('WRITE_FAIL'):
         sys.exit(1)
     if not os.environ.get('IGNORE_UPDATE'):
-        flag = args[1].split('=', 1)[1]
-        entries = [' '.join([v for v in entry.split() if not v.startswith(flag.split('=')[0] + '=')] + [flag])
+        flags = args[1].split('=', 1)[1].split()
+        keys = [flag.split('=')[0] + '=' for flag in flags]
+        entries = [' '.join([v for v in entry.split() if not any(v.startswith(key) for key in keys)] + flags)
                    for entry in entries]
         state.write_text(json.dumps(entries))
 else:
@@ -203,14 +204,14 @@ def test_boot_update_is_idempotent_and_does_not_reboot(boot_script):
     first = subprocess.run(['/bin/sh', '-c', script], env=environment, capture_output=True, text=True)
     assert first.returncode == 0, first.stderr
     entries = json.loads(state.read_text())
-    assert entries == ['ro quiet systemd.unified_cgroup_hierarchy=1',
-                       'ro console=ttyS0 systemd.unified_cgroup_hierarchy=1']
+    assert entries == ['ro quiet systemd.unified_cgroup_hierarchy=1 psi=1',
+                       'ro console=ttyS0 systemd.unified_cgroup_hierarchy=1 psi=1']
     second = subprocess.run(['/bin/sh', '-c', script], env=environment, capture_output=True, text=True)
     assert second.returncode == 0, second.stderr
     assert json.loads(state.read_text()) == entries
     assert 'reboot' not in log.read_text()
     assert 'restart' not in script and '/sys/fs/cgroup' not in script
-    assert first.stdout == second.stdout and 'args="ro quiet systemd.unified_cgroup_hierarchy=1"' in first.stdout
+    assert first.stdout == second.stdout and 'args="ro quiet systemd.unified_cgroup_hierarchy=1 psi=1"' in first.stdout
 
 
 @pytest.mark.parametrize('overrides', [
@@ -253,6 +254,10 @@ def test_boot_write_or_verification_failure_is_not_success(boot_script, command_
     'args="systemd.unified_cgroup_hierarchy=1 systemd.unified_cgroup_hierarchy=1"',
     'args="systemd.unified_cgroup_hierarchy=1 systemd.unified_cgroup_hierarchy=0"',
     'args="systemd.unified_cgroup_hierarchy=1"\nargs="ro quiet"',
+    'args="systemd.unified_cgroup_hierarchy=1"',
+    'args="systemd.unified_cgroup_hierarchy=1 psi=0"',
+    'args="systemd.unified_cgroup_hierarchy=1 psi=1 psi=0"',
+    'args="systemd.unified_cgroup_hierarchy=1 psi=1"\nargs="ro systemd.unified_cgroup_hierarchy=1"',
 ])
 def test_incomplete_or_conflicting_boot_entries_are_not_success(command_module, command_args, boot_args):
     host_uuid = '1' * 32

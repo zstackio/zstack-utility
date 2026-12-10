@@ -3646,8 +3646,21 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         receipt = self._prepared_receipt()
         boot = receipt.get('host_boot_id')
         # The service activates only preparations of the current boot; an earlier one's device is gone.
-        return (receipt.get('stage') == 'APPLIED' and bool(receipt.get('pool_generation')) and
-                (not boot or boot == self._current_boot_id()))
+        if not (receipt.get('stage') == 'APPLIED' and bool(receipt.get('pool_generation')) and
+                (not boot or boot == self._current_boot_id())):
+            return False
+        # Once the service opened it, the preparation is spent: a later pause is an ordinary one.
+        state_dir = self._service_state_dir()
+        if state_dir is None or not receipt.get('request_id'):
+            return True
+        try:
+            with open(os.path.join(state_dir, 'maintenance-activations', 'activate-%s' % receipt['request_id'],
+                                   'receipt.json'), 'r') as stream:
+                activation = json.load(stream)
+        except (IOError, OSError, ValueError):
+            return True
+        return not (isinstance(activation, dict) and activation.get('stage') == 'UNPAUSED' and
+                    activation.get('pool_generation') == receipt.get('pool_generation'))
 
     def _activate_after_maintenance(self, generation):
         receipt = self._prepared_receipt()

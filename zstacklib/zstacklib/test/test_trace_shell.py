@@ -37,6 +37,11 @@ class TestTraceableShell(unittest.TestCase):
         r, o, e = self.shell.bash_progress_1("echo 'Hello, World!'", lambda x: x == 0)
         self.assertIn("Hello, World!", o)
 
+    def test_bash_progress_propagates_producer_failure(self):
+        runner = TraceableShell("test_id", int(time.time()) + 60)
+        rc, _, _ = runner.bash_progress_1("bash -c 'exit 4' | cat", lambda p: p, errorout=False, pipe_fail=True)
+        self.assertEqual(4, rc)
+
     def test_bash_roe(self):
         r, o, e = self.shell.bash_roe("echo 'Hello, World!'")
         self.assertIn("Hello, World!", o)

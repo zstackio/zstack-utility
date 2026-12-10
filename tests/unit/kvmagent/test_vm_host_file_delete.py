@@ -1,11 +1,18 @@
 # -*- coding: utf-8 -*-
 
+import base64
+import json
 import os
+import shlex
+import shutil
+import subprocess
 
 import pytest
 
+from kvmagent.plugins import vm_plugin
 from kvmagent.plugins.nvram import nvram, nvram_common
 from kvmagent.plugins.vms import tpm, vm_host_file
+from zstacklib.utils import http
 
 NVRAM_ROOT = '/var/lib/libvirt/qemu/nvram'
 VM_UUID = '05607bedecba455383b15721cc145c44'
@@ -115,9 +122,72 @@ class TestTpmStateHostFileDelete:
 
     def test_delete_keeps_snapshot_backup_when_state_left(self, tpm_folders, monkeypatch):
         folder, backup_folder = tpm_folders
-        monkeypatch.setattr(vm_host_file, 'write_vm_host_file', lambda to: None)
+        monkeypatch.setattr(vm_host_file, 'write_vm_host_file', lambda to, new_paths=None: None)
 
         tpm.TpmStateHostFile().write_file(delete_to(folder + '/', 'TpmState'))
 
         assert os.path.isdir(folder)
         assert os.path.isdir(backup_folder)
+
+
+@pytest.mark.parametrize('cleanup,existing,failure', [
+    (True, False, 'write'),
+    (True, True, 'write'),
+    (None, False, 'write'),
+    (True, False, None),
+    (True, False, 'cleanup'),
+    (True, False, 'validation'),
+])
+def test_batch_write_cleans_only_new_attachments(roots, tmp_path, monkeypatch, cleanup, existing, failure):
+    state = os.path.join(roots[1], VM_UUID_WITH_HYPHEN)
+    firmware = nvram_path(os.path.join(roots[0], VM_UUID + '-host-files'))
+    backup = state + '.snapshot-backup'
+    os.mkdir(backup)
+    if existing:
+        os.mkdir(state)
+
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'state').write_bytes(b'test state')
+    archive = shutil.make_archive(str(tmp_path / 'archive'), 'gztar', str(tmp_path), source.name)
+    with open(archive, 'rb') as f:
+        content = base64.b64encode(f.read()).decode('ascii')
+
+    monkeypatch.setattr(vm_host_file.bash, 'bash_roe', lambda cmd: (subprocess.call(shlex.split(cmd)), '', ''))
+    write_raw = vm_host_file._write_vm_host_file_with_raw_format
+    def write_firmware(path, data):
+        write_raw(path, data)
+        raise IOError('simulated firmware write failure')
+
+    if failure in ('write', 'cleanup'):
+        monkeypatch.setattr(vm_host_file, '_write_vm_host_file_with_raw_format', write_firmware)
+    if failure == 'cleanup':
+        remove = os.remove
+        def remove_file(path):
+            if path == firmware:
+                raise OSError('simulated cleanup failure')
+            remove(path)
+        monkeypatch.setattr(os, 'remove', remove_file)
+    if failure == 'validation':
+        monkeypatch.setattr(vm_host_file, 'ALLOWED_PATH_PREFIXS', [roots[1]])
+
+    body = {'hostFiles': [
+        {'type': 'TpmState', 'operation': 'Write', 'path': state + '/',
+         'fileFormat': 'TarballGzip', 'contentBase64': content},
+        {'type': 'NvRam', 'operation': 'Write', 'path': firmware,
+         'fileFormat': 'Raw', 'contentBase64': 'dGVzdA=='},
+    ]}
+    if cleanup is not None:
+        body['cleanupNewFilesOnFailure'] = cleanup
+    plugin = vm_plugin.VmPlugin.__new__(vm_plugin.VmPlugin)
+    result = json.loads(plugin.write_hostfile({http.REQUEST_BODY: json.dumps(body)}))
+    assert result['success'] == (failure is None), result.get('error')
+    if failure in ('write', 'cleanup'):
+        assert 'simulated firmware write failure' in result['error']
+    if failure == 'cleanup':
+        assert 'simulated cleanup failure' in result['error']
+    if failure == 'validation':
+        assert 'not in allowed path' in result['error']
+    assert os.path.isfile(os.path.join(state, 'state')) == (existing or not cleanup or not failure)
+    assert os.path.exists(firmware) == (not cleanup or failure in (None, 'cleanup'))
+    assert os.path.isdir(backup)

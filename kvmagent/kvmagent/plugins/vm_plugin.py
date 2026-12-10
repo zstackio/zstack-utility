@@ -1470,6 +1470,7 @@ class WriteVmHostFileContentCmd(kvmagent.AgentCommand):
     @log.sensitive_fields("hostFiles")
     def __init__(self):
         super(WriteVmHostFileContentCmd, self).__init__()
+        self.cleanupNewFilesOnFailure = False
         self.hostFiles = []  # type: list[vm_host_file.VmHostFileTO]
 
 class WriteVmHostFileContentResponse(kvmagent.AgentResponse):
@@ -9522,11 +9523,20 @@ class Vm(object):
             else:
                 e(interface, 'model', None, attrib={'type': 'e1000'})
 
-            if nic.driverType == 'virtio' and nic.vHostAddOn.queueNum != 1:
+            if nic.driverType == 'virtio' and getattr(nic, 'vHostAddOn', None) is not None:
+                queue_num = nic.vHostAddOn.queueNum
+                rx_size = nic.vHostAddOn.rxBufferSize
+                tx_size = nic.vHostAddOn.txBufferSize
                 if nic.type == "dpdkvhostuserclient":
-                    e(interface, 'driver', None, attrib={'queues': str(nic.vHostAddOn.queueNum), 'rx_queue_size': str(nic.vHostAddOn.rxBufferSize) if nic.vHostAddOn.rxBufferSize is not None else '1024', 'tx_queue_size': str(nic.vHostAddOn.txBufferSize) if nic.vHostAddOn.txBufferSize is not None else '1024'})
-                else:
-                    e(interface, 'driver', None, attrib={'name': 'vhost', 'txmode': 'iothread', 'ioeventfd': 'on', 'event_idx': 'off', 'queues': str(nic.vHostAddOn.queueNum), 'rx_queue_size': str(nic.vHostAddOn.rxBufferSize) if nic.vHostAddOn.rxBufferSize is not None else '1024', 'tx_queue_size': str(nic.vHostAddOn.txBufferSize) if nic.vHostAddOn.txBufferSize is not None else '1024'})
+                    driver_attrib = {
+                        'rx_queue_size': str(rx_size) if rx_size is not None else '1024',
+                        'tx_queue_size': str(tx_size) if tx_size is not None else '1024',
+                    }
+                    if queue_num is not None and queue_num != 1:
+                        driver_attrib['queues'] = str(queue_num)
+                    e(interface, 'driver', None, attrib=driver_attrib)
+                elif queue_num is not None and queue_num != 1:
+                    e(interface, 'driver', None, attrib={'name': 'vhost', 'txmode': 'iothread', 'ioeventfd': 'on', 'event_idx': 'off', 'queues': str(queue_num), 'rx_queue_size': str(rx_size) if rx_size is not None else '1024', 'tx_queue_size': str(tx_size) if tx_size is not None else '1024'})
 
         if nic.bootOrder is not None and nic.bootOrder > 0:
             e(interface, 'boot', None, attrib={'order': str(nic.bootOrder)})
@@ -15119,19 +15129,25 @@ host side snapshot files chian:
         cmd = jsonobject.loads(req[http.REQUEST_BODY])  # type: WriteVmHostFileContentCmd
         rsp = WriteVmHostFileContentResponse()
         errors = [] # type: list[str]
+        new_paths = [] if cmd.cleanupNewFilesOnFailure else None
 
         for host_file in cmd.hostFiles:
             try:
                 if host_file.type == 'NvRam':
-                    nvram.NvRamHostFile().write_file(host_file)
+                    nvram.NvRamHostFile().write_file(host_file, new_paths)
                 elif host_file.type == 'TpmState':
-                    tpm.TpmStateHostFile().write_file(host_file)
+                    tpm.TpmStateHostFile().write_file(host_file, new_paths)
                 else:
                     errors.append("invalid host file type: %s" % host_file.type)
             except Exception as e:
                 errors.append(str(e))
 
         if errors:
+            for path in reversed(new_paths or []):
+                try:
+                    vm_host_file.delete_vm_host_file(path, clean_empty_parents=False)
+                except (IOError, OSError) as e:
+                    errors.append("failed to clean up %s: %s" % (path, e))
             rsp.error = ','.join(errors)
             rsp.success = False
         return jsonobject.dumps(rsp)
