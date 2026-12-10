@@ -3155,23 +3155,28 @@ class Interface(object):
                 'name':self.name,
                 'ips':self.ips})
 
-IP_ADDR_INTERFACE_MARKER = 'mtu'
 IP_ADDR_ADDRESS_FAMILIES = ('inet', 'inet6')
 IP_ADDR_LIST_CMD = "ip a | grep -E 'mtu| inet | inet6 '"
 
 
 def get_eth_ips():
     nics = shell.call(IP_ADDR_LIST_CMD)
+    # Match by index because ip addr renders linked devices as name@parent.
+    names_by_index = {link.index: link.ifname for link in iproute.query_links()}
     result = dict()
-    interf = ''
+    interf = None
 
     for i in nics.splitlines():
-        fields = i.strip().split()
-        if i.find(IP_ADDR_INTERFACE_MARKER) >= 0:
-            interf = re.findall(r':\ .*:\ ', i)[0].split(': ')[1].split('@')[0]
+        fields = i.split()
+        if not fields:
+            continue
+        if fields[0].endswith(':') and fields[0][:-1].isdigit():
+            interf = names_by_index.get(int(fields[0][:-1]))
+            if interf is None:
+                continue
             status = True if re.findall(r'UP', i) else False
             result[interf] = Interface({'name':interf, 'status':status, 'ips':list()})
-        elif fields and fields[0] in IP_ADDR_ADDRESS_FAMILIES:
+        elif interf is not None and fields[0] in IP_ADDR_ADDRESS_FAMILIES:
             result[interf].ips.append(fields[1].split('/')[0])
 
     return result
