@@ -1689,6 +1689,34 @@ class TestDualStackEipSameNic(unittest.TestCase):
             eip_cmd, ns, eip.eipUuid, eip.ipVersion, eip.nicName
         )
 
+    def test_repeated_ipv4_apply_keeps_one_arp_mac_dnat(self):
+        eb_sim = _StatefulEbtablesSimulator()
+        eip = _make_eip()
+        original_format_list = eb_sim.format_list
+        legacy_dnat = (
+            "-p ARP --arp-ip-src 10.0.0.1 -j dnat "
+            "--to-dst 0:c:29:aa:bb:cc --dnat-target ACCEPT"
+        )
+
+        def legacy_format_list(chain=None, lx=False):
+            output = original_format_list(chain, lx)
+            return output.replace(
+                "-p ARP --arp-ip-src 10.0.0.1 -j dnat "
+                "--to-destination 00:0c:29:aa:bb:cc",
+                legacy_dnat,
+            )
+
+        def scenario(eip_cmd):
+            for _ in range(3):
+                self._apply(eip_cmd, eip)
+                rules = eb_sim.chains["eip-123456789_o-gw"]
+                dnat_rules = [rule for rule in rules if "-j dnat" in rule]
+                self.assertEqual(1, len(dnat_rules), "Repeated apply duplicated ARP MAC-DNAT")
+                self.assertLess(rules.index(dnat_rules[0]), rules.index("-p ARP -j DROP"))
+
+        with mock.patch.object(eb_sim, "format_list", side_effect=legacy_format_list):
+            self._run_with_sim(eb_sim, scenario)
+
     def test_ipv4_then_ipv6_eip_on_same_flat_nic_coexist_and_delete_independently(self):
         eb_sim = _StatefulEbtablesSimulator()
         eip4 = _make_eip(ipVersion=4)
