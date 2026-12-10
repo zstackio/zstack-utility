@@ -1093,15 +1093,16 @@ class CephAgent(object):
 
             logger.debug("content-length is: %s" % total)
 
-            _, _, err = shell.bash_progress_1('wget --no-check-certificate -O - %s 2>%s| rbd import '
+            rc, _, err = shell.bash_progress_1('wget --no-check-certificate -O - %s 2>%s| rbd import '
                                               '--image-format 2 - %s/%s ' % (quoted_url, PFILE, pool, tmp_image_name)
-                                              , _getProgress, pipe_fail=True)
+                                              , _getProgress, errorout=False, pipe_fail=True)
+            if os.path.exists(PFILE):
+                os.remove(PFILE)
+            if rc:
+                raise Exception('image download failed, return code: %s, stderr: %s' % (rc, err))
             if err:
                 raise err
             actual_size = int(content_length)
-
-            if os.path.exists(PFILE):
-                os.remove(PFILE)
 
         elif url.scheme == 'sftp':
             port = (url.port, 22)[url.port is None]

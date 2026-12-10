@@ -458,7 +458,9 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
 
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
             vm_uuid = cmd.nicVmInstanceUuidMap.__dict__.get(nicName, None)
-            vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall, ifaceId=self._get_iface_id(cmd, nicName))
+            vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall,
+                          ifaceId=self._get_iface_id(cmd, nicName),
+                          txSteering=self._get_tx_steering(cmd, nicName))
         rsp = OvnAddPortResponse()
 
         return jsonobject.dumps(rsp)
@@ -621,8 +623,13 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
                 vsctl.delVnic(localVnic)
 
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
+            explicit_mode = self._get_explicit_tx_steering(cmd, nicName)
             if nicName not in localVnics:
-                vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False, ifaceId=self._get_iface_id(cmd, nicName))
+                vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False,
+                              ifaceId=self._get_iface_id(cmd, nicName),
+                              txSteering=explicit_mode or ovn.TX_STEERING_HASH)
+            elif explicit_mode is not None:
+                vsctl.ensureVnicTxSteering(nicName, txSteering=explicit_mode)
 
         return jsonobject.dumps(rsp)
 
@@ -637,6 +644,22 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
         if iface_id is None or str(iface_id).strip() == "":
             return None
         return ovn.normalizeInterfaceId(iface_id)
+
+    def _get_explicit_tx_steering(self, cmd, nicName):
+        tx_steering_map = getattr(cmd, "txSteeringMap", None)
+        raw_mode = None
+        if tx_steering_map is not None:
+            if isinstance(tx_steering_map, dict):
+                raw_mode = tx_steering_map.get(nicName, None)
+            else:
+                raw_mode = getattr(tx_steering_map, "__dict__", {}).get(nicName, None)
+        if raw_mode is None or str(raw_mode).strip() == "":
+            return None
+        return ovn.normalizeTxSteering(raw_mode)
+
+    def _get_tx_steering(self, cmd, nicName):
+        explicit_mode = self._get_explicit_tx_steering(cmd, nicName)
+        return explicit_mode if explicit_mode is not None else ovn.TX_STEERING_HASH
 
     @kvmagent.replyerror
     @bash.in_bash

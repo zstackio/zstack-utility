@@ -16,6 +16,7 @@ from zstacklib.utils import lock
 from zstacklib.utils import log
 from zstacklib.utils import network_ipv6
 from zstacklib.utils import shell
+from zstacklib.utils.thirdparty_ceph import RbdDeviceOperator
 
 from kvmagent import kvmagent
 from kvmagent.plugins.bmv2_gateway_agent import exception
@@ -85,6 +86,8 @@ class BaremetalV2GatewayAgentPlugin(kvmagent.KvmAgent):
     BM_GET_ACCESS_PATH_INFO_PATH = '/baremetal_gateway_agent/v2/instance/volume/access/path/info/get'
     BM_CHECK_PROVISION_IP_PATH = \
         '/baremetal_gateway_agent/v2/instance/provision_ip/check'
+    BM_RETIRE_PROVISION_IP_PATH = \
+        '/baremetal_gateway_agent/v2/instance/provision_ip/retire'
 
     BAREMETAL_LIB_DIR = '/var/lib/zstack/baremetalv2/'
     BAREMETAL_LOG_DIR = '/var/log/zstack/baremetalv2/'
@@ -476,6 +479,48 @@ class BaremetalV2GatewayAgentPlugin(kvmagent.KvmAgent):
     @linux.retry(times=3, sleep_time=6)
     def _reload_dnsmasq(self):
         shell.call('systemctl restart zstack-baremetal-dnsmasq')
+
+    def _remove_dnsmasq_host(self, instance_uuid, retired_ip):
+        def is_retired_host(line):
+            fields = line.strip().split(',')
+            return (
+                len(fields) >= 4
+                and fields[1] == retired_ip
+                and 'set:' + instance_uuid in fields[2:]
+            )
+
+        self._remove_dnsmasq_lines(self.DNSMASQ_HOSTS_PATH, is_retired_host)
+
+    def _remove_dnsmasq_lease(self, retired_ip):
+        self._remove_dnsmasq_lines(
+            self.DNSMASQ_LEASE_PATH,
+            lambda line: self._dnsmasq_lease_has_ip(line, retired_ip),
+        )
+
+    def _dnsmasq_lease_has_ip(self, line, ip):
+        fields = line.split()
+        return len(fields) >= 3 and fields[2] == ip
+
+    def _remove_dnsmasq_lines(self, path, is_retired):
+        if not os.path.exists(path):
+            return
+        with open(path) as f:
+            lines = f.readlines()
+        remaining = [line for line in lines if not is_retired(line)]
+        if len(remaining) == len(lines):
+            return
+        with tempfile.NamedTemporaryFile(
+            mode='w', dir=os.path.dirname(path), delete=False
+        ) as f:
+            temporary_path = f.name
+            try:
+                f.writelines(remaining)
+                f.flush()
+                shutil.copymode(path, temporary_path)
+                os.rename(temporary_path, path)
+            finally:
+                if os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
 
     @lock.lock('bm2-dnsmasq')
     def _create_dnsmasq_host(self, instance_obj):
@@ -1423,6 +1468,61 @@ class BaremetalV2GatewayAgentPlugin(kvmagent.KvmAgent):
         rsp.bmInstance = instance_obj
         return jsonobject.dumps(rsp)
 
+    @bm_utils.lock(name='baremetal_v2_volume_operator', timeout=600)
+    @kvmagent.replyerror
+    def retire_provision_ip(self, req):
+        instance_obj = BmInstanceObj.from_json(req)
+        command = jsonobject.loads(req[http.REQUEST_BODY])
+        retired_ip = command.retiredIp
+        if retired_ip == instance_obj.provision_ip or not any(
+            info.provision_ip == retired_ip
+            for info in instance_obj.extra_provision_nic_infos
+        ):
+            raise ValueError(
+                'retired IP must belong to a non-primary provision NIC'
+            )
+
+        volumes = (
+            list(VolumeObj.from_json_list(req))
+            if command.cleanupStorage
+            else []
+        )
+        if any(volume.token and not volume.monIp for volume in volumes):
+            raise ValueError(
+                'XSKY volume has no monitor IP; keep the retired IP reserved'
+            )
+        storage_connections = {}
+        for volume in volumes:
+            if volume.monIp and volume.token:
+                key = (volume.monIp, volume.token, volume.tpTimeout)
+                storage_connections.setdefault(key, set()).add(volume.path)
+        for (mon_ip, token, timeout), paths in storage_connections.items():
+            RbdDeviceOperator(mon_ip, token, timeout).revoke_client_ip(
+                retired_ip, paths
+            )
+
+        with lock.NamedLock('bm2-dnsmasq'):
+            self._remove_dnsmasq_host(instance_obj.uuid, retired_ip)
+            self._remove_dnsmasq_lease(retired_ip)
+            self._reload_dnsmasq()
+            with open(self.DNSMASQ_HOSTS_PATH) as f:
+                if any(
+                    line.split(',')[1] == retired_ip
+                    for line in f
+                    if ',' in line
+                ):
+                    raise ValueError('retired IP remains in dnsmasq hosts')
+            if os.path.exists(self.DNSMASQ_LEASE_PATH):
+                with open(self.DNSMASQ_LEASE_PATH) as f:
+                    if any(
+                        self._dnsmasq_lease_has_ip(line, retired_ip)
+                        for line in f
+                    ):
+                        raise ValueError(
+                            'retired IP remains in dnsmasq leases'
+                        )
+        return jsonobject.dumps(kvmagent.AgentResponse())
+
     def _destroy_instance(self, req):
         instance_obj = BmInstanceObj.from_json(req)
         volume_objs = VolumeObj.from_json_list(req)
@@ -1720,6 +1820,8 @@ class BaremetalV2GatewayAgentPlugin(kvmagent.KvmAgent):
         http_server.register_async_uri(self.BM_GET_ACCESS_PATH_INFO_PATH, self.get_access_path_info)
         http_server.register_async_uri(self.BM_CHECK_PROVISION_IP_PATH,
                                        self.check_provision_ip)
+        http_server.register_async_uri(self.BM_RETIRE_PROVISION_IP_PATH,
+                                       self.retire_provision_ip)
 
     def stop(self):
         pass
