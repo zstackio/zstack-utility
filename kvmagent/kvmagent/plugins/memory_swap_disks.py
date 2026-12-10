@@ -22,8 +22,15 @@ FSTAB = '/etc/fstab'
 FSTAB_MARK = '# zstack memory swap disk'
 # What swapoff must leave free after taking the swapped data back.
 SWAPOFF_MARGIN_BYTES = 2 << 30
+# A smaller disk adds no VM memory beyond what the Host keeps in reserve for disk swap.
+MINIMUM_CAPACITY_BYTES = 16 << 30
 NVME_DEVICE = re.compile(r'^/dev/nvme\d+n\d+(p\d+)?\Z')
 SIGNATURE_REASON = 'EXISTING_FILESYSTEM_OR_PARTITION_SIGNATURE'
+# /proc/swaps marks an enabled swap whose device node is gone.
+DELETED_DEVICE = re.compile(r'(\\040| )\(deleted\)\Z')
+KERNEL_SWAP_ERROR = re.compile(r'\[\s*(\d+\.\d+)\].*(?:Read|Write)-error on swap-device \((\d+:\d+):\d+\)')
+KERNEL_VM_OOM_KILL = re.compile(
+    r'\[\s*(\d+\.\d+)\].*oom-kill:.*task_memcg=[^,]*machine-qemu\\x2d\d+\\x2d([0-9a-f]{32})\.scope')
 # A command that rewrites or reads back a whole disk may take minutes.
 LONG_COMMAND_SECONDS = 3600
 
@@ -35,6 +42,20 @@ def _nvme_disk(device):
 def _same_disk(first, second):
     """Whether two NVMe devices are the same disk or a disk and one of its partitions."""
     return bool(first and second) and _nvme_disk(first) == _nvme_disk(second)
+
+
+def _kernel_log(run):
+    result = run(['dmesg'], timeout=10)
+    return (result.get('stdout') or '').splitlines() if result.get('returncode') == 0 else None
+
+
+def oom_killed_vms(run=None):
+    """The VMs the kernel killed for lack of memory, as far back as its log goes; None when it cannot be read."""
+    lines = _kernel_log(run or _run_command)
+    if lines is None:
+        return None
+    return [{'vmUuid': match.group(2), 'time': match.group(1)}
+            for match in (KERNEL_VM_OOM_KILL.search(line) for line in lines) if match]
 
 
 class Rejected(Exception):
@@ -87,6 +108,9 @@ class _LocalFiles(object):
 
 
 class SwapDisks(object):
+    # The change this Agent is running on a recorded disk; a record left by an interrupted one has none.
+    _changes = {}
+
     def __init__(self, host_uuid, record_path, runner=None, filesystem=None, probe=None, writeback_device=None):
         self.host_uuid = host_uuid
         # The ZRAM writeback disk in the service configuration, kept for ZRAM even while it is drained.
@@ -103,8 +127,24 @@ class SwapDisks(object):
         swaps = self._swaps()
         probe = self.probe(self.host_uuid) or {}
         disk = self._observe(record, swaps, probe) if record else None
+        change = self._changes.get(self.record_path) if disk else None
+        if change == 'prepare':
+            disk['reasons'] = []
+        elif change == 'disable':
+            disk['reasons'] = [r for r in disk['reasons'] if r != 'SWAP_DISK_PREPARATION_INCOMPLETE']
+            if 'usedBytes' not in disk and not disk['reasons']:
+                disk['reasons'] = ['SWAP_DISK_NOT_ENABLED']
+        if not record:
+            status = 'NOT_CONFIGURED'
+        elif change == 'prepare':
+            status = 'PREPARING'
+        else:
+            status = 'ACTIVE' if not disk['reasons'] else 'FAULT'
+        if status == 'ACTIVE':
+            disk['tuning'] = self._tuning_state(record, disk['device'])
         backing = self._zram_backing_devices()
-        candidates = [self._candidate(item, disk, backing) for item in probe.get('candidates') or []
+        candidates = [self._candidate(item, disk, backing, status, MINIMUM_CAPACITY_BYTES)
+                      for item in probe.get('candidates') or []
                       if isinstance(item, dict) and item.get('type') == 'block']
         reasons = []
         if record:
@@ -114,15 +154,11 @@ class SwapDisks(object):
             reasons.append('OTHER_SWAP_ACTIVE')
         if not record and not any(c['state'] in ('AVAILABLE', 'NEEDS_OVERWRITE_CONFIRMATION') for c in candidates):
             reasons.append('NO_ELIGIBLE_SWAP_DISK_CANDIDATE')
-        if not record:
-            status = 'NOT_CONFIGURED'
-        else:
-            status = 'ACTIVE' if not disk['reasons'] else 'FAULT'
         return {'hostUuid': self.host_uuid, 'status': status, 'swapDisk': disk, 'otherSwaps': others,
                 'candidates': candidates, 'probeStatus': probe.get('status'), 'probeReasons': probe.get('reasons') or [],
                 'canPrepare': not reasons, 'preparationReasons': reasons}
 
-    def _candidate(self, item, disk, backing):
+    def _candidate(self, item, disk, backing, status=None, minimum=0):
         stable = item.get('stableIdentity') or {}
         device = str(item.get('device') or '')
         reasons = [r for r in item.get('reasons') or [] if r != 'NEEDS_OFFLINE_PREPARATION']
@@ -133,8 +169,10 @@ class SwapDisks(object):
             reasons.append('ZRAM_WRITEBACK_BACKEND')
         if self.writeback_device and _same_disk(device, self.writeback_device):
             reasons.append('WRITEBACK_BACKEND_CONFIGURED')
+        if (item.get('capacityBytes') or 0) < minimum:
+            reasons.append('CAPACITY_BELOW_MINIMUM')
         if disk and item.get('device') == disk.get('device'):
-            state, reasons = ('ACTIVE' if not disk['reasons'] else 'FAULT'), list(disk['reasons'])
+            state, reasons = status, list(disk['reasons'])
         elif not reasons:
             state = 'AVAILABLE'
         elif reasons == [SIGNATURE_REASON]:
@@ -142,12 +180,17 @@ class SwapDisks(object):
         else:
             state = 'INELIGIBLE'
         return {'id': item.get('identity'), 'device': item.get('device'), 'byIdPath': item.get('byIdPath') or '',
-                'capacityBytes': item.get('capacityBytes'), 'serial': stable.get('serial') or '',
+                'capacityBytes': item.get('capacityBytes'), 'model': item.get('model') or '',
+                'serial': stable.get('serial') or '',
                 'wwn': stable.get('wwn') or '', 'state': state, 'reasons': sorted(set(reasons))}
 
     def current(self):
         record = self._record()
-        return self._observe(record, self._swaps()) if record else None
+        if not record:
+            return None
+        disk = self._observe(record, self._swaps())
+        disk['changing'] = self.record_path in self._changes
+        return disk
 
     def active_for_metrics(self):
         """Check our recorded swap without the full hardware inventory probe.
@@ -197,8 +240,11 @@ class SwapDisks(object):
 
     def _observe(self, record, swaps, probe=None):
         """Where the recorded disk is now and whether it is the enabled swap with our signature."""
-        disk = dict((key, record.get(key)) for key in ('device', 'byIdPath', 'serial', 'wwn', 'capacityBytes', 'uuid', 'stage'))
+        disk = dict((key, record.get(key)) for key in (
+            'device', 'byIdPath', 'model', 'serial', 'wwn', 'capacityBytes', 'uuid', 'stage'))
         disk['reasons'] = []
+        if record.get('ioError'):
+            disk['reasons'].append('SWAP_DISK_IO_ERROR')
         if record.get('stage') != 'ACTIVE':
             disk['reasons'].append('SWAP_DISK_PREPARATION_INCOMPLETE')
         try:
@@ -219,10 +265,43 @@ class SwapDisks(object):
             disk['reasons'].append('OTHER_SWAP_ACTIVE')
         if device in swaps:
             disk['usedBytes'] = swaps[device]
+            if self._last_io_error(device) not in (None, self._known_io_error(record)):
+                disk['reasons'].append('SWAP_DISK_IO_ERROR')
         elif not disk['reasons']:
             disk['reasons'].append('SWAP_DISK_NOT_ENABLED')
         disk['reasons'] = sorted(set(disk['reasons']))
         return disk
+
+    def _last_io_error(self, device):
+        """The kernel log time of the last swap error on this disk, or None without one.
+
+        The kernel names a partition's disk, the partition itself on newer versions.
+        """
+        numbers = set()
+        for name in (device, _nvme_disk(device)):
+            try:
+                numbers.add(self.files.read('/sys/class/block/%s/dev' % os.path.basename(name)).strip())
+            except (IOError, OSError):
+                pass
+        matches = [KERNEL_SWAP_ERROR.search(line) for line in _kernel_log(self.run) or []]
+        times = [match.group(1) for match in matches if match and match.group(2) in numbers]
+        return times[-1] if times else None
+
+    def _known_io_error(self, record):
+        """The last error this boot already had when the disk was prepared: it is not the new swap's."""
+        known = record.get('earlierIoError') or {}
+        return known.get('time') if known.get('bootId') == self._boot_id() else None
+
+    def _boot_id(self):
+        return self.files.read('/proc/sys/kernel/random/boot_id').strip()
+
+    def keep_io_error(self):
+        """Record an observed swap error: the kernel log drops it later and starts empty after a reboot."""
+        record = self._record()
+        if record and not record.get('ioError') and record.get('stage') == 'ACTIVE' \
+                and 'SWAP_DISK_IO_ERROR' in self._observe(record, self._swaps())['reasons']:
+            record['ioError'] = True
+            self._save(record)
 
     def _zram_backing_devices(self):
         devices = []
@@ -267,6 +346,22 @@ class SwapDisks(object):
     # ------------------------------------------------------------ changes
 
     def prepare(self, candidate_id, overwrite):
+        self._changes[self.record_path] = 'prepare'
+        try:
+            self._prepare(candidate_id, overwrite)
+        finally:
+            self._changes.pop(self.record_path, None)
+        return self.inventory()
+
+    def disable(self):
+        self._changes[self.record_path] = 'disable'
+        try:
+            self._disable()
+        finally:
+            self._changes.pop(self.record_path, None)
+        return self.inventory()
+
+    def _prepare(self, candidate_id, overwrite):
         inventory = self.inventory()
         if 'SWAP_DISK_ALREADY_CONFIGURED' in inventory['preparationReasons']:
             raise Rejected('SWAP_DISK_ALREADY_CONFIGURED')
@@ -283,9 +378,10 @@ class SwapDisks(object):
         device = chosen['byIdPath']
         # The signature is chosen and recorded before the disk changes: an interrupted preparation is a fault
         # that disable cleans up, wiping only a signature this preparation wrote.
-        record = {'stage': 'PREPARING', 'device': chosen['device'], 'byIdPath': chosen['byIdPath'], 'serial': chosen['serial'],
-                  'wwn': chosen['wwn'], 'capacityBytes': chosen['capacityBytes'], 'uuid': str(uuid.uuid4()),
-                  'originalTuning': {}}
+        record = {'stage': 'PREPARING', 'device': chosen['device'], 'byIdPath': chosen['byIdPath'], 'model': chosen['model'],
+                  'serial': chosen['serial'], 'wwn': chosen['wwn'], 'capacityBytes': chosen['capacityBytes'], 'uuid': str(uuid.uuid4()),
+                  'originalTuning': {},
+                  'earlierIoError': {'bootId': self._boot_id(), 'time': self._last_io_error(chosen['device'])}}
         self._save(record)
         # The disk the administrator chose is checked again just before it is written:
         # a by-id link that now names another disk stops the preparation.
@@ -306,12 +402,11 @@ class SwapDisks(object):
         record['stage'] = 'ACTIVE'
         self._save(record)
         self._tune(record, chosen['device'])
-        return self.inventory()
 
-    def disable(self):
+    def _disable(self):
         record = self._record()
         if not record:
-            return self.inventory()
+            return
         swaps = self._swaps()
         disk = self._observe(record, swaps)
         device = disk.get('device')
@@ -320,7 +415,16 @@ class SwapDisks(object):
         # A preparation or disable that stopped part way may have left no signature of its own to wipe.
         unfinished = record.get('stage') in ('PREPARING', 'DISABLING')
         if 'SWAP_DISK_NOT_FOUND' in disk['reasons']:
-            raise Rejected('SWAP_DISK_NOT_FOUND')
+            enabled = sorted(name for name in swaps if NVME_DEVICE.match(DELETED_DEVICE.sub('', name)))
+            if enabled:
+                # The kernel still uses the removed disk as swap: only a Host reboot releases it.
+                raise Rejected('SWAP_DISK_NOT_FOUND', {'enabledSwaps': enabled})
+            # The disk is gone and no longer swap: nothing is left to read back or to wipe.
+            if record.get('originalTuning'):
+                self._tune(record, None, restoring=True)
+            self._set_boot_entry(None)
+            self.files.remove(self.record_path)
+            return
         if 'SWAP_DISK_IDENTITY_MISMATCH' in disk['reasons']:
             raise Rejected('SWAP_DISK_IDENTITY_MISMATCH')
         if device in swaps:
@@ -333,7 +437,9 @@ class SwapDisks(object):
                     'swappedBytes': swaps[device], 'availableBytes': available, 'requiredBytes': required})
         path = record.get('byIdPath')
         signature = self._signature(path)
-        if signature is None or not signature and not unfinished:
+        # A disk with swap errors that is no longer swap is given up even if it cannot be read any more.
+        broken = signature is None and record.get('ioError') and device not in swaps
+        if not broken and (signature is None or not signature and not unfinished):
             # An unanswered probe keeps the record: the disk may still carry this preparation's signature.
             raise Rejected('SWAP_SIGNATURE_UNREADABLE')
         ours = signature == record['uuid']
@@ -370,7 +476,6 @@ class SwapDisks(object):
                 self._must(['wipefs', '-a', '-t', 'swap', target])
         self._set_boot_entry(None)
         self.files.remove(self.record_path)
-        return self.inventory()
 
     def _verified_device(self, record):
         """The kernel device of the recorded disk, checked against its identity just before it is written.
@@ -434,11 +539,40 @@ class SwapDisks(object):
             self._tune(record, device)
         return True
 
-    def _tune(self, record, device, restoring=False):
-        original = record.get('originalTuning', {})
+    def _tuning_state(self, record, device):
+        """Whether the Host settings disk swap needs are in effect, and those that are not."""
+        applied = record.get('appliedTuning') or {}
+        reasons = []
+        for name, path, _ in self._tuning_knobs(record, device):
+            if name not in applied:
+                reasons.append('SWAP_TUNING_NOT_APPLIED:' + name)
+                continue
+            try:
+                changed = applied[name] is None or self._tuning_value(name, path) != applied[name]
+            except (IOError, OSError, ValueError):
+                reasons.append('SWAP_TUNING_UNREADABLE:' + name)
+                continue
+            if changed:
+                # An administrator's value is kept, not overwritten.
+                reasons.append('SWAP_TUNING_CHANGED:' + name)
+        return {'applied': not reasons, 'reasons': reasons}
+
+    def _tuning_value(self, name, path):
+        value = self.files.read(path).strip()
+        if name == 'scheduler':
+            for token in value.split():
+                if token.startswith('[') and token.endswith(']'):
+                    return token[1:-1]
+            if value == 'none':
+                return value
+            raise ValueError('invalid scheduler: %s' % value)
+        return str(int(value))
+
+    def _tuning_knobs(self, record, device, restoring=False):
+        """(name, path, value) of each Host setting disk swap changes on this Host."""
         knobs = [('watermark_scale_factor', '/proc/sys/vm/watermark_scale_factor', '200')]
         if restoring:
-            minimum = original.get('min_free_kbytes')
+            minimum = record.get('originalTuning', {}).get('min_free_kbytes')
         else:
             # The validated guide specifies 1/2/3 GiB at 64/128/256 GB; leave smaller hosts alone.
             try:
@@ -455,17 +589,12 @@ class SwapDisks(object):
             queue = '/sys/block/%s/queue/' % os.path.basename(_nvme_disk(device))
             knobs.extend([('scheduler', queue + 'scheduler', 'mq-deadline'),
                           ('nr_requests', queue + 'nr_requests', '64')])
+        return knobs
 
-        def current(name, path):
-            value = self.files.read(path).strip()
-            if name == 'scheduler':
-                for token in value.split():
-                    if token.startswith('[') and token.endswith(']'):
-                        return token[1:-1]
-                if value == 'none':
-                    return value
-                raise ValueError('invalid scheduler: %s' % value)
-            return str(int(value))
+    def _tune(self, record, device, restoring=False):
+        original = record.get('originalTuning', {})
+        knobs = self._tuning_knobs(record, device, restoring)
+        current = self._tuning_value
 
         # Capture queue depth before switching scheduler, which can reset it.
         if not restoring:

@@ -2984,17 +2984,31 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             disk = self._swap_disk_manager(self._load_host_uuid()).current()
             if disk and not disk['reasons'] and unit in ('inactive', 'failed', 'absent'):
                 state['reclaim'] = {'backend': 'swap', 'generation': disk.get('uuid')}
+            elif disk and disk['changing']:
+                state['reclaim'] = {'reason': 'SWAP_DISK_OPERATION_IN_PROGRESS'}
             elif disk:
                 state['reclaim'] = {'reasons': disk['reasons'] or ['MEMORY_SERVICE_NOT_STOPPED']}
+                if 'SWAP_DISK_IO_ERROR' in disk['reasons']:
+                    self._keep_swap_disk_error()
             elif zram.get('poolGeneration'):
                 state['reclaim'] = {'backend': 'zram'}
         except Exception as exc:
             state['reclaim'] = {'reason': str(exc)}
+        state['oomKilledVms'] = memory_swap_disks.oom_killed_vms()
         state['managed'] = unit == 'active'
         state['vms'], state['inventoryComplete'] = self._complete_vm_inventory(
             native_vms, swap=(state.get('reclaim') or {}).get('backend') == 'swap')
         state['capabilities']['swapDirect'] = self._swap_direct_capability(state)
         return state
+
+    def _keep_swap_disk_error(self):
+        try:
+            with self._host_lock(wait_seconds=0):
+                self._swap_disk_manager(self._load_host_uuid()).keep_io_error()
+        except Converging:
+            pass  # The next observation records it.
+        except Exception as exc:
+            logger.warn('cannot record the swap disk error: %s' % exc)
 
     def _observed_control(self, unit, zram):
         if unit == 'active':

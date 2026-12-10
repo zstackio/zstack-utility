@@ -34,6 +34,8 @@ class Host(object):
         self.mem_available_kib = mem_available_kib
         self.links = {BY_ID: DEV}
         self.zram_backing = {}  # zram device name -> backing_dev
+        self.files.update({'/proc/sys/kernel/random/boot_id': 'boot-1\n', '/sys/class/block/nvme0n1/dev': '259:0\n'})
+        self.kernel_log = []
         self.commands = []
         self.fail = {}
 
@@ -85,6 +87,8 @@ class Host(object):
         if name in self.fail:
             return {'returncode': 1, 'stdout': '', 'stderr': self.fail[name]}
         device = self.links.get(argv[-1], argv[-1])
+        if name == 'dmesg':
+            return {'returncode': 0, 'stdout': '\n'.join(self.kernel_log), 'stderr': ''}
         if name == 'blkid':
             value = self.signatures.get(device)
             return {'returncode': 0 if value else 2, 'stdout': (value + '\n') if value else '', 'stderr': ''}
@@ -749,3 +753,124 @@ def test_unreadable_queue_depth_leaves_scheduler_unchanged():
     disks(host).prepare('candidate:' + DEV, False)
     assert DEV in host.swaps and host.files[host.queue + 'scheduler'] == '[none] mq-deadline'
     assert host.files['/proc/sys/vm/watermark_scale_factor'] == '200'
+
+
+def swap_error(seconds, device='259:0'):
+    return '[%s] Write-error on swap-device (%s:2048)' % (seconds, device)
+
+
+def test_a_removed_disk_that_is_no_longer_swap_is_given_up_and_another_can_be_prepared():
+    host = active_host()
+    host.links.clear()
+    host.candidates = []
+    host.swaps = {'/dev/nvme0n1\\040(deleted)': 12}
+    manager = disks(host)
+    with pytest.raises(swap.Rejected) as error:
+        manager.disable()
+    # The kernel keeps a removed swap disk until the Host reboots.
+    assert error.value.details == {'enabledSwaps': ['/dev/nvme0n1\\040(deleted)']}
+    assert manager.record_path in host.files
+
+    host.swaps.clear()
+    assert manager.disable()['status'] == 'NOT_CONFIGURED'
+    assert swap.FSTAB_MARK not in host.files['/etc/fstab']
+    assert host.files['/proc/sys/vm/watermark_scale_factor'] == '10'
+    assert not ran(host, 'wipefs') and not ran(host, 'swapoff')
+
+    by_id = '/dev/disk/by-id/nvme-NEW_PHLJ0002'
+    host.links[by_id] = DEV
+    host.signatures.clear()
+    host.candidates = [candidate(by_id=by_id, serial='PHLJ0002')]
+    assert manager.prepare('candidate:' + DEV, overwrite=False)['status'] == 'ACTIVE'
+
+
+def test_a_swap_error_is_a_fault_until_the_disk_is_disabled():
+    host = active_host()
+    manager = disks(host)
+    host.kernel_log = [swap_error('100.5', '252:0'), '[101.0] Write-error on swap-device (garbled']
+    assert manager.inventory()['status'] == 'ACTIVE'
+    host.kernel_log.append(swap_error('102.5'))
+    inventory = manager.inventory()
+    assert inventory['status'] == 'FAULT' and inventory['swapDisk']['reasons'] == ['SWAP_DISK_IO_ERROR']
+
+    manager.keep_io_error()
+    host.kernel_log = []
+    assert manager.current()['reasons'] == ['SWAP_DISK_IO_ERROR']
+    # After a reboot the disk is not enabled again by itself.
+    host.swaps.clear()
+    with pytest.raises(swap.Rejected) as error:
+        manager.restore()
+    assert error.value.reason == 'SWAP_DISK_IO_ERROR' and not ran(host, 'swapon')
+    # It can be given up even when its signature cannot be read any more.
+    host.fail['blkid'] = 'Input/output error'
+    assert manager.disable()['status'] == 'NOT_CONFIGURED' and not ran(host, 'wipefs')
+
+
+def test_an_error_from_before_the_preparation_is_not_the_new_swaps():
+    host = Host()
+    host.kernel_log = [swap_error('100.5')]
+    manager = disks(host)
+    assert manager.prepare('candidate:' + DEV, overwrite=False)['status'] == 'ACTIVE'
+    host.kernel_log = []
+    assert manager.inventory()['status'] == 'ACTIVE'
+    host.kernel_log = [swap_error('200.5')]
+    assert manager.inventory()['status'] == 'FAULT'
+
+
+def test_a_running_preparation_is_reported_as_preparing_and_a_running_disable_is_no_fault():
+    host = Host()
+    manager = disks(host)
+    seen = {}
+
+    def observe(argv, timeout):
+        if argv[0] in ('swapon', 'swapoff'):
+            manager.run = host.run
+            seen[argv[0]] = (manager.inventory(), manager.current())
+        return host.run(argv, timeout)
+    manager.run = observe
+    manager.prepare('candidate:' + DEV, overwrite=False)
+    inventory, current = seen['swapon']
+    assert inventory['status'] == 'PREPARING' and inventory['swapDisk']['reasons'] == []
+    assert inventory['candidates'][0]['state'] == 'PREPARING'
+    assert current['changing'] and 'SWAP_DISK_PREPARATION_INCOMPLETE' in current['reasons']
+
+    host.candidates = [candidate(reasons=['SYSTEM_OR_MOUNTED_DEVICE'])]
+    manager.run = observe
+    manager.disable()
+    assert seen['swapoff'][0]['status'] == 'ACTIVE'
+    assert manager.current() is None
+
+
+def test_a_disk_below_the_minimum_capacity_is_not_a_candidate_but_a_configured_one_is_restored():
+    host = Host([candidate(capacity=(16 << 30) - 1)])
+    item = disks(host).inventory()['candidates'][0]
+    assert item['state'] == 'INELIGIBLE' and item['reasons'] == ['CAPACITY_BELOW_MINIMUM']
+    assert disks(Host([candidate(capacity=16 << 30)])).inventory()['canPrepare'] is True
+    configured = active_host()
+    configured.candidates = [candidate(capacity=8 << 30)]
+    configured.swaps.clear()
+    assert disks(configured).restore() is True and DEV in configured.swaps
+
+
+def test_the_tuning_state_names_the_settings_not_in_effect():
+    host = active_host()
+    manager = disks(host)
+    assert manager.inventory()['swapDisk']['tuning'] == {'applied': True, 'reasons': []}
+    host.files['/proc/sys/vm/watermark_scale_factor'] = '50'
+    host.files.pop(host.queue + 'nr_requests')
+    assert manager.inventory()['swapDisk']['tuning'] == {
+        'applied': False, 'reasons': ['SWAP_TUNING_CHANGED:watermark_scale_factor', 'SWAP_TUNING_UNREADABLE:nr_requests']}
+    record = json.loads(host.files[manager.record_path])
+    record.pop('appliedTuning')
+    host.files[manager.record_path] = json.dumps(record)
+    assert 'SWAP_TUNING_NOT_APPLIED:scheduler' in manager.inventory()['swapDisk']['tuning']['reasons']
+
+
+def test_vms_killed_for_lack_of_memory_are_read_from_the_kernel_log():
+    kill = ('[%s] oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=emulator,mems_allowed=0,global_oom,'
+            'task_memcg=%s,task=%s,pid=15,uid=0')
+    vm = '/machine.slice/machine-qemu\\x2d12\\x2d' + HOST + '.scope/libvirt/emulator'
+    log = [kill % ('10.5', '/system.slice/sshd.service', 'sshd'), kill % (' 20.125', vm, 'qemu-kvm'), 'unrelated']
+    assert swap.oom_killed_vms(lambda argv, timeout: {'returncode': 0, 'stdout': '\n'.join(log)}) == [
+        {'vmUuid': HOST, 'time': '20.125'}]
+    assert swap.oom_killed_vms(lambda argv, timeout: {'returncode': 1}) is None

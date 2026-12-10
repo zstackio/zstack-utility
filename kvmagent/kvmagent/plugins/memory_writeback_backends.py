@@ -703,6 +703,7 @@ def probe_writeback_backends(host_uuid=None, service_backend=None, service_confi
             'state': 'NEEDS_OFFLINE_PREPARATION' if not reasons else 'INELIGIBLE',
             'reasons': reasons if reasons else ['NEEDS_OFFLINE_PREPARATION'],
             'transport': str(row.get('tran') or '').strip().lower(),
+            'model': str(row.get('model') or (parent or {}).get('model') or '').strip(),
             'stable_identity': stable_identity,
         }
 
