@@ -3163,9 +3163,10 @@ def get_eth_ips():
     nics = shell.call(IP_ADDR_LIST_CMD)
     names_by_index = {}
     if '@' in nics:
-        # ip addr can display name@parent. Get the real names in one dump.
-        links = json.loads(shell.call('ip -j link show'))
-        names_by_index = {link['ifindex']: link['ifname'] for link in links}
+        # One-line address records use the actual name, without the parent suffix.
+        names_by_index = dict(
+            line.split(None, 2)[:2] for line in shell.call('ip -o addr show').splitlines()
+        )
     result = dict()
     interf = ''
 
@@ -3174,7 +3175,7 @@ def get_eth_ips():
         if i[:1].isdigit():
             interf = fields[1][:-1]
             if '@' in interf:
-                interf = names_by_index.get(int(fields[0][:-1]))
+                interf = names_by_index.get(fields[0])
                 if interf is None:
                     continue
             status = True if re.findall(r'UP', i) else False
