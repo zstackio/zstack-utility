@@ -1957,7 +1957,7 @@ def _get_dev_route_info(src_dev):
         return None
 
     routes = []
-    r_out = shell.call("ip route show dev %s | grep via | sed 's/onlink//g'" % src_dev)
+    r_out = shell.call("ip route show dev %s | grep -v 'proto kernel' | sed 's/onlink//g'" % src_dev)
     for line in r_out.split('\n'):
         if line != "":
             routes.append(line)
@@ -2018,7 +2018,7 @@ def _restore_dev_route(dest_dev, route_info):
     for ip in route_info['ipv6_addresses']:
         _add_ip_address(ip, dest_dev, "inet6")
 
-    for r in route_info['routes']:
+    for r in sorted(route_info['routes'], key=lambda route: ' via ' in route):
         shell.call('ip route replace %s' % _route_with_dev(r, dest_dev))
     for r in route_info['direct_routes6']:
         shell.call('ip -6 route replace %s' % _build_ipv6_route(r, dest_dev))
