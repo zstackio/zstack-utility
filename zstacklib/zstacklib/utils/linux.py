@@ -3166,13 +3166,12 @@ def get_eth_ips():
         # One-line address records use the actual name, without the parent suffix.
         names_by_index = dict(
             line.split(' ', 2)[:2]
-            for line in shell.call('ip -o addr show').split('\n') if line
+            for line in shell.call('ip -o addr show').splitlines()
         )
     result = dict()
     interf = ''
 
-    # Unicode whitespace is allowed inside a Linux interface name.
-    for i in nics.split('\n'):
+    for i in nics.splitlines():
         fields = i.strip().split()
         if i[:1].isdigit():
             interf = i.split(' ', 2)[1][:-1]
