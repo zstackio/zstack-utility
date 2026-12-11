@@ -8291,17 +8291,39 @@ class VmPlugin(kvmagent.KvmAgent):
                 except:
                     logger.debug(linux.get_exception_stacktrace())
 
-        def check_volume():
-            # type: () -> tuple[bool, str]
+        def check_volume(expected_disk_name=None):
+            # type: (str) -> tuple[bool, str]
             vm = get_vm_by_uuid(vmUuid)
             target_install_path = task_spec.newVolume.installPath
             logger.debug("start checking for volume[install_path=%s] in the VM[uuid=%s]" % (target_install_path, vmUuid))
-            d, _ = vm._get_target_disk_by_path(target_install_path, is_exception=False)
+            d, disk_at_target = vm._get_target_disk_by_path(target_install_path, is_exception=False)
             if d is None:
                 return False, "fail to find disk[install_path=%s] in domain XML[VMUuid=%s]" % (target_install_path, vmUuid)
+            if expected_disk_name is not None and disk_at_target != expected_disk_name:
+                return False, "volume[install_path=%s] is on disk[%s] instead of disk[%s] in VM[uuid=%s]" % (
+                    target_install_path, disk_at_target, expected_disk_name, vmUuid)
 
             valid = check_install_path_by_qmp(vmUuid, d.alias.name_, target_install_path)
             return (True, None) if valid else (False, "fail to find disk[install_path=%s] in VM[uuid=%s] by qemu-monitor-command" % (target_install_path, vmUuid))
+
+        def abort_unfinished_copy_job(domain):
+            job = domain.blockJobInfo(disk_name, 0)
+            if not job or job.get('type') != libvirt.VIR_DOMAIN_BLOCK_JOB_TYPE_COPY:
+                return False
+
+            logger.warn("abort unfinished block copy job of vm[uuid:%s] disk[%s]: %s" % (vmUuid, disk_name, job))
+            domain.blockJobAbort(disk_name, 0)
+            if not linux.wait_callback_success(lambda _: not domain.blockJobInfo(disk_name, 0), timeout=60):
+                raise kvmagent.KvmError("block copy job of vm[uuid:%s] disk[%s] still exists after abort"
+                                        % (vmUuid, disk_name))
+            return True
+
+        def pivoted_to_new_volume():
+            try:
+                return check_volume(disk_name)[0]
+            except Exception as e:
+                logger.warn("failed to check volume of vm[uuid:%s] disk[%s]: %s" % (vmUuid, disk_name, e))
+                return False
 
         job_over = False
         @thread.AsyncThread
@@ -8320,7 +8342,8 @@ class VmPlugin(kvmagent.KvmAgent):
             _touch_qmp_socket()
 
         logger.info("start copying %s:%s to %s ..." % (vmUuid, disk_name, task_spec.newVolume.installPath))
-        with BlockCopyDaemon(task_spec, get_vm_by_uuid(vmUuid).domain, disk_name):
+        domain = get_vm_by_uuid(vmUuid).domain
+        with BlockCopyDaemon(task_spec, domain, disk_name):
             bandwidth = ' --bandwidth {}'.format(task_spec.bandwidth) if task_spec.bandwidth > 0 else ''
             cmd = 'virsh blockcopy --domain {} {} --xml {} --pivot --wait --transient-job --reuse-external{}'.format(
                 vmUuid, disk_name, disk_xml, bandwidth)
@@ -8332,11 +8355,31 @@ class VmPlugin(kvmagent.KvmAgent):
                 if 'non-file destination not supported' in shell_cmd.stderr:
                     shell_cmd.stderr = 'the current libvirt / qemu does not support migrating storage to ceph ' \
                                        'from the same host. Please upgrade to libvirt-4.9.0-22.gef3a393 / qemu-4.2.0 or higher'
-                logger.debug("block copy failed from %s:%s to %s: %s" % (vmUuid, disk_name, task_spec.newVolume.installPath, shell_cmd.stderr))
-                return False, shell_cmd.stderr
-            valid, errText = check_volume()
-            if not valid:
-                return False, errText
+                error = shell_cmd.stderr.strip()
+                if not error:
+                    rc = shell_cmd.return_code
+                    error = 'virsh blockcopy was killed by signal %d' % -rc if rc < 0 \
+                        else 'virsh blockcopy exited with return code %d' % rc
+                logger.debug("block copy failed from %s:%s to %s: %s" % (vmUuid, disk_name, task_spec.newVolume.installPath, error))
+                try:
+                    if abort_unfinished_copy_job(domain):
+                        return False, error
+                except Exception as e:
+                    error = '%s; %s' % (error, e)
+                    # Pivot may finish before abort; verify state before reporting failure.
+                    try:
+                        if domain.blockJobInfo(disk_name, 0):
+                            return False, error
+                    except Exception as recheck_error:
+                        return False, '%s; failed to recheck block job: %s' % (error, recheck_error)
+                if not pivoted_to_new_volume():
+                    return False, error
+                logger.warn("virsh blockcopy failed after vm[uuid:%s] disk[%s] pivoted to %s, treat it as success"
+                            % (vmUuid, disk_name, task_spec.newVolume.installPath))
+            else:
+                valid, errText = check_volume()
+                if not valid:
+                    return False, errText
 
         logger.info("completed copying %s:%s to %s ..." % (vmUuid, disk_name, task_spec.newVolume.installPath))
         return True, None
