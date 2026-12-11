@@ -2615,7 +2615,13 @@ class Vm(object):
             attributes['type'] = vol.deviceAddress.type
             e(disk_element, 'address', None, attributes)
         elif vol.deviceAddress and vol.deviceAddress.type == 'drive' and Vm._get_disk_address_type(bus) == 'drive':
-            e(disk_element, 'address', None, {'type': 'drive', 'controller': vol.deviceAddress.controller, 'unit': str(vol.deviceAddress.unit)})
+            saved = vol.deviceAddress
+            address = e(disk_element, 'address', None, {'type': 'drive', 'controller': saved.controller, 'unit': str(saved.unit)})
+            if bus == 'ide':
+                if saved.bus not in (None, ''):
+                    address.set('bus', str(saved.bus))
+                if saved.target not in (None, ''):
+                    address.set('target', str(saved.target))
         elif bus == 'scsi':
             occupied_units = vm_to_attach.get_occupied_disk_address_units(bus='scsi', controller=0) if vm_to_attach else []
             default_unit = Vm.get_device_unit(vol.deviceId)
