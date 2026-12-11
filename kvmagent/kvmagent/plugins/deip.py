@@ -833,7 +833,10 @@ class Eip(object):
             create_ebtable_rule_if_needed('nat', 'PREROUTING', '-p ARP -i {{PRI_ODEV}} -j {{PRI_ODEV_CHAIN}}')
             create_ebtable_rule_if_needed('nat', PRI_ODEV_CHAIN,
                                           "-p ARP --arp-op Request --arp-ip-dst {{NIC_IP}} -j arpreply --arpreply-mac {{NIC_MAC_IN_EBTALES}}", True)
-            create_ebtable_rule_if_needed('nat', PRI_ODEV_CHAIN, "-p ARP --arp-ip-src {{NIC_GATEWAY}} -j dnat --to-destination {{NIC_MAC}}")
+            create_ebtable_rule_if_needed(
+                'nat', PRI_ODEV_CHAIN,
+                "-p ARP --arp-ip-src {{NIC_GATEWAY}} -j dnat "
+                "--to-dst {{NIC_MAC_IN_EBTALES}} --dnat-target ACCEPT")
             create_ebtable_rule_if_needed('nat', PRI_ODEV_CHAIN, "-p ARP -j DROP")
 
             # cleanup legacy chain name (without eip- prefix)
