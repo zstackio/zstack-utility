@@ -806,6 +806,47 @@ def test_a_swap_error_is_a_fault_until_the_disk_is_disabled():
     assert manager.disable()['status'] == 'NOT_CONFIGURED' and not ran(host, 'wipefs')
 
 
+def test_a_disk_lost_while_enabled_stays_a_fault_after_it_returns_and_the_host_reboots():
+    host = active_host()
+    manager = disks(host)
+    host.links.clear()
+    host.swaps = {DEV + '\\040(deleted)': 12}
+    assert manager.current()['reasons'] == ['SWAP_DISK_NOT_FOUND', 'SWAP_DISK_IO_ERROR']
+
+    # Back under another name, the enabled swap is still the lost one.
+    moved = '/dev/nvme1n2'
+    host.links[BY_ID] = moved
+    host.signatures = {moved: SIG}
+    host.candidates = [candidate(device=moved, reasons=[swap.SIGNATURE_REASON])]
+    assert manager.current()['reasons'] == ['OTHER_SWAP_ACTIVE', 'SWAP_DISK_IO_ERROR']
+    manager.keep_io_error()
+
+    host.links[BY_ID] = DEV
+    host.signatures = {DEV: SIG}
+    host.candidates = [candidate(reasons=[swap.SIGNATURE_REASON])]
+    host.swaps.clear()
+    with pytest.raises(swap.Rejected) as error:
+        manager.restore()
+    assert error.value.reason == 'SWAP_DISK_IO_ERROR' and not ran(host, 'swapon')
+
+    # The administrator disables it and prepares it again.
+    assert manager.disable()['status'] == 'NOT_CONFIGURED'
+    host.candidates = [candidate()]
+    assert manager.prepare('candidate:' + DEV, overwrite=False)['status'] == 'ACTIVE'
+
+
+def test_a_disk_absent_only_while_the_host_was_off_is_enabled_again():
+    host = active_host()
+    manager = disks(host)
+    host.swaps.clear()
+    host.links.clear()
+    assert manager.current()['reasons'] == ['SWAP_DISK_NOT_FOUND']
+    manager.keep_io_error()
+    host.links[BY_ID] = DEV
+    host.candidates = [candidate(reasons=[swap.SIGNATURE_REASON])]
+    assert manager.restore() is True and host.swaps == {DEV: 0}
+
+
 def test_an_error_from_before_the_preparation_is_not_the_new_swaps():
     host = Host()
     host.kernel_log = [swap_error('100.5')]
