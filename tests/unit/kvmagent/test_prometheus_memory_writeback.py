@@ -112,7 +112,7 @@ def collect():
     nodes = [node for node in tree.body
              if isinstance(node, ast.FunctionDef) and node.name == 'collect_memory_optimization_statistics']
     reads, accounted, absent, swap_states, swap_checks = [], [], set(), [], []
-    swaps = {'active': {'zram0'}}
+    swaps = {'active': {'zram0'}, 'cached': 0}
     state = {'quality': 'partial_vm_attribution', 'counters': {}, 'unread': set(),
              'epoch': 'epoch-a', 'change_epoch_during_quality': False}
     qemu_snapshots = {'reads': [], 'after': None}
@@ -131,6 +131,7 @@ def collect():
                  _memory_optimization_epoch=lambda devices: state['epoch'],
                  _active_swap_devices=lambda: swaps['active'],
                  _read_zram_saved_bytes=lambda path: reads.pop(0),
+                 _read_swap_cached_bytes=lambda: swaps['cached'],
                  _accounting_report_quality=report_quality,
                  _managed_swap_disk_active=lambda: swap_checks.append(True) or swap_states.pop(0),
                  collect_memory_optimization_vm_accounting=lambda value, quality: accounted.append(quality) or [])
@@ -140,8 +141,8 @@ def collect():
             epoch='epoch-a', vm_memory_footprint='default', machine_slice_memory=None,
             managed_swap_disk_active=False, ordinary_pages=0, zero_pages=0,
             managed_swap_states=None, qemu_snapshot=None, qemu_processes_after=None, qemu_snapshot_after='same',
-            active_swaps=frozenset({'zram0'})):
-        swaps['active'] = active_swaps
+            active_swaps=frozenset({'zram0'}), swap_cached=0):
+        swaps['active'], swaps['cached'] = active_swaps, swap_cached
         if vm_memory_footprint == 'default':
             vm_memory_footprint = 0
         if machine_slice_memory is None:
@@ -204,6 +205,22 @@ def test_a_second_active_zram_pool_keeps_the_total_without_the_split(collect):
     assert value('host_memory_optimization_metric_quality', metric='zram', quality='observed') == 1
     assert value('host_zram_writeback_saved_bytes') is None and value('host_zram_ordinary_saved_bytes') is None
     assert value('host_memory_optimization_metric_quality', metric='zram_writeback', quality='missing') == 0
+
+
+def test_pages_read_back_from_zram_are_not_a_saving(collect):
+    # 870 MB in the pool, 573 MB of it also back in memory (measured on a Host).
+    value = collect(870359040, 870359040, swap_cached=573796352)
+    for mechanism in ('zram', 'total'):
+        assert value('host_memory_saved_estimate_bytes', mechanism=mechanism) == 296562688
+    assert value('host_zram_ordinary_saved_bytes') == 296562688 - 4096
+    assert value('host_zram_writeback_saved_bytes') == 4096
+
+
+def test_an_unknown_amount_read_back_gives_no_zram_saving(collect):
+    value = collect(70 << 30, 70 << 30, swap_cached=None)
+    assert value('host_zram_saved_estimate_bytes') is None
+    assert value('host_memory_saved_estimate_bytes', mechanism='total') is None
+    assert value('host_memory_optimization_metric_quality', metric='zram', quality='partial') == 0
 
 
 def test_a_failed_zram_read_gives_no_total(collect):
@@ -727,6 +744,6 @@ def test_hot_memory_spec_ignores_balloon_target_and_hotplug_ceiling(monkeypatch,
 
 def test_a_zram_device_no_longer_used_as_swap_is_not_a_saving(collect):
     # After switching to disk swap, a leftover zram0 holds a few metadata pages: not ZRAM's saving.
-    value = collect(-8192, -8192, active_swaps=frozenset({'nvme0n1'}))
+    value = collect(-8192, -8192, active_swaps=frozenset({'nvme0n1'}), swap_cached=4096)
     assert value('host_memory_saved_estimate_bytes', mechanism='zram') == 0
     assert value('host_memory_optimization_metric_quality', metric='zram', quality='disabled') is not None
