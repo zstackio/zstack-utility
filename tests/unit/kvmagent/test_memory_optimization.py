@@ -2917,7 +2917,9 @@ def test_a_stored_drain_reason_only_replaces_its_own_activation_fence(host):
     plugin._record_maintenance_block(7, reason)
 
     assert plugin._blocked_reason(7, 'MAINTENANCE_BLOCKS_ACTIVATION') == reason
-    assert plugin._blocked_reason(7, 'WAITING_FOR_POOL') == 'WAITING_FOR_POOL'
+    assert plugin._blocked_reason(7, 'WAITING_FOR_POOL') == reason
+    assert plugin._blocked_reason(7, 'DRAINING') == 'DRAINING'
+    assert plugin._blocked_reason(8, 'WAITING_FOR_POOL') == 'WAITING_FOR_POOL'
     assert plugin._blocked_reason(8, 'MAINTENANCE_BLOCKS_ACTIVATION') == 'MAINTENANCE_BLOCKS_ACTIVATION'
 
 
@@ -2953,6 +2955,24 @@ def test_a_drain_refused_before_the_service_restarted_is_reported_at_once(host):
     assert unit not in world['executors'] and world['started'] == []
     # Without a refused drain of this generation the Host waits for its pool as before.
     assert apply(plugin, 8, desired())['reasonCode'] == 'WAITING_FOR_POOL'
+
+
+def test_a_drain_refused_for_memory_keeps_its_amounts_while_it_is_retried(host):
+    plugin, service, world = host
+    reason = 'INSUFFICIENT_MEMORY_FOR_SWAPOFF: available=747446272 required=5368709120'
+    unit = 'zstack-memory-drain-7'
+    world['executors'][unit] = ('exited', 1)
+    executors = os.path.join(plugin.operation_dir, 'executors')
+    os.makedirs(executors)
+    with open(os.path.join(executors, unit + '.stderr'), 'w') as stream:
+        json.dump({'error': reason}, stream)
+    service.pool, service.pool_reason = None, 'NO_QUALIFIED_MANAGED_POOL: STARTUP_OBSERVATION_IN_PROGRESS'
+
+    refused = apply(plugin, 7, desired())
+    assert refused['status'] == 'Failed' and refused['reasonCode'] == reason, refused
+    # The service started again and observes its pool before the next attempt.
+    retried = apply(plugin, 7, desired())
+    assert retried['status'] == 'Converging' and retried['reasonCode'] == reason, retried
 
 
 def test_a_current_rejection_does_not_inherit_an_older_drain_reason(host, monkeypatch):

@@ -755,7 +755,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     def _blocked_reason(self, generation, reason):
         """While a refused drain of this generation is retried, its steps (restarting the service, waiting
         behind the maintenance fence, draining again) are not why the configuration has not taken effect."""
-        if reason != 'MAINTENANCE_BLOCKS_ACTIVATION':
+        if reason not in ('MAINTENANCE_BLOCKS_ACTIVATION', 'WAITING_FOR_POOL'):
             return reason
         try:
             block = self._maintenance_block(generation)
@@ -815,7 +815,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         return error
 
     def _executor_error(self, unit, default):
-        """Read the service CLI's coded error from its stderr record."""
+        """Read the service CLI's coded error from its stderr record, with the memory amounts it measured."""
         path = os.path.join(self.operation_dir, 'executors', '%s.stderr' % unit)
         try:
             with open(path, 'r') as stream:
@@ -823,7 +823,7 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
             raw = value.get('error') if isinstance(value, dict) else None
             code = raw.split(': ', 1)[0] if isinstance(raw, STRING_TYPES) else None
             if code and re.match(r'^[A-Z][A-Z0-9_]{2,127}\Z', code):
-                return code
+                return raw if re.match(r'^[A-Z0-9_]+: available=[0-9]+ required=[0-9]+\Z', raw) else code
         except (IOError, OSError, ValueError, TypeError):
             pass
         return default
