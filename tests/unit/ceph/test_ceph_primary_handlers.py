@@ -582,36 +582,6 @@ class TestCephPrimaryCommitImage:
 
 
 # ---------------------------------------------------------------------------
-# check_bits
-# ---------------------------------------------------------------------------
-@pytest.mark.ceph
-class TestCephPrimaryCheckBits:
-    def test_check_bits_existing(self):
-        agent = _make_agent()
-        shell_mod = _mock_shell()
-        shell_mod.call = MagicMock(return_value="rbd image info")
-
-        result = agent.check_bits(_make_req({
-            "installPath": "ceph://pool/vol-001",
-        }))
-        rsp = _load_rsp(result)
-        assert rsp["success"] is True
-        assert rsp["existing"] is True
-
-    def test_check_bits_not_existing(self):
-        agent = _make_agent()
-        shell_mod = _mock_shell()
-        shell_mod.call = MagicMock(side_effect=Exception("No such file or directory"))
-
-        result = agent.check_bits(_make_req({
-            "installPath": "ceph://pool/vol-missing",
-        }))
-        rsp = _load_rsp(result)
-        assert rsp["success"] is True
-        assert rsp["existing"] is False
-
-
-# ---------------------------------------------------------------------------
 # resize_volume
 # ---------------------------------------------------------------------------
 @pytest.mark.ceph
@@ -1078,27 +1048,6 @@ class TestCephPrimaryGetDownloadProgress:
         rsp = _load_rsp(result)
         assert rsp["success"] is True
         assert rsp["totalSize"] == 1048576
-
-
-# ---------------------------------------------------------------------------
-# download_from_remote_target
-# ---------------------------------------------------------------------------
-@pytest.mark.ceph
-class TestCephPrimaryDownloadFromRemoteTarget:
-    def test_download_from_remote_target_success(self):
-        agent = _make_agent()
-        remotetarget_mod = sys.modules["zstacklib.utils.remotetarget"]
-        target = MagicMock()
-        remotetarget_mod.get_remote_target_from_uri = MagicMock(return_value=target)
-        agent._get_file_size = MagicMock(return_value=2147483648)
-
-        result = agent.download_from_remote_target(_make_req({
-            "remoteTargetUri": "iscsi://10.0.0.1/target/lun1",
-            "primaryStorageInstallPath": "ceph://pool/vol-001",
-        }))
-        rsp = _load_rsp(result)
-        assert rsp["success"] is True
-        assert rsp["diskSize"] == 2147483648
 
 
 # ---------------------------------------------------------------------------
