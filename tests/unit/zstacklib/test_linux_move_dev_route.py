@@ -45,7 +45,7 @@ def test_move_dev_route_moves_ipv6_address_and_routes():
             return ""
         if cmd == 'ip addr show dev ens4 | grep "inet6 " | grep -v " scope link"':
             return "    inet6 2026:3:3:1::4b:3364/64 scope global noprefixroute\n"
-        if cmd == "ip route show dev ens4 | grep via | sed 's/onlink//g'":
+        if cmd == "ip route show dev ens4 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return ""
         if cmd == "ip -6 route show dev ens4 | grep via | sed 's/onlink//g'":
             return "default via 2026:3:3:1::1 proto static metric 101\n"
@@ -76,7 +76,7 @@ def test_move_dev_route_moves_ipv6_direct_static_route():
             return ""
         if cmd == 'ip addr show dev ens4 | grep "inet6 " | grep -v " scope link"':
             return "    inet6 fd00:5:5:28::62:d0e5/128 scope global noprefixroute\n"
-        if cmd == "ip route show dev ens4 | grep via | sed 's/onlink//g'":
+        if cmd == "ip route show dev ens4 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return ""
         if cmd == "ip -6 route show dev ens4 | grep via | sed 's/onlink//g'":
             return ""
@@ -108,7 +108,7 @@ def test_move_dev_route_restores_ipv6_gateway_route_before_default_route():
             return "    inet 172.26.115.202/16 scope global noprefixroute ens3\n"
         if cmd == 'ip addr show dev ens3 | grep "inet6 " | grep -v " scope link"':
             return "    inet6 2026:6:3:1::100/64 scope global noprefixroute\n"
-        if cmd == "ip route show dev ens3 | grep via | sed 's/onlink//g'":
+        if cmd == "ip route show dev ens3 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return ""
         if cmd == "ip -6 route show dev ens3 | grep via | sed 's/onlink//g'":
             return "default via 2026:6:2:1::1 dev ens3 proto static metric 100\n"
@@ -144,10 +144,11 @@ def test_move_dev_route_restores_ipv4_routes_on_bridge():
             return "    inet 172.26.115.202/16 scope global noprefixroute ens3\n"
         if cmd == 'ip addr show dev ens3 | grep "inet6 " | grep -v " scope link"':
             return ""
-        if cmd == "ip route show dev ens3 | sed 's/onlink//g'":
+        if cmd == "ip route show dev ens3 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return "\n".join([
-                "default via 172.26.0.1 proto static metric 100",
+                "default via 192.0.2.1 proto static metric 100",
                 "169.254.169.254 via 172.26.115.192 proto static",
+                "192.0.2.1 proto static scope link metric 100",
             ])
         if cmd == "ip -6 route show dev ens3 | grep via | sed 's/onlink//g'":
             return ""
@@ -161,7 +162,9 @@ def test_move_dev_route_restores_ipv4_routes_on_bridge():
 
     linux.move_dev_route("ens3", "br_ens3")
 
-    assert ("ip route replace default via 172.26.0.1 dev br_ens3 proto static metric 100", True) in calls
+    direct_route = ("ip route replace 192.0.2.1 dev br_ens3 proto static scope link metric 100", True)
+    default_route = ("ip route replace default via 192.0.2.1 dev br_ens3 proto static metric 100", True)
+    assert calls.index(direct_route) < calls.index(default_route)
     assert ("ip route replace 169.254.169.254 via 172.26.115.192 dev br_ens3 proto static", True) in calls
 
 
@@ -175,7 +178,7 @@ def test_move_dev_route_ignores_missing_source_ipv6_address():
             return ""
         if cmd == 'ip addr show dev ens3 | grep "inet6 " | grep -v " scope link"':
             return "    inet6 2026:6:3:1::100/64 scope global noprefixroute\n"
-        if cmd == "ip route show dev ens3 | grep via | sed 's/onlink//g'":
+        if cmd == "ip route show dev ens3 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return ""
         if cmd == "ip -6 route show dev ens3 | grep via | sed 's/onlink//g'":
             return "default via 2026:6:2:1::1 dev ens3 proto static metric 100\n"
@@ -394,7 +397,7 @@ def test_move_dev_route_migrates_resolved_dns_to_bridge(monkeypatch):
             return "    inet 172.26.115.202/16 scope global noprefixroute ens3\n"
         if cmd == 'ip addr show dev ens3 | grep "inet6 " | grep -v " scope link"':
             return ""
-        if cmd == "ip route show dev ens3 | grep via | sed 's/onlink//g'":
+        if cmd == "ip route show dev ens3 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return ""
         if cmd == "ip -6 route show dev ens3 | grep via | sed 's/onlink//g'":
             return ""
@@ -443,7 +446,7 @@ def test_create_bridge_snapshots_routes_before_enslave():
             return ""
         if cmd == 'ip addr show dev eth0 | grep "inet6 " | grep -v " scope link"':
             return "" if enslaved["value"] else "    inet6 fd00:5:5:28::79:d283/64 scope global noprefixroute\n"
-        if cmd == "ip route show dev eth0 | grep via | sed 's/onlink//g'":
+        if cmd == "ip route show dev eth0 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return ""
         if cmd == "ip -6 route show dev eth0 | grep via | sed 's/onlink//g'":
             return "" if enslaved["value"] else "default via fd00:5:5:28::1 proto static metric 101\n"
@@ -520,67 +523,3 @@ def test_tcp_port_is_free_closes_probe_sockets_on_failure():
         linux.socket.socket = original_socket
         linux.network_ipv6.bind_dual_stack_probe_socket = original_bind_dual_stack
         linux.network_ipv6.bind_ipv4_probe_socket = original_bind_ipv4
-
-
-@pytest.mark.parametrize("existing_prefix", [False, True])
-def test_move_dev_route_keeps_ipv4_direct_routes_and_metric(existing_prefix):
-    linux = _load_linux_module()
-    calls = []
-    destination_queries = []
-    prefix = "10.233.24.0/24 dev ens3 proto kernel scope link src 10.233.24.11 metric 500"
-    direct = "198.18.93.12 dev ens3 proto static scope link metric 500"
-    gateway = "default via 10.233.24.1 dev ens3 proto static metric 500"
-    auto_prefix = "10.233.24.0/24 dev br_ens3 proto kernel scope link src 10.233.24.11"
-    previous_prefix = "10.233.24.0/24 dev br_ens3 proto kernel scope link src 10.233.24.99"
-
-    def shell_call(cmd, exception=True):
-        calls.append(cmd)
-        if cmd == 'ip addr show dev ens3 | grep "inet "':
-            return "    inet 10.233.24.11/24 scope global noprefixroute ens3\n"
-        if cmd.startswith("ip route show dev ens3"):
-            return gateway if "grep via" in cmd else "\n".join([gateway, prefix, direct])
-        if cmd == "ip route show dev br_ens3 proto kernel":
-            destination_queries.append(cmd)
-            if existing_prefix:
-                return previous_prefix
-            return "" if len(destination_queries) == 1 else auto_prefix
-        return ""
-
-    linux.shell.call = MagicMock(side_effect=shell_call)
-    linux.move_dev_route("ens3", "br_ens3")
-
-    restored_prefix = "ip route replace " + prefix.replace("dev ens3", "dev br_ens3")
-    restored_direct = "ip route replace " + direct.replace("dev ens3", "dev br_ens3")
-    restored_gateway = "ip route replace " + gateway.replace("dev ens3", "dev br_ens3")
-    assert restored_prefix in calls
-    assert restored_direct in calls
-    assert calls.index(restored_prefix) < calls.index(restored_gateway)
-    assert calls.index(restored_direct) < calls.index(restored_gateway)
-    assert "ip route del " + previous_prefix not in calls
-    if not existing_prefix:
-        assert "ip route del " + auto_prefix in calls
-        assert calls.index("ip route del " + auto_prefix) < calls.index(restored_prefix)
-
-
-def test_restore_ipv4_keeps_auto_prefix_without_snapshot_prefix():
-    linux = _load_linux_module()
-    calls = []
-    queries = []
-    prefix = "10.233.24.0/24 dev br_ens3 proto kernel scope link src 10.233.24.11"
-
-    def shell_call(cmd, exception=True):
-        calls.append(cmd)
-        if cmd == "ip route show dev br_ens3 proto kernel":
-            queries.append(cmd)
-            return "" if len(queries) == 1 else prefix
-        return ""
-
-    linux.shell.call = MagicMock(side_effect=shell_call)
-    linux._restore_dev_route("br_ens3", {
-        "ipv4_addresses": ["10.233.24.11/24"], "ipv6_addresses": [],
-        "routes": ["default via 10.233.24.1 proto static metric 500"],
-        "routes6": [], "direct_routes6": [],
-    })
-
-    assert "ip route del " + prefix not in calls
-    assert "ip route replace default via 10.233.24.1 dev br_ens3 proto static metric 500" in calls

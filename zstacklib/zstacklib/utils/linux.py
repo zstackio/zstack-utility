@@ -1957,7 +1957,7 @@ def _get_dev_route_info(src_dev):
         return None
 
     routes = []
-    r_out = shell.call("ip route show dev %s | sed 's/onlink//g'" % src_dev)
+    r_out = shell.call("ip route show dev %s | grep -v 'proto kernel' | sed 's/onlink//g'" % src_dev)
     for line in r_out.split('\n'):
         if line != "":
             routes.append(line)
@@ -2012,16 +2012,8 @@ def _restore_dev_route(dest_dev, route_info):
     if route_info is None:
         return
 
-    if route_info['ipv4_addresses']:
-        connected_routes_cmd = 'ip route show dev %s proto kernel' % dest_dev
-        existing_routes = shell.call(connected_routes_cmd).splitlines()
-        for ip in route_info['ipv4_addresses']:
-            _add_ip_address(ip, dest_dev, "inet")
-        restored_prefixes = {route.split()[0] for route in route_info['routes']}
-        # Replace only new prefixes that have a corresponding snapshot route.
-        for r in shell.call(connected_routes_cmd).splitlines():
-            if r and r not in existing_routes and r.split()[0] in restored_prefixes:
-                shell.call('ip route del %s' % _route_with_dev(r, dest_dev))
+    for ip in route_info['ipv4_addresses']:
+        _add_ip_address(ip, dest_dev, "inet")
 
     for ip in route_info['ipv6_addresses']:
         _add_ip_address(ip, dest_dev, "inet6")
