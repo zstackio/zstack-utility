@@ -3162,6 +3162,9 @@ IP_ADDR_LIST_CMD = "ip a | grep -E 'mtu| inet | inet6 '"
 
 def get_eth_ips():
     nics = shell.call(IP_ADDR_LIST_CMD)
+    # One-line address records give the actual interface name for each ifindex.
+    address_lines = shell.call('ip -o addr show').splitlines() if '@' in nics else []
+    names_by_index = dict(line.split(' ', 2)[:2] for line in address_lines)
     result = dict()
     interf = ''
 
@@ -3169,9 +3172,13 @@ def get_eth_ips():
         fields = i.strip().split()
         if i.find(IP_ADDR_INTERFACE_MARKER) >= 0:
             interf = re.findall(r':\ .*:\ ', i)[0].split(': ')[1]
+            if '@' in interf:
+                interf = names_by_index.get(fields[0])
+                if interf is None:
+                    continue
             status = True if re.findall(r'UP', i) else False
             result[interf] = Interface({'name':interf, 'status':status, 'ips':list()})
-        elif fields and fields[0] in IP_ADDR_ADDRESS_FAMILIES:
+        elif interf and fields and fields[0] in IP_ADDR_ADDRESS_FAMILIES:
             result[interf].ips.append(fields[1].split('/')[0])
 
     return result
