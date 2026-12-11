@@ -1727,6 +1727,12 @@ def _read_zram_saved_bytes(path):
         return None
 
 
+def _read_swap_cached_bytes():
+    """Swapped pages that are also back in memory; None when the kernel does not tell."""
+    match = re.search(r'^SwapCached:\s+(\d+) kB$', str(linux.read_file('/proc/meminfo') or ''), re.M)
+    return int(match.group(1)) * 1024 if match else None
+
+
 def _read_machine_slice_swap():
     """Return machine.slice swap bytes excluding cached swap pages."""
     path = '/sys/fs/cgroup/machine.slice'
@@ -2460,6 +2466,8 @@ def collect_memory_optimization_statistics(vm_accounting_report=None,
         if value is not None:
             zram_values_after.append(value)
     zram_values = zram_values_after
+    # A page read back keeps its compressed copy until it is written: it occupies memory and saves none.
+    swap_cached = _read_swap_cached_bytes() if zram_devices else 0
     if inventory_known and not zram_devices:
         # No device is a verified disabled/no-stock state, therefore zero is
         # correct here rather than an unknown value.
@@ -2467,8 +2475,8 @@ def collect_memory_optimization_statistics(vm_accounting_report=None,
         zram_quality = 'disabled'
     elif (inventory_known and zram_devices and
           len(zram_values_before) == len(zram_devices) and
-          len(zram_values_after) == len(zram_devices)):
-        zram_saved = sum(zram_values)
+          len(zram_values_after) == len(zram_devices) and swap_cached is not None):
+        zram_saved = sum(zram_values) - swap_cached
         zram_quality = 'observed'
     elif zram_values:
         zram_quality = 'partial'
@@ -2487,7 +2495,7 @@ def collect_memory_optimization_statistics(vm_accounting_report=None,
             ['ksm_zero'], value)
         metrics['host_memory_optimization_metric_quality'].add_metric(
             ['ksm_zero', 'observed'], 1)
-    # The native mm_stat difference is the complete ZRAM mechanism value.  A
+    # The native mm_stat difference less SwapCached is the complete ZRAM mechanism value.  A
     # writeback split is only qualified when the service supplied the same
     # committed ABI-2 inventory snapshot.  bd_stat/writeback_stat are slot
     # and cumulative-I/O counters and must never be used as a savings value.
