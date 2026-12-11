@@ -201,6 +201,11 @@ def _read_optional(fs, path):
 
 
 
+def _holds(parent, row):
+    return any(child.get('kname') == row.get('kname') or _holds(child, row)
+               for child in parent.get('children') or [])
+
+
 def _mount_and_swap_devices(fs, rows, runner):
     """Return device ids protected by mount/swap use, or None if unverifiable."""
     mountinfo = _read_optional(fs, '/proc/self/mountinfo')
@@ -242,6 +247,12 @@ def _mount_and_swap_devices(fs, rows, runner):
             row = by_dev.get(fields[2])
             if row is not None:
                 mark_tree(row)
+                if fields[4] in ('/', '/boot'):
+                    # Every partition of the system disk is protected, mounted or not.
+                    disks = [item for item in rows if item.get('kname') in protected and
+                             str(item.get('type') or '').lower() == 'disk' and _holds(item, row)]
+                    for disk in disks:
+                        mark_tree(disk)
     for line in swaps.splitlines()[1:]:
         fields = line.split()
         if not fields:
@@ -419,9 +430,11 @@ def _candidate_reasons(row, parent, by_id, serial, duplicate_serial,
         holders = _sysfs_entries(fs, os.path.join(sys_path, 'holders'))
         slaves = _sysfs_entries(fs, os.path.join(sys_path, 'slaves'))
         if holders is not None and row_type == 'part':
-            # A mapping over the whole disk is held by the parent, not by this partition.
+            # A mapping over the whole disk is held by the parent, not by this partition,
+            # and only the parent has a slaves directory.
             parent_holders = _sysfs_entries(fs, os.path.join(os.path.dirname(sys_path), 'holders'))
             holders = None if parent_holders is None else holders + parent_holders
+            slaves = _sysfs_entries(fs, os.path.join(os.path.dirname(sys_path), 'slaves'))
         if holders is None or slaves is None:
             reasons.append('SYSFS_DEPENDENCY_STATE_UNAVAILABLE')
         elif holders:
@@ -437,6 +450,9 @@ def _signature_reason(runner, device):
     if result.get('returncode') == 2 and not output.strip():
         return None
     if result.get('returncode') == 0:
+        # A partition also answers with its own partition table entry, which is not content.
+        if all(re.match(r'^(DEVNAME|PART_ENTRY_[A-Z]+)=', line) for line in output.splitlines() if line.strip()):
+            return None
         return 'EXISTING_FILESYSTEM_OR_PARTITION_SIGNATURE'
     return 'SIGNATURE_PROBE_FAILED'
 

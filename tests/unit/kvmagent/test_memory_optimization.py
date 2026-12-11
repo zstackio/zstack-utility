@@ -1463,7 +1463,62 @@ def test_a_partition_is_identified_by_its_disk_alias_with_the_partition_number()
     assert 'BY_ID_IDENTITY_MISSING' in candidates['/dev/vdb2']['reasons']
 
 
-def test_a_partition_on_a_disk_held_by_a_mapping_is_not_a_candidate():
+@pytest.mark.parametrize('mount,signature,reasons', [
+    (None, '', ['NEEDS_OFFLINE_PREPARATION']),
+    (None, 'TYPE=xfs\n', ['EXISTING_FILESYSTEM_OR_PARTITION_SIGNATURE']),
+    # An unmounted partition of the system disk is not a candidate, one beside a mounted data partition is.
+    ('/', '', ['SYSTEM_OR_MOUNTED_DEVICE']),
+    ('/data', '', ['NEEDS_OFFLINE_PREPARATION'])])
+def test_a_partition_is_judged_by_its_content_and_its_disk(mount, signature, reasons):
+    disk = '/sys/devices/pci0000:00/0000:00:05.0/virtio2/block/vdb'
+    lsblk = {'blockdevices': [{'name': '/dev/vdb', 'kname': 'vdb', 'type': 'disk', 'size': 1 << 30,
+                               'maj:min': '252:16', 'serial': 'disk-a', 'tran': 'virtio', 'children': [
+        {'name': '/dev/vdb%d' % number, 'kname': 'vdb%d' % number, 'pkname': 'vdb', 'type': 'part',
+         'size': 1 << 28, 'maj:min': '252:%d' % (16 + number), 'tran': 'virtio'} for number in (1, 2)]}]}
+    links = {'/dev/disk/by-id/virtio-disk-a-part2': '/dev/vdb2', '/sys/dev/block/252:16': disk,
+             '/sys/dev/block/252:17': disk + '/vdb1', '/sys/dev/block/252:18': disk + '/vdb2'}
+    entries = {'/dev/disk/by-id': ['virtio-disk-a-part2'], disk + '/holders': [], disk + '/slaves': [],
+               disk + '/vdb1/holders': [], disk + '/vdb2/holders': []}
+    files = {'/proc/sys/kernel/random/boot_id': 'boot', '/proc/swaps': 'Filename Type Size Used Priority\n',
+             '/proc/self/mountinfo': '36 1 252:17 / %s rw - xfs /dev/vdb1 rw\n' % mount if mount else ''}
+
+    def runner(argv, timeout=5):
+        if argv[0] == 'lsblk':
+            return {'returncode': 0, 'stdout': json.dumps(lsblk), 'stderr': ''}
+        if argv[0] == 'blkid':
+            # A partition always answers with its partition table entry.
+            return {'returncode': 0, 'stderr': '', 'stdout':
+                    'DEVNAME=%s\n%sPART_ENTRY_SCHEME=gpt\nPART_ENTRY_NUMBER=2\n' % (argv[-1], signature)}
+        return {'returncode': 2, 'stdout': '', 'stderr': ''}
+
+    class Filesystem(object):
+        def read(self, path):
+            if path in files:
+                return files[path]
+            raise IOError(2, path)
+
+        def exists(self, path):
+            return False
+
+        def listdir(self, path):
+            if path in entries:
+                return list(entries[path])
+            raise OSError(2, path)
+
+        def realpath(self, path):
+            return links.get(path, path)
+
+        def stat(self, path):
+            return os.stat('/dev/null')
+
+        lstat = stat
+    inventory = backends.probe_writeback_backends(HOST, runner=runner, filesystem=Filesystem())
+    partition = next(item for item in inventory['candidates'] if item['device'] == '/dev/vdb2')
+    assert partition['reasons'] == reasons
+
+
+@pytest.mark.parametrize('parent', [[], ['dm-0']])
+def test_a_partition_is_a_candidate_unless_a_mapping_holds_its_disk(parent):
     lsblk = {'blockdevices': [{'name': '/dev/vdb', 'kname': 'vdb', 'type': 'disk', 'size': 1 << 30,
                                'maj:min': '252:16', 'serial': 'disk-a', 'tran': 'virtio', 'children': [
         {'name': '/dev/vdb1', 'kname': 'vdb1', 'pkname': 'vdb', 'type': 'part', 'size': 1 << 28,
@@ -1471,10 +1526,11 @@ def test_a_partition_on_a_disk_held_by_a_mapping_is_not_a_candidate():
     links = {'/dev/disk/by-id/virtio-disk-a': '/dev/vdb', '/dev/disk/by-id/virtio-disk-a-part1': '/dev/vdb1',
              '/sys/dev/block/252:16': '/sys/devices/virtio/block/vdb',
              '/sys/dev/block/252:17': '/sys/devices/virtio/block/vdb/vdb1'}
-    # A device-mapper target over the whole disk is listed under the disk, not under its partition.
+    # A device-mapper target over the whole disk is listed under the disk, not under its partition;
+    # the kernel gives only the disk a slaves directory.
     entries = {'/dev/disk/by-id': ['virtio-disk-a', 'virtio-disk-a-part1'],
-               '/sys/devices/virtio/block/vdb/holders': ['dm-0'],
-               '/sys/devices/virtio/block/vdb/vdb1/holders': [], '/sys/devices/virtio/block/vdb/vdb1/slaves': []}
+               '/sys/devices/virtio/block/vdb/holders': parent, '/sys/devices/virtio/block/vdb/slaves': [],
+               '/sys/devices/virtio/block/vdb/vdb1/holders': []}
 
     def runner(argv, timeout=5):
         if argv[0] == 'lsblk':
@@ -1503,9 +1559,9 @@ def test_a_partition_on_a_disk_held_by_a_mapping_is_not_a_candidate():
 
         lstat = stat
     inventory = backends.probe_writeback_backends(HOST, runner=runner, filesystem=Filesystem())
-    candidates = dict((item['device'], item) for item in inventory['candidates'])
-    assert 'ACTIVE_BLOCK_HOLDERS' in candidates['/dev/vdb1']['reasons']
-    assert candidates['/dev/vdb1']['state'] != 'Available'
+    partition = next(item for item in inventory['candidates'] if item['device'] == '/dev/vdb1')
+    assert ('ACTIVE_BLOCK_HOLDERS' in partition['reasons']) == bool(parent)
+    assert 'SYSFS_DEPENDENCY_STATE_UNAVAILABLE' not in partition['reasons']
 
 
 def test_a_prepared_disk_replaced_under_its_path_is_reported_once_under_its_uuid():
