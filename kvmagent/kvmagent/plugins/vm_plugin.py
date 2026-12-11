@@ -8291,14 +8291,17 @@ class VmPlugin(kvmagent.KvmAgent):
                 except:
                     logger.debug(linux.get_exception_stacktrace())
 
-        def check_volume():
-            # type: () -> tuple[bool, str]
+        def check_volume(expected_disk_name=None):
+            # type: (str) -> tuple[bool, str]
             vm = get_vm_by_uuid(vmUuid)
             target_install_path = task_spec.newVolume.installPath
             logger.debug("start checking for volume[install_path=%s] in the VM[uuid=%s]" % (target_install_path, vmUuid))
-            d, _ = vm._get_target_disk_by_path(target_install_path, is_exception=False)
+            d, disk_at_target = vm._get_target_disk_by_path(target_install_path, is_exception=False)
             if d is None:
                 return False, "fail to find disk[install_path=%s] in domain XML[VMUuid=%s]" % (target_install_path, vmUuid)
+            if expected_disk_name is not None and disk_at_target != expected_disk_name:
+                return False, "volume[install_path=%s] is on disk[%s] instead of disk[%s] in VM[uuid=%s]" % (
+                    target_install_path, disk_at_target, expected_disk_name, vmUuid)
 
             valid = check_install_path_by_qmp(vmUuid, d.alias.name_, target_install_path)
             return (True, None) if valid else (False, "fail to find disk[install_path=%s] in VM[uuid=%s] by qemu-monitor-command" % (target_install_path, vmUuid))
@@ -8317,7 +8320,7 @@ class VmPlugin(kvmagent.KvmAgent):
 
         def pivoted_to_new_volume():
             try:
-                return check_volume()[0]
+                return check_volume(disk_name)[0]
             except Exception as e:
                 logger.warn("failed to check volume of vm[uuid:%s] disk[%s]: %s" % (vmUuid, disk_name, e))
                 return False

@@ -104,6 +104,17 @@ class TestBlockCopyFailureCleanup:
         assert error is None
         env.domain.blockJobAbort.assert_not_called()
 
+    def test_target_on_another_disk_does_not_confirm_pivot(self, env):
+        vm = env.vm_plugin.get_vm_by_uuid.return_value
+        vm._get_target_disk_by_path.return_value = (MagicMock(), 'vdc')
+        env.vm_plugin.check_install_path_by_qmp.return_value = True
+
+        success, error = env.copy()
+
+        assert success is False
+        assert 'signal 15' in error
+        env.vm_plugin.check_install_path_by_qmp.assert_not_called()
+
     def test_failure_without_job_or_pivot_reports_return_code(self, env, monkeypatch):
         monkeypatch.setattr(self._ShellCmd, 'return_code', 1)
 
