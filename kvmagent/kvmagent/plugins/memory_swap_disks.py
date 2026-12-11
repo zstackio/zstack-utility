@@ -243,14 +243,16 @@ class SwapDisks(object):
         disk = dict((key, record.get(key)) for key in (
             'device', 'byIdPath', 'model', 'serial', 'wwn', 'capacityBytes', 'uuid', 'stage'))
         disk['reasons'] = []
-        if record.get('ioError'):
+        # The enabled disk went away: its swap fails until a reboot, even when the disk comes back.
+        lost = any(name != record.get('device') and DELETED_DEVICE.sub('', name) == record.get('device') for name in swaps)
+        if record.get('ioError') or lost:
             disk['reasons'].append('SWAP_DISK_IO_ERROR')
         if record.get('stage') != 'ACTIVE':
             disk['reasons'].append('SWAP_DISK_PREPARATION_INCOMPLETE')
         try:
             device = self.files.realpath(record.get('byIdPath') or record.get('device'))
         except (IOError, OSError):
-            disk['reasons'].append('SWAP_DISK_NOT_FOUND')
+            disk['reasons'].insert(0, 'SWAP_DISK_NOT_FOUND')
             return disk
         disk['device'] = device
         if record.get('uuid') and self._signature(device) != record['uuid']:
@@ -296,7 +298,7 @@ class SwapDisks(object):
         return self.files.read('/proc/sys/kernel/random/boot_id').strip()
 
     def keep_io_error(self):
-        """Record an observed swap error: the kernel log drops it later and starts empty after a reboot."""
+        """Record an observed swap error: neither the kernel log nor a lost disk shows it after a reboot."""
         record = self._record()
         if record and not record.get('ioError') and record.get('stage') == 'ACTIVE' \
                 and 'SWAP_DISK_IO_ERROR' in self._observe(record, self._swaps())['reasons']:
