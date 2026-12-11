@@ -92,20 +92,24 @@ class LinuxDriver(base.SystemDriverBase):
         pass
 
     def reboot(self, instance_obj):
-        cmd = ['shutdown', '-r', 'now']
-        try:
-            processutils.execute(*cmd)
-        except Exception as e:
-            if 'shutdown -r now' not in e:
-                raise e
+        if os.path.isdir('/run/systemd/system'):
+            action = 'kexec' if self._kexec_loaded() else 'reboot'
+            processutils.execute('systemctl', '--no-block', action)
+        else:
+            processutils.execute('shutdown', '-r', 'now')
 
     def stop(self, instance_obj):
-        cmd = ['shutdown', '-h', 'now']
+        if os.path.isdir('/run/systemd/system'):
+            processutils.execute('systemctl', '--no-block', 'poweroff')
+        else:
+            processutils.execute('shutdown', '-h', 'now')
+
+    def _kexec_loaded(self):
         try:
-            processutils.execute(*cmd)
-        except Exception as e:
-            if 'shutdown -h now' not in e:
-                raise e
+            with open('/sys/kernel/kexec_loaded') as flag:
+                return flag.read(1) == '1'
+        except IOError:
+            return False
 
     def discovery_target(self, instance_obj):
         _check_initiator_config(instance_obj.uuid)
