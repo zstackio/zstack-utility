@@ -1,6 +1,7 @@
 __author__ = 'Xingwei Yu'
 
 import os
+import re
 import time
 from zstacklib.utils.version import NumericVersion
 
@@ -123,6 +124,42 @@ def wait_vhost_target_ready(ip, retries=VHOST_CHECK_READY_RETRIES, interval=VHOS
                 return False
             time.sleep(min(interval, remaining))
     return False
+
+
+def _query_vhost(command):
+    result = jsonobject.loads(shell.call(command))
+    if result.success is not True or result.error is None or result.error.code != 0:
+        raise ValueError("%s failed: %s" % (command, jsonobject.dumps(result.error)))
+    return result
+
+
+def check_exclusive_vhost_bdev(target_host, logical_pool, volume, bdev_name):
+    """Return True if the requested mapping already exists on the target alone."""
+    nodes = _query_vhost("%s vhost status --silent" % ZBSADM_BIN_PATH).vhosts
+    hosts = [node.ip for node in nodes]
+    if not all(hosts) or target_host not in hosts:
+        raise ValueError("cannot determine Vhost nodes for target host[%s]" % target_host)
+    volume_path = "%s/%s%s" % (logical_pool, volume, VHOST_VOLUME_SUFFIX)
+    local_mapping = False
+    other_hosts = set()
+    for host in hosts:
+        # The global list-bdev command silently omits unreachable nodes.
+        result = _query_vhost("%s vhost list-bdev --host %s --silent" % (
+            ZBSADM_BIN_PATH, linux.shellquote(host)))
+        for bdev in result.bdevs:
+            if bdev.host != host or not bdev.volume or not bdev.bdev_name:
+                raise ValueError("invalid vhost list-bdev record on host[%s]" % host)
+            if bdev.volume == volume_path and host != target_host:
+                other_hosts.add(host)
+            if host == target_host and bdev.bdev_name == bdev_name:
+                if bdev.volume != volume_path:
+                    raise Exception("Vhost bdev[%s] on host[%s] maps to volume[%s], expected[%s]" %
+                                    (bdev_name, host, bdev.volume, volume_path))
+                local_mapping = True
+    if other_hosts:
+        raise Exception("volume[%s/%s] has a Vhost bdev on host(s)[%s], target host[%s]" %
+                        (logical_pool, volume, ", ".join(sorted(other_hosts)), target_host))
+    return local_mapping
 
 
 def create_vhost_bdev(ip, logical_pool, volume, bdev_name):
