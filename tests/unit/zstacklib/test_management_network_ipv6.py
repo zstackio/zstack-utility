@@ -382,6 +382,8 @@ def test_get_nics_by_cidr_uses_kernel_interface_names(monkeypatch):
     inet 192.0.2.10/24 scope global eth2
 6: eth2@backup: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP
     inet 192.0.2.11/24 scope global eth2@backup
+7: eth\u2003dev\u2028@bk: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP
+    inet 192.0.2.12/24 scope global eth\u2003dev\u2028@bk
 """
     commands = []
 
@@ -394,6 +396,7 @@ def test_get_nics_by_cidr_uses_kernel_interface_names(monkeypatch):
                 '4: eth2.3926    inet6 fd00:233:26::11/64 scope global\n'
                 '5: eth2    inet 192.0.2.10/24 scope global eth2\n'
                 '6: eth2@backup    inet 192.0.2.11/24 scope global eth2@backup\n'
+                '7: eth\u2003dev\u2028@bk    inet 192.0.2.12/24 scope global eth\u2003dev\u2028@bk\n'
             )
         assert cmd == linux.IP_ADDR_LIST_CMD
         return output
@@ -408,5 +411,6 @@ def test_get_nics_by_cidr_uses_kernel_interface_names(monkeypatch):
     assert linux.get_nics_by_cidr('192.0.2.0/24') == [
         {'eth2': '192.0.2.10'},
         {'eth2@backup': '192.0.2.11'},
+        {'eth\u2003dev\u2028@bk': '192.0.2.12'},
     ]
     assert commands == [linux.IP_ADDR_LIST_CMD, 'ip -o addr show'] * 3

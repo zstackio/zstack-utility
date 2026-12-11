@@ -3165,15 +3165,17 @@ def get_eth_ips():
     if '@' in nics:
         # One-line address records use the actual name, without the parent suffix.
         names_by_index = dict(
-            line.split(None, 2)[:2] for line in shell.call('ip -o addr show').splitlines()
+            line.split(' ', 2)[:2]
+            for line in shell.call('ip -o addr show').split('\n') if line
         )
     result = dict()
     interf = ''
 
-    for i in nics.splitlines():
+    # Unicode whitespace is allowed inside a Linux interface name.
+    for i in nics.split('\n'):
         fields = i.strip().split()
         if i[:1].isdigit():
-            interf = fields[1][:-1]
+            interf = i.split(' ', 2)[1][:-1]
             if '@' in interf:
                 interf = names_by_index.get(fields[0])
                 if interf is None:
