@@ -3155,26 +3155,23 @@ class Interface(object):
                 'name':self.name,
                 'ips':self.ips})
 
+IP_ADDR_INTERFACE_MARKER = 'mtu'
 IP_ADDR_ADDRESS_FAMILIES = ('inet', 'inet6')
 IP_ADDR_LIST_CMD = "ip a | grep -E 'mtu| inet | inet6 '"
 
 
 def get_eth_ips():
     nics = shell.call(IP_ADDR_LIST_CMD)
-    names_by_index = {}
-    if '@' in nics:
-        # One-line address records use the actual name, without the parent suffix.
-        names_by_index = dict(
-            line.split(' ', 2)[:2]
-            for line in shell.call('ip -o addr show').splitlines()
-        )
+    # One-line address records give the actual interface name for each ifindex.
+    address_lines = shell.call('ip -o addr show').splitlines() if '@' in nics else []
+    names_by_index = dict(line.split(' ', 2)[:2] for line in address_lines)
     result = dict()
     interf = ''
 
     for i in nics.splitlines():
         fields = i.strip().split()
-        if i[:1].isdigit():
-            interf = i.split(' ', 2)[1][:-1]
+        if i.find(IP_ADDR_INTERFACE_MARKER) >= 0:
+            interf = re.findall(r':\ .*:\ ', i)[0].split(': ')[1]
             if '@' in interf:
                 interf = names_by_index.get(fields[0])
                 if interf is None:
