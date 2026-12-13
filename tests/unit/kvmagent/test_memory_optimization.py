@@ -1564,6 +1564,60 @@ def test_a_partition_is_a_candidate_unless_a_mapping_holds_its_disk(parent):
     assert 'SYSFS_DEPENDENCY_STATE_UNAVAILABLE' not in partition['reasons']
 
 
+@pytest.mark.parametrize('rows,configured,missing', [
+    ([], '/dev/vdb', True),
+    ([{'name': '/dev/vda', 'kname': 'vda', 'type': 'disk', 'size': 1 << 30,
+       'maj:min': '252:0', 'serial': 'disk-a', 'tran': 'virtio'}], '/dev/vdb', True),
+    # A disk configured by an alias that resolves to a listed disk is that disk, not a missing one.
+    ([{'name': '/dev/vdb', 'kname': 'vdb', 'type': 'disk', 'size': 1 << 30,
+       'maj:min': '252:16', 'serial': 'disk-b', 'tran': 'virtio'}], '/dev/disk/by-id/virtio-disk-b', False),
+])
+def test_a_claimed_disk_the_service_no_longer_finds_is_reported_not_found(rows, configured, missing):
+    resource_uuid = 'f' * 32
+    # The service still owns the disk, but it is gone: its resource is UNKNOWN, without an observed identity.
+    backend = {'backend_resource': {'resource_uuid': resource_uuid, 'state': 'UNKNOWN', 'active': False,
+                                    'reason': 'BACKEND_IDENTITY_NOT_CONFIRMED'},
+               'claimed': True, 'identity_qualified': False, 'ownership_generation': resource_uuid,
+               'reason': 'lstat /dev/vdb: no such file or directory'}
+
+    def runner(argv, timeout=5):
+        if argv[0] == 'lsblk':
+            return {'returncode': 0, 'stdout': json.dumps({'blockdevices': rows}), 'stderr': ''}
+        return {'returncode': 2, 'stdout': '', 'stderr': ''}
+
+    class Filesystem(object):
+        def read(self, path):
+            if path == '/proc/sys/kernel/random/boot_id':
+                return 'boot'
+            if path in ('/proc/self/mountinfo', '/proc/swaps'):
+                return 'Filename Type Size Used Priority\n' if path.endswith('swaps') else ''
+            raise IOError(errno.ENOENT, path)
+
+        def exists(self, path):
+            return False
+
+        def listdir(self, path):
+            raise OSError(errno.ENOENT, path)
+
+        def realpath(self, path):
+            return '/dev/vdb' if path == '/dev/disk/by-id/virtio-disk-b' else path
+
+        def stat(self, path):
+            raise OSError(errno.ENOENT, path)
+
+        lstat = stat
+    inventory = backends.probe_writeback_backends(HOST, backend, {'configured': {'device': configured}},
+                                                  runner=runner, filesystem=Filesystem())
+    listed = [item for item in inventory['candidates'] if item.get('resourceUuid') == resource_uuid]
+    if not missing:
+        assert listed == [] and [item['device'] for item in inventory['candidates']] == ['/dev/vdb'], inventory
+        return
+    assert len(listed) == 1, inventory['candidates']
+    assert listed[0]['device'] == '/dev/vdb' and listed[0]['state'] == 'DISCONNECTED', listed
+    assert listed[0]['reasons'] == ['PREPARED_BACKEND_NOT_FOUND'], listed
+    assert not backends.writeback_ready(listed[0])
+
+
 def test_a_prepared_disk_replaced_under_its_path_is_reported_once_under_its_uuid():
     resource_uuid = 'f' * 32
     backend = {'backend_resource': {'resource_uuid': resource_uuid, 'state': 'PREPARED', 'active': False,
@@ -2565,6 +2619,20 @@ def test_a_stopped_host_without_a_pool_says_why_it_cannot_prepare(host, monkeypa
     inventory = plugin._writeback_inventory(HOST)
     assert inventory['poolGeneration'] == 'none' and inventory['canPrepare'] is False, inventory
     assert inventory['preparationReasons'] == [reason], inventory
+
+
+def test_a_failed_service_whose_claimed_disk_is_gone_says_a_reboot_reclaims_it(host, monkeypatch):
+    plugin, service, world = host
+    # The pool is still recorded; the service cannot start because the claimed disk left in this boot.
+    world.update({'unit': 'failed', 'drained': {'error': 'BACKEND_NOT_READY: lstat /dev/vdb: no such file or directory'}})
+    monkeypatch.setattr(plugin, '_no_recorded_pool', lambda: False)
+    monkeypatch.setattr(plugin, '_previous_backend_device', lambda: '/dev/vdb')
+    monkeypatch.setattr(module, 'probe_writeback_backends', lambda host_uuid, backend, config: {
+        'candidates': [{'identity': 'candidate:' + 'd' * 64, 'device': '/dev/vdc',
+                        'state': 'NEEDS_OFFLINE_PREPARATION'}]})
+    inventory = plugin._writeback_inventory(HOST)
+    assert inventory['canPrepare'] is False and inventory['poolGeneration'] is None, inventory
+    assert inventory['preparationReasons'] == ['PREPARED_BACKEND_IDENTITY_MISMATCH'], inventory
 
 
 CAPACITY_RECORD_ONLY = ('capacity-effective.json',)

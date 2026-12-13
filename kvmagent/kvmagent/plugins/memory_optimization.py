@@ -3843,7 +3843,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 if not self._zram_device_reset():
                     # A first use needs the device the released pool left behind to be reset by a reboot.
                     reasons.append('BACKEND_MAINTENANCE_FIRST_USE_NOT_EMPTY')
-        if not pool_generation and 'POOL_GENERATION_UNKNOWN' not in reasons:
+            elif str(native.get('error') or '').startswith('BACKEND_NOT_READY'):
+                # The claimed disk is gone or changed in this boot; a reboot reclaims it.
+                reasons.append('PREPARED_BACKEND_IDENTITY_MISMATCH')
+        if not pool_generation and not set(reasons) & {'POOL_GENERATION_UNKNOWN', 'PREPARED_BACKEND_IDENTITY_MISMATCH'}:
             reasons.append('POOL_GENERATION_UNKNOWN')
         state_dir = self._service_state_dir()
         if pool_generation == 'none' and no_recorded_pool and state_dir is not None:

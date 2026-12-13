@@ -467,6 +467,17 @@ def _prepared_service_data(service_backend, service_config, boot_id, now, fs):
     capacity = resource.get('capacity_bytes')
     ownership_generation = service_backend.get('ownership_generation') if isinstance(service_backend, dict) else None
     identity_qualified = service_backend.get('identity_qualified') is True if isinstance(service_backend, dict) else False
+    if (state == 'UNKNOWN' and not identity and isinstance(resource_uuid, str) and
+            re.match(r'^[0-9a-fA-F]{32}$', resource_uuid) and ownership_generation == resource_uuid and
+            isinstance(config.get('device'), str) and config.get('device') and not config.get('file_path')):
+        # The service still owns the disk but no longer finds it as recorded: it is the configured one,
+        # compared by the same canonical path as a listed disk.
+        try:
+            configured_device = fs.realpath(config['device'])
+        except (IOError, OSError):
+            configured_device = config['device']
+        return {'missing': True, 'resource_uuid': resource_uuid, 'fingerprint': None, 'capacity_bytes': None,
+                'device': configured_device}
     if state not in ('PREPARED', 'ACTIVE'):
         return None
     if (not isinstance(resource_uuid, str) or not re.match(r'^[0-9a-fA-F]{32}$', resource_uuid) or
@@ -723,7 +734,7 @@ def probe_writeback_backends(host_uuid=None, service_backend=None, service_confi
             'stable_identity': stable_identity,
         }
 
-        if prepared and not prepared.get('invalid') and \
+        if prepared and not prepared.get('invalid') and not prepared.get('missing') and \
                 prepared.get('device') == local_identity['device']:
             service_identity = prepared.get('identity') or {}
             expected = {
@@ -771,7 +782,8 @@ def probe_writeback_backends(host_uuid=None, service_backend=None, service_confi
         response['reasons'].append(prepared['reason'])
     if prepared and not prepared.get('invalid'):
         if not prepared.get('file_path'):
-            present = any(candidate.get('resource_uuid') == prepared['resource_uuid']
+            present = any(candidate.get('resource_uuid') == prepared['resource_uuid'] or
+                          (prepared.get('missing') and candidate.get('device') == prepared['device'])
                           for candidate in response['candidates'])
             if not present:
                 response['candidates'].append({
