@@ -3941,6 +3941,7 @@ def test_hot_memory_lifecycle_is_independent_and_idempotent(host, tmp_path, monk
     (True, {'ActiveState': 'activating', 'SubState': 'start'}, Converging),
     (True, {'ActiveState': 'active', 'SubState': 'running'}, None),
     (True, {'ActiveState': 'failed', 'SubState': 'failed'}, Rejected),
+    (True, {'ActiveState': 'activating', 'SubState': 'auto-restart'}, Rejected),
     (False, {'ActiveState': 'deactivating', 'SubState': 'stop'}, Converging),
     (False, {'ActiveState': 'inactive', 'SubState': 'dead'}, None),
     (False, {'ActiveState': 'active', 'SubState': 'running'}, Rejected),

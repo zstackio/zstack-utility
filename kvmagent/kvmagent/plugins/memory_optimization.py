@@ -3262,7 +3262,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 return
             if not starting and active in ('inactive', 'failed'):
                 return
-            if starting and active in ('inactive', 'failed'):
+            # systemd restarting it after it exited is a failed start, as after a start that returned.
+            if starting and (active in ('inactive', 'failed') or sub == 'auto-restart'):
                 raise Rejected('HOT_MEMORY_SERVICE_START_FAILED')
             if not starting and active == 'active' and sub == 'running':
                 raise Rejected('HOT_MEMORY_SERVICE_STOP_FAILED')
