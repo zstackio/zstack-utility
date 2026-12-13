@@ -5123,6 +5123,7 @@ def test_a_binding_reads_one_vm_identity_without_observing_the_host(host, monkey
 def test_page_sharing_on_a_host_without_the_service_takes_effect_at_the_next_start(host, monkeypatch):
     # Other operating systems and architectures have no service; the setting must still be saved.
     plugin, service, world = host
+    monkeypatch.setattr(plugin, '_managed_service_installed', lambda: False)
     monkeypatch.setattr(plugin, '_service_available', lambda: False)
     monkeypatch.setattr(plugin, 'service_call', Mock(side_effect=AssertionError('no service to call')))
     monkeypatch.setattr(plugin, '_observe', Mock(side_effect=AssertionError('full host observation')))
@@ -5130,6 +5131,19 @@ def test_page_sharing_on_a_host_without_the_service_takes_effect_at_the_next_sta
         {'hostUuid': HOST, 'resourceUuid': 'b' * 32, 'vmMemoryState': True})}))
     assert result['success']
     assert result['state']['vmMemoryState'] == {'supported': False, 'reasonCode': 'KSM_RUNTIME_UNSUPPORTED_NEXT_START'}
+
+
+def test_page_sharing_while_the_installed_service_is_down_is_unknown_not_next_start(host, monkeypatch):
+    # The Host has the service but it exited or was stopped: the change waits for it to come back.
+    plugin, service, world = host
+    world['unit'] = 'inactive'
+    monkeypatch.setattr(plugin, 'service_call', Mock(side_effect=IOError('memory service socket missing')))
+    monkeypatch.setattr(plugin, '_observe', Mock(side_effect=AssertionError('full host observation')))
+    result = json.loads(plugin.state({module.http.REQUEST_BODY: json.dumps(
+        {'hostUuid': HOST, 'resourceUuid': 'b' * 32, 'vmMemoryState': True})}))
+    assert result['success']
+    assert result['state']['vmMemoryState']['reasonCode'] == 'VM_MEMORY_STATE_UNKNOWN'
+    assert 'supported' not in result['state']['vmMemoryState']
 
 
 def test_runtime_ksm_discovers_backend_names_and_requires_merge_capability(host, monkeypatch, tmp_path):

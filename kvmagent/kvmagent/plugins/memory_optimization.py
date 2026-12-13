@@ -853,9 +853,11 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                     state['vms'] = {vm_uuid: {'instanceGeneration': identity['instance_generation']}}
             except Exception as exc:
                 logger.warning('VM[%s] identity is unknown: %s', vm_uuid, exc)
-        elif command.get('vmMemoryState') is True and not self._service_available():
+        elif command.get('vmMemoryState') is True and not self._service_available() \
+                and not self._managed_service_installed():
             # No memory optimization service on this Host (another OS or architecture):
-            # page sharing is set when the VM starts, as before.
+            # page sharing is set when the VM starts, as before. An installed service
+            # that is down leaves the state unknown below, not a next-start change.
             state['vmMemoryState'] = {'supported': False, 'reasonCode': 'KSM_RUNTIME_UNSUPPORTED_NEXT_START'}
         elif command.get('vmMemoryState') is True:
             vm_uuid = command.get('resourceUuid')
