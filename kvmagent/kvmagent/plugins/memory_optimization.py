@@ -3318,7 +3318,10 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 # Still running proves nothing here: the old process may keep the old interval.
                 raise Converging('HOT_MEMORY_SERVICE_STARTING')
         current = self._unit_properties(unit, 'ActiveState', 'SubState', 'UnitFileState')
-        if current.get('ActiveState') == 'activating':
+        # An observer that had failed, or keeps restarting, and is not running after this
+        # start has failed to start; each round still starts it again.
+        if current.get('ActiveState') == 'activating' and active != 'failed' \
+                and current.get('SubState') != 'auto-restart':
             raise Converging('HOT_MEMORY_SERVICE_STARTING')
         if current.get('ActiveState') != 'active' or current.get('SubState') != 'running':
             raise Rejected('HOT_MEMORY_SERVICE_START_FAILED')

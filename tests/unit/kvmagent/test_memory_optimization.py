@@ -4674,6 +4674,35 @@ def test_hot_memory_on_requires_the_observer_enabled_at_boot(host, tmp_path, mon
     plugin._converge_hot_memory({'enabled': True})
 
 
+@pytest.mark.parametrize('before,after,error,expected', [
+    # A failed observer is started again each round; still not running is a failed start.
+    ('failed', {'ActiveState': 'activating', 'SubState': 'start'}, Rejected, 'HOT_MEMORY_SERVICE_START_FAILED'),
+    # systemd restarting it after it exited is not a start in progress either.
+    ('inactive', {'ActiveState': 'activating', 'SubState': 'auto-restart'}, Rejected, 'HOT_MEMORY_SERVICE_START_FAILED'),
+    ('inactive', {'ActiveState': 'activating', 'SubState': 'start'}, Converging, 'HOT_MEMORY_SERVICE_STARTING'),
+])
+def test_hot_memory_observer_that_keeps_failing_shows_start_failed(host, tmp_path, monkeypatch, before, after, error,
+                                                                   expected):
+    plugin, _, _ = host
+    config = tmp_path / 'hotmem.json'
+    config.write_text('{"interval_seconds":600}')
+    monkeypatch.setattr(plugin, 'HOT_MEMORY_CONFIG', str(config))
+    unit = {'LoadState': 'loaded', 'ActiveState': before, 'SubState': 'dead', 'UnitFileState': 'enabled'}
+    commands = []
+
+    def run(argv, timeout):
+        commands.append(argv[1])
+        if argv[1] == 'enable':
+            unit.update(after)
+        return ''
+    monkeypatch.setattr(plugin, '_unit_properties', lambda name, *keys: dict(unit))
+    monkeypatch.setattr(plugin, '_bounded_command_output', run)
+    with pytest.raises(error, match=expected) as raised:
+        plugin._converge_hot_memory({'enabled': True})
+    assert type(raised.value) is error
+    assert 'enable' in commands
+
+
 def test_ksm_merge_growth_is_bounded_by_the_pages_ksmd_scans(tmp_path):
     (tmp_path / 'pages_to_scan').write_text('2000\n')
     (tmp_path / 'sleep_millisecs').write_text('20\n')
