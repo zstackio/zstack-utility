@@ -220,6 +220,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     HOST_LOCK = '.host-control.flock'
     ZRAM_CONFIG = '/etc/zram-memory/config.json'
     ZRAM_CONFIG_TEMPLATE = '/usr/share/zstack-zram/config.json'
+    MANAGED_ZRAM_PACKAGE = 'zstack-zram'
+    # The first zstack-zram release that can stop for disk swap.
+    DISK_SWAP_ZRAM_RELEASE = 103
     DRAINED = 'WITHDRAWN_SWAP_INACTIVE_POOL_PRESERVED'
     ACTIVATION_WAIT_REASONS = ('MAINTENANCE_ACTIVATION_NATIVE_NOT_READY', 'MAINTENANCE_ACTIVATION_RUNTIME_NOT_QUIESCENT')
     # A preparation whose executor has exited successfully; the Agent starts the service and finalizes it.
@@ -2205,6 +2208,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                         if unit not in ('inactive', 'failed'):
                             # The ZRAM service runs only for ZRAM; it is drained and stopped first.
                             # A drain of an empty pool leaves it running without a pool: stop it here.
+                            if self._managed_component_outdated():
+                                # Disk swap is set up only once the Host has the memory service that supports it.
+                                raise Rejected('MEMORY_COMPONENT_UPGRADE_REQUIRED')
                             if unit == 'starting' or self._service_stop_blocker():
                                 raise Rejected('MEMORY_SERVICE_NOT_STOPPED')
                             self._stop_service_without_pool()
@@ -2362,6 +2368,16 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
 
     def _managed_service_installed(self):
         return os.path.isfile('/usr/lib/systemd/system/' + self.MANAGED_ZRAM_UNIT)
+
+    def _managed_component_outdated(self):
+        """Whether the installed memory service is known to predate disk swap."""
+        try:
+            release = self._bounded_command_output(
+                ['rpm', '-q', '--qf', '%{RELEASE}', self.MANAGED_ZRAM_PACKAGE], 30)
+        except (OSError, RuntimeError, subprocess.CalledProcessError):
+            return False
+        number = re.match(r'(\d+)', release.strip())
+        return number is not None and int(number.group(1)) < self.DISK_SWAP_ZRAM_RELEASE
 
     def _managed_service_never_used(self):
         """An installed service that never ran has no state."""
@@ -3146,6 +3162,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
                 # Keep a working ZRAM pool until the administrator selects a swap disk.
                 unit = self._service_unit_state() if self._managed_service_installed() else 'inactive'
                 if unit not in ('inactive', 'failed'):
+                    if self._managed_component_outdated():
+                        # A memory service older than disk swap keeps its ZRAM pool until the Host is upgraded.
+                        raise Converging('MEMORY_COMPONENT_UPGRADE_REQUIRED', 60)
                     disk = disks.current()
                     if not disk:
                         raise Converging('SWAP_DISK_NOT_CONFIGURED', 60)

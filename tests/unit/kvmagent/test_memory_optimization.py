@@ -3715,6 +3715,52 @@ def test_changing_the_backend_preserves_the_previous_disk(host, monkeypatch, bac
     assert service.actions() == []
 
 
+@pytest.mark.parametrize('unit,release,expected', [
+    # A running ZRAM service older than disk swap keeps its pool until the Host is upgraded.
+    ('active', '40.el8', 'MEMORY_COMPONENT_UPGRADE_REQUIRED'),
+    # A swap disk already in use is restored as before, whatever the service release.
+    ('inactive', '40.el8', 'Succeeded'),
+    ('inactive', '103.el8', 'Succeeded'),
+])
+def test_disk_swap_waits_for_the_memory_service_upgrade(host, monkeypatch, unit, release, expected):
+    plugin, service, world = host
+    world['unit'] = unit
+    disks = FakeSwapDisks()
+    disks.current = lambda: {'reasons': []}
+    disks.restore = lambda: disks.calls.append(('restore',)) or True
+    monkeypatch.setattr(plugin, '_swap_disk_manager', lambda host_uuid: disks)
+    def command(argv, timeout):
+        return release if argv[0] == 'rpm' else ''
+    monkeypatch.setattr(plugin, '_bounded_command_output', staticmethod(command))
+    want = desired(zram=None)
+    want['reclaim'] = {'backend': 'swap'}
+
+    reply = apply(plugin, 1, want)
+
+    if expected == 'Succeeded':
+        assert reply['status'] == 'Succeeded', reply
+        assert disks.calls == [('restore',)]
+    else:
+        assert reply['success'] is True, reply
+        assert (reply['status'], reply['reasonCode'], reply['retryAfterSeconds']) == ('Converging', expected, 60)
+        assert disks.calls == [] and world['unit'] == 'active' and not service.paused
+    assert service.actions() == []
+
+
+def test_a_swap_disk_prepare_keeps_a_memory_service_older_than_disk_swap(host, monkeypatch):
+    plugin, service, world = host
+    monkeypatch.setattr(plugin, '_no_recorded_pool', lambda: True)
+    monkeypatch.setattr(plugin, '_bounded_command_output',
+                        staticmethod(lambda argv, timeout: '40.el8' if argv[0] == 'rpm' else ''))
+    disks = FakeSwapDisks()
+    monkeypatch.setattr(plugin, '_swap_disk_manager', lambda host_uuid: disks)
+
+    result = swap_disk_request(plugin, action='prepare', candidateId='candidate:x')
+
+    assert result.get('reasonCode') == 'MEMORY_COMPONENT_UPGRADE_REQUIRED', result
+    assert world['unit'] == 'active' and not service.paused and disks.calls == []
+
+
 @pytest.mark.parametrize('pool,recorded,reset,maintenance,reasons,expected', [
     (None, False, True, False, [], 'Succeeded'),
     (POOL, False, True, False, [], 'MEMORY_SERVICE_NOT_STOPPED'),
