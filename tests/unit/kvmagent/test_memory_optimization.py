@@ -4665,6 +4665,9 @@ def test_an_ordinary_migration_hold_is_understood_by_a_service_without_the_quota
     ('<domain><memoryBacking><source type="memfd"/><access mode="shared"/></memoryBacking></domain>', True),
     ('<domain><memoryBacking><source type="file"/></memoryBacking></domain>', True),
     ('<domain><cpu><numa><cell id="0" memAccess="shared"/></numa></cpu></domain>', True),
+    ('<domain><memoryBacking><access mode="private"/></memoryBacking><cpu><numa><cell id="0"/></numa></cpu></domain>', True),
+    ('<domain><cpu><numa><cell id="0" memAccess="private"/></numa></cpu></domain>', True),
+    ('<domain><cpu><numa><cell id="0"/></numa></cpu></domain>', False),
     ('<domain><devices><memory model="nvdimm"/></devices></domain>', True),
 ])
 def test_swap_direct_refuses_guest_memory_that_qemu_would_reject(xml, refused):

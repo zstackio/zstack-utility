@@ -1145,11 +1145,14 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         backing = root.find('memoryBacking')
         source = backing.find('source') if backing is not None else None
         access = backing.find('access') if backing is not None else None
-        if backing is not None and (backing.find('hugepages') is not None
-                                    or (source is not None and source.get('type') in ('file', 'memfd'))
-                                    or (access is not None and access.get('mode') == 'shared')):
+        source_type = source.get('type') if source is not None else None
+        modes = [access.get('mode')] if access is not None else []
+        modes += [cell.get('memAccess') for cell in root.findall('cpu/numa/cell')]
+        if backing is not None and (backing.find('hugepages') is not None or source_type in ('file', 'memfd')):
             raise Rejected('SWAP_DIRECT_GUEST_MEMORY_UNSUPPORTED')
-        if any(cell.get('memAccess') == 'shared' for cell in root.findall('cpu/numa/cell')) \
+        # Any access mode without an anonymous source makes libvirt map the RAM
+        # from a file under memory_backing_dir, as for a NUMA VM on x86.
+        if 'shared' in modes or (any(modes) and source_type != 'anonymous') \
                 or any(device.get('model') in ('nvdimm', 'virtio-pmem') for device in root.findall('devices/memory')):
             raise Rejected('SWAP_DIRECT_GUEST_MEMORY_UNSUPPORTED')
 
