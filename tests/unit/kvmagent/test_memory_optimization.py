@@ -4748,6 +4748,17 @@ def test_runtime_ksm_headroom_refusal_and_preflight_have_no_side_effects(runtime
     assert not any(action in ('qom-set', 'ksm-recovery') for action, _ in calls)
 
 
+def test_runtime_ksm_unmerge_waits_for_the_memory_service_upgrade(runtime_ksm, monkeypatch):
+    plugin, command, merges, calls = runtime_ksm
+    monkeypatch.setattr(plugin, '_bounded_command_output',
+                        staticmethod(lambda argv, timeout: '40.el8' if argv[0] == 'rpm' else ''))
+    reply = json.loads(plugin.vm_efficiency({'body': json.dumps(command)}))
+    # The old service has no tuning recovery: the running VM keeps its pages merged until the Host is upgraded.
+    assert not reply['success'] and reply['reasonCode'] == 'MEMORY_COMPONENT_UPGRADE_REQUIRED', reply
+    assert all(merges.values())
+    assert not any(action in ('qom-set', 'ksm-recovery') for action, _ in calls)
+
+
 def test_runtime_ksm_counts_pages_merged_after_the_scan(runtime_ksm, monkeypatch):
     plugin, command, merges, calls = runtime_ksm
     gib = 1024 ** 3

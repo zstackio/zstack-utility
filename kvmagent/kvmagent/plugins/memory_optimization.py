@@ -1930,6 +1930,9 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         if not self._valid_identifier(operation):
             raise Rejected('KSM_OPERATION_REQUIRED')
         if not enabled:
+            if self._managed_component_outdated():
+                # A memory service older than this agent cannot fence the unmerge with its tuning recovery.
+                raise Rejected('MEMORY_COMPONENT_UPGRADE_REQUIRED')
             # Pages merged while the scan reads later ranges are not counted by it: the window starts here.
             scan_started = linux.monotime()
             scan_rate = self._ksm_scan_rate()
