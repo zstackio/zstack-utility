@@ -201,6 +201,8 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
     KSM_PAGES_TO_SCAN = 2000
     KSM_SLEEP_MILLIS = 20
     MANAGED_ZRAM_UNIT = 'zram-memory.service'
+    # The unit's ExecStartPre; it only loads the installed, qualified zram module.
+    ZRAM_MODULE_LOADER = '/usr/local/libexec/zstack/memory-optimization-bundle/bin/load-zram-module'
     MANAGED_HOT_MEMORY_UNIT = 'zstack-memory-observer.service'
     HOT_MEMORY_CONFIG = '/etc/zram-memory/memory-observer.json'
     # ZRAM is the Host's swap; at swappiness 0 (some distributions' default) reclaim moves no VM memory.
@@ -4291,6 +4293,13 @@ class MemoryOptimizationPlugin(kvmagent.KvmAgent):
         target = self._receipt('backend').get('target_identity') or {}
         device = (self._read_service_config().get('backend') or {}).get('device')
         recorded = self._backend_identity()
+        try:
+            # Without the unit started in this boot nothing has loaded the zram module, and the
+            # device the preparation resets does not exist; both this check and the service's refuse it.
+            self._bounded_command_output([self.ZRAM_MODULE_LOADER], 60)
+        except (IOError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            logger.warn('Host[%s] failed to load the zram module before preparing the backend again: %s %s' %
+                        (self._load_host_uuid(), exc, getattr(exc, 'output', '')))
         inventory = self._writeback_inventory(self._load_host_uuid())
         candidate = next((item for item in inventory.get('candidates') or []
                           if isinstance(item, dict) and device and item.get('device') == device and
