@@ -806,6 +806,11 @@ def ssh(hostname, sshkey, cmd, user='root', sshPort=22):
         if sshkey_file:
             os.remove(sshkey_file)
 
+def format_ssh_target(user, hostname):
+    if ':' in hostname and not hostname.startswith('['):
+        hostname = '[%s]' % hostname
+    return '%s@%s' % (user, hostname)
+
 def sshpass_run(hostname, password, cmd, user='root', port=22):
     sshpass_file = write_to_temp_file(password)
     os.chmod(sshpass_file, 0o600)

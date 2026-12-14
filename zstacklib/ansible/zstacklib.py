@@ -403,6 +403,7 @@ class ZstackRunner(object):
         else:
             action['args'] = self.module_args
         play_source = dict(
+            gather_facts=False,
             hosts=self.host,
             tasks=[{'action': action,
                     'register': 'shell_out',
