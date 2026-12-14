@@ -1290,6 +1290,10 @@ def test_a_stopped_service_is_not_started_while_an_executor_holds_its_state(host
 def test_a_rebooted_writeback_host_prepares_the_same_disk_again(host, monkeypatch):
     plugin, service, world = host
     built = _reboot_reclaim_host(plugin, service, world, monkeypatch, 1 << 30)
+    run = plugin._bounded_command_output
+    # The unit, disabled at boot, has not loaded the zram module; it is loaded before the disk is checked.
+    monkeypatch.setattr(plugin, '_bounded_command_output',
+                        staticmethod(lambda argv, timeout: world['scans'].append(argv[0]) or run(argv, timeout)))
     result = apply(plugin, 7, desired(writeback=True))
     assert result['status'] == 'Converging' and result['reasonCode'] == 'BACKEND_PREPARING', result
     assert built[0]['candidateId'] == 'candidate:' + 'd' * 64
@@ -1300,7 +1304,7 @@ def test_a_rebooted_writeback_host_prepares_the_same_disk_again(host, monkeypatc
                                        '--prepare-backend-maintenance')
     # A resend while the executor runs does not scan the disks again.
     assert apply(plugin, 7, desired(writeback=True))['reasonCode'] == 'BACKEND_PREPARING'
-    assert len(world['scans']) == 1
+    assert world['scans'] == [plugin.ZRAM_MODULE_LOADER, HOST]
 
 
 def test_a_preparation_left_unfinished_by_a_reboot_is_prepared_again(host, monkeypatch):
