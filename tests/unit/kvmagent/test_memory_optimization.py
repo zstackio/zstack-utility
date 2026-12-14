@@ -2022,6 +2022,8 @@ def test_unknown_stopped_service_can_prepare_after_inventory_proves_pool_absent(
         'status': 'AVAILABLE', 'poolGeneration': 'none',
         'candidates': [candidate], 'canPrepare': True, 'preparationReasons': []})
 
+    # The candidate is not on this host; its device stack is digested by its own test.
+    monkeypatch.setattr(maintenance, '_stack_sha256', lambda fs, runner, major_minor: 'e' * 64)
     listed = json.loads(plugin.writeback_backends({module.http.REQUEST_BODY: json.dumps({'hostUuid': HOST})}))
     assert listed['state']['candidates'] == [candidate]
     assert listed['state']['canPrepare'] is True
@@ -2884,6 +2886,55 @@ def test_writeback_inventory_rejects_non_finite_observation_time(timestamp):
 
     with pytest.raises(ValueError, match='WRITEBACK_INVENTORY_TIMESTAMP_REQUIRED'):
         maintenance._canonical_candidate(inventory, 'candidate:' + 'a' * 64)
+
+
+@pytest.mark.parametrize('partition', [False, True])
+def test_a_maintenance_request_digests_the_device_stack_as_the_service_does(partition):
+    import hashlib
+    disk = '/sys/devices/pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1'
+    sysfs = {'259:0': (disk, 101), '259:3': (disk + '/nvme0n1p3', 103)}
+    major_minor = '259:3' if partition else '259:0'
+    device = '/dev/nvme0n1p3' if partition else '/dev/nvme0n1'
+    candidate_id = 'candidate:' + 'c' * 64
+    stable = {'boot_id': 'boot', 'device': device, 'major_minor': major_minor, 'capacity_bytes': 1 << 30,
+              'sysfs_path': sysfs[major_minor][0], 'sysfs_inode': str(sysfs[major_minor][1]),
+              'rdev': 66307, 'node_inode': 900}
+    inventory = {'observedAt': time.time(), 'hostBootId': 'boot', 'candidates': [{
+        'identity': candidate_id, 'type': 'block', 'state': 'NEEDS_OFFLINE_PREPARATION',
+        'host_boot_id': 'boot', 'capacity_bytes': 1 << 30, 'stable_identity': stable}]}
+
+    class Filesystem(object):
+        def realpath(self, path):
+            return sysfs[path[len('/sys/dev/block/'):]][0]
+
+        def stat(self, path):
+            return SimpleNamespace(st_ino=next(ino for real, ino in sysfs.values() if real == path))
+
+        def exists(self, path):
+            return path == disk + '/nvme0n1p3/partition'
+
+        def read(self, path):
+            assert path == disk + '/dev'
+            return '259:0\n'
+
+        def listdir(self, path):
+            assert path == disk + '/slaves'
+            return []
+
+    def runner(argv, timeout=5):
+        raise AssertionError(argv)
+
+    request = maintenance.build_backend_maintenance_request(inventory, {
+        'requestId': 'backend-1', 'candidateId': candidate_id, 'expectedHostBootId': 'boot',
+        'expectedPoolGeneration': 'none', 'backendCapacityBytes': 1 << 30, 'resetConfirmed': True},
+        filesystem=Filesystem(), runner=runner)
+    # The service hashes each device's own line, then a partition's disk digest, else its slaves' digests.
+    expected = hashlib.sha256(('259:0:%s:101\n' % disk).encode('utf-8')).hexdigest()
+    if partition:
+        expected = hashlib.sha256(('259:3:%s/nvme0n1p3:103\n' % disk + expected).encode('utf-8')).hexdigest()
+    target = request['target_identity']
+    assert target['stack_sha256'] == expected
+    assert (target['canonical_device'], target['sysfs_inode']) == (device, sysfs[major_minor][1])
 
 
 def test_a_unit_systemd_cannot_report_is_unknown_and_logged(host, monkeypatch):
