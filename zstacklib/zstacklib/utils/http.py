@@ -83,7 +83,8 @@ class SyncUriHandler(object):
     @cherrypy.expose
     def index(self):
         req = Request.from_cherrypy_request(cherrypy.request)
-        logger.debug('sync http call: %s' % req.body)
+        filter_body = log.mask_sensitive_field(self.uri_obj.cmd, req.body)
+        logger.debug('sync http call: %s' % filter_body)
         rsp = self._do_index(req)
         self._check_response(rsp)
         logger.debug("sync http reply to %s: \"%s\"" % (cherrypy.url(), rsp))
@@ -218,6 +219,15 @@ class HttpServer(object):
         self.port = port
         self.mapper = None
 
+    def _attach_sensitive_cmd(self, func, cmd):
+        if cmd is None:
+            return
+        target = getattr(func, '__func__', func)
+        try:
+            setattr(target, '_sensitive_cmd', cmd)
+        except Exception:
+            pass
+
     def register_async_uri(self, uri, func, callback_uri=None, cmd=None):
         # type:(str, function, str, object) -> None
         async_uri_obj = AsyncUri()
@@ -227,6 +237,7 @@ class HttpServer(object):
         async_uri_obj.uri = uri
         async_uri_obj.func = func
         async_uri_obj.cmd = cmd
+        self._attach_sensitive_cmd(func, cmd)
         async_uri_obj.controller = AsyncUirHandler(async_uri_obj)
 
         self.async_uri_handlers[uri] = async_uri_obj
@@ -237,6 +248,7 @@ class HttpServer(object):
         sync_uri.func = func
         sync_uri.uri = uri
         sync_uri.cmd = cmd
+        self._attach_sensitive_cmd(func, cmd)
         sync_uri.controller = SyncUriHandler(sync_uri)
         self.sync_uri_handlers[uri] = sync_uri
 

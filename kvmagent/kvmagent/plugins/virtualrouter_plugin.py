@@ -97,6 +97,8 @@ class VirtualRouterPlugin(kvmagent.KvmAgent):
         rsp = PrepareBootstrapInfoRsp()
         return jsonobject.dumps(rsp)
 
+    set_bootstrap_info._sensitive_cmd = PrepareBootstrapInfoCmd()
+
     @kvmagent.replyerror
     def create_bootstrap_iso(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])

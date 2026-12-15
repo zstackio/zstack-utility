@@ -142,6 +142,43 @@ def _build_url_for_test(paths):
         builder.add_path(p)
     return builder.build()
 
+def _resolve_sensitive_cmd(wrap):
+    cmd = getattr(wrap, '_sensitive_cmd', None)
+    if cmd is not None:
+        return cmd
+    server = getattr(KvmRESTService, 'http_server', None)
+    if server is None:
+        return None
+    for handlers in (getattr(server, 'async_uri_handlers', {}), getattr(server, 'sync_uri_handlers', {})):
+        for uri_obj in handlers.values():
+            if uri_obj.cmd is not None and getattr(uri_obj.func, '__func__', uri_obj.func) is wrap:
+                return uri_obj.cmd
+    return None
+
+
+def _mask_request_arg(cmd, value):
+    if not isinstance(value, dict) or http.REQUEST_BODY not in value:
+        return value
+    body = value.get(http.REQUEST_BODY)
+    if not body:
+        return value
+    sanitized = dict(value)
+    try:
+        sanitized[http.REQUEST_BODY] = log.mask_sensitive_field(cmd, body)
+    except Exception:
+        sanitized[http.REQUEST_BODY] = '<redacted>'
+    return sanitized
+
+
+def _mask_replyerror_args(wrap, args, kwargs):
+    cmd = _resolve_sensitive_cmd(wrap)
+    if not cmd or not hasattr(cmd, log.SENSITIVE_FIELD_NAME):
+        return [args, kwargs]
+    masked_args = tuple(_mask_request_arg(cmd, arg) for arg in args)
+    masked_kwargs = dict((k, _mask_request_arg(cmd, v)) for k, v in kwargs.items())
+    return [masked_args, masked_kwargs]
+
+
 def replyerror(func):
     @functools.wraps(func)
     def wrap(*args, **kwargs):
@@ -149,7 +186,7 @@ def replyerror(func):
             return func(*args, **kwargs)
         except Exception as e:
             content = traceback.format_exc()
-            err = '%s\n%s\nargs:%s' % (str(e), content, pprint.pformat([args, kwargs]))
+            err = '%s\n%s\nargs:%s' % (str(e), content, pprint.pformat(_mask_replyerror_args(wrap, args, kwargs)))
             rsp = AgentResponse()
             rsp.success = False
             rsp.error = str(e)
