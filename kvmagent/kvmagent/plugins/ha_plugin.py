@@ -29,6 +29,7 @@ import functools
 import pprint
 import inspect
 import random
+import re
 import xml.etree.ElementTree as etree
 from zstacklib.utils import iproute
 import zstacklib.utils.ip as ipUtils
@@ -1191,11 +1192,7 @@ class FileSystemHeartbeatController(AbstractStorageFencer):
         try:
             heartbeat_file_path = self.get_heartbeat_file_path()
 
-            r = bash.bash_r("timeout 5 virsh list")
-            if r == 0:
-                vm_uuids = find_ps_running_vm(self.mount_path)
-            else:
-                _, vm_uuids = get_runnning_vm_root_volume_on_ps(self.max_attempts, self.strategy, self.mount_path, isFlushbufs=False, vm_uuid_only=True)
+            vm_uuids = find_ps_running_vm(self.mount_path)
 
             content = {"heartbeat_time": time.time(),
                        "vm_uuids": None if len(vm_uuids) == 0 else ','.join(str(x) for x in vm_uuids)}
@@ -1829,24 +1826,60 @@ def clean_network_config(vm_uuids):
         logger.debug('clean network config handler: %s\n' % c)
         thread.ThreadFacade.run_in_thread(c, (vm_uuids,))
 
-zstack_uuid_pattern = "'[0-9a-f]{8}[0-9a-f]{4}[1-5][0-9a-f]{3}[89ab][0-9a-f]{3}[0-9a-f]{12}'"
+zstack_uuid_pattern = "[0-9a-f]{8}[0-9a-f]{4}[1-5][0-9a-f]{3}[89ab][0-9a-f]{3}[0-9a-f]{12}"
+live_vm_xml_pattern = re.compile(zstack_uuid_pattern + r'\.xml$')
 
 def find_vm_uuid_list_by_process():
     vm_in_process_uuid_list = shell.call("ps -ef | grep -P -o '(qemu-kvm|qemu-system).*?-name\s+(guest=)?\K.*?,' | sed 's/.$//'")
     return vm_in_process_uuid_list.splitlines()
 
 def find_vm_uuid_list_by_virsh():
-    vm_in_virsh_uuid_list = shell.call("virsh list | egrep -o %s" % zstack_uuid_pattern + " | sort | uniq")
+    vm_in_virsh_uuid_list = shell.call("virsh list | egrep -o '%s' | sort | uniq" % zstack_uuid_pattern)
     return vm_in_virsh_uuid_list.splitlines()
 
-def find_ps_running_vm(store_uuid):
-    vm_in_process_uuid_list = find_vm_uuid_list_by_virsh()
 
+def get_vm_root_disk_path(domain_status):
+    def get_disk_path(disk):
+        source = disk.find('source')
+        if source is None:
+            return None
+        return source.get('file') or source.get('dev') or source.get('name') or source.get('path')
+
+    candidates = []
+    for disk in domain_status.findall('domain/devices/disk'):
+        if disk.get('device', 'disk') != 'disk':
+            continue
+        if disk.find('boot') is not None:
+            return get_disk_path(disk)
+        target = disk.find('target')
+        if target is not None and target.get('dev') in ('vda', 'sda', 'hda'):
+            candidates.append(disk)
+    return get_disk_path(candidates[0]) if len(candidates) == 1 else None
+
+
+def find_ps_running_vm(store_uuid):
+    if not store_uuid:
+        return []
     vm_in_ps_uuid_list = []
-    for vm_uuid in vm_in_process_uuid_list:
-        out = bash.bash_o("virsh dumpxml %s | grep '<source' | head -1 | grep %s" % (vm_uuid.strip(), store_uuid)).strip().splitlines()
-        if len(out) != 0:
-            vm_in_ps_uuid_list.append(vm_uuid.strip())
+    for file_name in os.listdir(LIVE_LIBVIRT_XML_DIR):
+        if not live_vm_xml_pattern.match(file_name):
+            continue
+        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+        if not xml:
+            continue
+
+        try:
+            root_path = get_vm_root_disk_path(etree.fromstring(xml))
+        except etree.ParseError as e:
+            logger.warn('cannot parse live VM XML %s: %s' % (file_name, e))
+            continue
+        if not root_path or store_uuid not in root_path:
+            continue
+
+        vm_uuid = os.path.splitext(file_name)[0]
+        pid = linux.get_vm_pid(vm_uuid)
+        if pid and linux.process_exists(pid):
+            vm_in_ps_uuid_list.append(vm_uuid)
     logger.debug('vm_in_ps_%s_uuid_list:' % store_uuid + str(vm_in_ps_uuid_list))
     return vm_in_ps_uuid_list
 
@@ -1903,7 +1936,7 @@ def kill_vm_by_xml(maxAttempts, strategy, mountPath, isFlushbufs = True):
 
 
 @bash.in_bash
-def get_runnning_vm_root_volume_on_ps(maxAttempts, strategy, mountPath, isFlushbufs = True, vm_uuid_only = False):
+def get_runnning_vm_root_volume_on_ps(maxAttempts, strategy, mountPath, isFlushbufs = True):
     # 1. get root volume from live vm xml
     # 2. make sure io has error
     # 3. filter for mountPaths
@@ -1938,11 +1971,6 @@ def get_runnning_vm_root_volume_on_ps(maxAttempts, strategy, mountPath, isFlushb
             if r == 0:
                 logger.debug("volume %s for vm %s io success, skiped" % (vm.root_volume, vm.uuid))
                 continue
-
-        if vm_uuid_only:
-            vm_pids_dict[vm.uuid] = None
-            on_storage_vm_uuids.append(vm.uuid)
-            continue
 
         vm.pid = linux.get_vm_pid(vm.uuid)
         vm.load_from_xml(xml)
