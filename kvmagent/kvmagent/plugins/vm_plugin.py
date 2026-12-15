@@ -60,7 +60,7 @@ from kvmagent.plugins import vm_artifact
 from kvmagent.plugins import zbs_storage_plugin
 from kvmagent.plugins.imagestore import ImageStoreClient
 from kvmagent.plugins.shared_block_plugin import MAX_ACTUAL_SIZE_FACTOR
-from kvmagent.plugins.nvram import nvram, nvram_secure_boot
+from kvmagent.plugins.nvram import nvram, nvram_common, nvram_secure_boot
 from kvmagent.plugins.vms import vm_host_file, vm_host_file_monitor, tpm
 from zstacklib.utils import bash, plugin, iscsi, gpu, traceable_shell
 from zstacklib.utils.bash import in_bash
@@ -577,6 +577,7 @@ class StartVmCmd(kvmagent.AgentCommand):
         self.systemSerialNumber = None
         self.bootMode = None
         self.secureBoot = None  # type: None|bool
+        self.modernOvmf = False
         self.edkVersion = None  # type: None|str
         self.consolePassword = None
         self.enableHa = None
@@ -7673,6 +7674,14 @@ class Vm(object):
                 e(root, 'memory', str(mem), {'unit': 'k'})
                 e(root, 'currentMemory', str(mem), {'unit': 'k'})
 
+        modern_ovmf = (
+            kvmagent.host_arch == 'x86_64'
+            and cmd.bootMode == 'UEFI'
+            and getattr(cmd, 'modernOvmf', False) is True
+        )
+        need_register_nvram = cmd.secureBoot or cmd.tpm is not None
+        use_modern_firmware = modern_ovmf or need_register_nvram
+
         def make_os():
             root = elements['root']
             os = e(root, 'os')
@@ -7681,22 +7690,24 @@ class Vm(object):
             yum_release = kvmagent.get_host_yum_release()
 
             loader_attribute = {'readonly' : 'yes', 'type' : 'pflash'}
-            need_register_nvram = False   # only for x86
 
             if cmd.secureBoot:
                 loader_attribute['secureBoot'] = 'yes'
-                need_register_nvram = True
-
-            if cmd.tpm:
-                need_register_nvram = True
 
             # mips64el and loongarch64 is no longer supported, skip
-            nvram_fd_path = nvram.build_nvram_fd_path(cmd.vmInstanceUuid, need_register_nvram)
+            if modern_ovmf and need_register_nvram:
+                nvram_fd_path = nvram_common.build_nvram_vm_host_file_path(
+                    cmd.vmInstanceUuid
+                )
+            else:
+                nvram_fd_path = nvram.build_nvram_fd_path(
+                    cmd.vmInstanceUuid, need_register_nvram
+                )
             if host_arch == "x86_64" and cmd.bootMode == "UEFI":
                 e(os, 'type', 'hvm', attrib={'machine': machine_type})
-                if need_register_nvram:
+                if use_modern_firmware:
                     loader = '/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd'
-                    nvram_template = '/usr/share/edk2/ovmf/OVMF_VARS.fd'
+                    nvram_template = nvram_secure_boot.MODERN_VARS_TEMPLATE
                 else:
                     loader = '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd'
                     nvram_template = '/usr/share/edk2.git/ovmf-x64/OVMF_VARS-pure-efi.fd'
@@ -7706,8 +7717,15 @@ class Vm(object):
                 else:
                     element = e(os, 'nvram', None, attrib={'template': nvram_template})
                     e(element, 'source', nvram_fd_path)
+                if modern_ovmf and not need_register_nvram:
+                    nvram_secure_boot.check_plain_nvram_size(
+                        nvram_fd_path, nvram_template
+                    )
                 if need_register_nvram and not cmd.memorySnapshotPath:
-                    nvram_secure_boot.prepare_secure_boot_nvram(nvram_fd_path, nvram_template, bool(cmd.secureBoot))
+                    nvram_secure_boot.prepare_secure_boot_nvram(
+                        nvram_fd_path, nvram_template, bool(cmd.secureBoot),
+                        require_modern=modern_ovmf,
+                    )
             elif host_arch == "x86_64" and cmd.bootMode == "UEFI_WITH_CSM":
                 e(os, 'type', 'hvm', attrib={'machine': machine_type})
                 e(os, 'loader', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-with-csm.fd', attrib=loader_attribute)
@@ -7845,7 +7863,7 @@ class Vm(object):
             if hasattr(cmd, 'pmu') and cmd.pmu is False and not is_pmu_off_unsupported_dist():
                 e(features, "pmu", attrib={'state': 'off'})
 
-            if cmd.tpm is not None or cmd.secureBoot:
+            if use_modern_firmware:
                 e(features, "smm", attrib={'state': 'on'})
 
         def make_qemu_commandline():
@@ -13748,8 +13766,9 @@ host side snapshot files chian:
             if linux.find_vm_pid_by_uuid(vm_uuid):
                 raise kvmagent.KvmError('vm[uuid:%s] still has a QEMU process; keep its firmware flash' % vm_uuid)
             vm = get_vm_by_uuid_no_retry(vm_uuid, False)
+            final_gc = getattr(cmd, 'cleanupInactiveDomain', False) is True
             if vm:
-                if getattr(cmd, 'cleanupInactiveDomain', False) is not True:
+                if not final_gc:
                     raise kvmagent.KvmError('vm[uuid:%s] still has a libvirt domain; keep its firmware flash' % vm_uuid)
                 if not vm.is_powered_off():
                     raise kvmagent.KvmError('vm[uuid:%s] is not powered off; keep its firmware flash' % vm_uuid)
@@ -13766,6 +13785,17 @@ host side snapshot files chian:
                 extension = nvram.NvRamVmExtensions()
                 extension.vm_uuid = vm_uuid
                 extension.cleanup()
+                # A volume-backed NVRAM also has a non-legacy path.
+                managed = nvram_common.build_nvram_vm_host_file_path(vm_uuid)
+                if (
+                    final_gc and firmware_path == managed
+                    and getattr(cmd, 'cleanupUnregisteredNvRam', False) is True
+                ):
+                    linux.rm_file_checked(managed)
+                    token = nvram_common.build_nvram_delete_token_file_path(
+                        vm_uuid
+                    )
+                    vm_host_file.delete_vm_host_file(token)
             rsp.cleanupCompleted = True
 
         return jsonobject.dumps(rsp)
@@ -15522,7 +15552,6 @@ host side snapshot files chian:
             return
         vm_uuid = dom.name()
         try:
-            from kvmagent.plugins.nvram import nvram_common
             token_path = nvram_common.build_nvram_delete_token_file_path(vm_uuid)
             if os.path.isfile(token_path):
                 os.remove(token_path)

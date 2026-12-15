@@ -369,6 +369,67 @@ class TestCleanFirmwareFlashHandler:
         plugin.clean_vm_firmware_flash.assert_called_once_with(extension.vm_uuid)
         extension.cleanup.assert_called_once_with()
 
+    @pytest.mark.parametrize('final, reclaim, volume, deleted', [
+        (True, True, False, True),
+        (True, False, False, False),
+        (True, 'true', False, False),
+        (False, True, False, False),
+        (True, True, True, False),
+    ])
+    def test_cleanup_unregistered_nvram(
+        self, monkeypatch, tmp_path, final, reclaim, volume, deleted
+    ):
+        uuid = 'a' * 32
+        folder = tmp_path / (uuid + '-host-files')
+        folder.mkdir()
+        managed = folder / (uuid + '.fd')
+        token = folder / 'delete'
+        backup = folder / (uuid + '.fd.snapshot-backup')
+        backup.write_bytes(b'backup')
+        path = tmp_path / 'volume.fd' if volume else managed
+        path.write_bytes(b'variables')
+
+        plugin = _make_vm_plugin()
+        monkeypatch.setattr(plugin, 'clean_vm_firmware_flash', MagicMock())
+        monkeypatch.setattr(plugin, '_check_vm_firmware_flash', MagicMock())
+        monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid_no_retry',
+                            lambda *args: None)
+        monkeypatch.setattr(vm_plugin.linux, 'find_vm_pid_by_uuid',
+                            lambda _: None)
+
+        def remove_checked(filename):
+            assert filename == str(managed)
+            managed.unlink(missing_ok=True)
+
+        remove = MagicMock(side_effect=remove_checked)
+        monkeypatch.setattr(vm_plugin.linux, 'rm_file_checked', remove)
+        monkeypatch.setattr(vm_plugin.nvram, 'build_nvram_fd_path',
+                            lambda _, host=False: str(path) if host else 'old')
+        monkeypatch.setattr(vm_plugin.nvram_common,
+                            'build_nvram_vm_host_file_path',
+                            lambda _: str(managed))
+        monkeypatch.setattr(vm_plugin.nvram_common,
+                            'build_nvram_delete_token_file_path',
+                            lambda _: str(token))
+        monkeypatch.setattr(vm_plugin.nvram_common,
+                            'build_nvram_mount_folder_path',
+                            lambda _: str(tmp_path / 'mount'))
+        req = _make_req({
+            'vmUuid': uuid, 'cleanupInactiveDomain': final,
+            'cleanupUnregisteredNvRam': reclaim,
+        })
+        if deleted:
+            remove.side_effect = OSError('busy')
+            assert not json.loads(plugin.clean_firmware_flash(req))['success']
+            assert managed.read_bytes() == b'variables'
+            remove.side_effect = remove_checked
+
+        for _ in range(2):
+            rsp = json.loads(plugin.clean_firmware_flash(req))
+            assert rsp['cleanupCompleted'] is True
+            assert path.exists() == token.exists() == (not deleted)
+        assert backup.read_bytes() == b'backup'
+
     @pytest.mark.parametrize('cleanup_inactive_domain', [False, True])
     def test_domain_absent_with_qemu_pid_returns_cleanup_error(self, monkeypatch, cleanup_inactive_domain):
         monkeypatch.setattr(vm_plugin, 'get_vm_by_uuid_no_retry', MagicMock(return_value=None))
@@ -4194,8 +4255,11 @@ class TestVmStartCmdXmlBuild:
         cmd.secureBoot = True
 
         assert self._prepare_secure_boot_nvram_calls(cmd, yum_release) == [
-            call('/var/lib/libvirt/qemu/nvram/vm-uuid-host-files/vm-uuid.fd',
-                 '/usr/share/edk2/ovmf/OVMF_VARS.fd', True)
+            call(
+                '/var/lib/libvirt/qemu/nvram/vm-uuid-host-files/vm-uuid.fd',
+                '/usr/share/edk2/ovmf/OVMF_VARS.fd', True,
+                require_modern=False,
+            )
         ]
 
     def test_secure_boot_nvram_is_not_prepared_when_restoring_memory_snapshot(self):
@@ -4227,14 +4291,75 @@ class TestVmStartCmdXmlBuild:
         prepare.assert_not_called()
         remove.assert_not_called()
 
+    @pytest.mark.parametrize('with_tpm', [False, True])
+    def test_modern_uefi_uses_managed_nvram_only_with_tpm_or_secure_boot(
+        self, with_tpm
+    ):
+        cmd = self._build_start_cmd()
+        cmd.modernOvmf = True
+        cmd.secureBoot = False
+        if with_tpm:
+            cmd.tpm = jsonobject.loads(
+                '{"installPath": "/var/lib/libvirt/swtpm/vm-uuid"}'
+            )
+        with (
+            patch('os.path.getsize', return_value=540672),
+            patch.object(
+                vm_plugin.nvram_secure_boot, 'prepare_secure_boot_nvram'
+            ) as prepare,
+        ):
+            root = ET.fromstring(self._build_start_vm_xml(cmd))
+        assert root.findtext('os/loader') == (
+            '/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd'
+        )
+        assert root.find('os/loader').get('secureBoot') is None
+        assert root.find('features/smm').get('state') == 'on'
+        assert (root.find('devices/tpm') is not None) == with_tpm
+        nvram = root.findtext('os/nvram/source') or root.findtext('os/nvram')
+        if with_tpm:
+            assert nvram.endswith('/vm-uuid-host-files/vm-uuid.fd')
+            assert prepare.call_args[0][0] == nvram
+            assert prepare.call_args.kwargs['require_modern']
+        else:
+            assert nvram == '/var/lib/libvirt/qemu/nvram/vm-uuid.fd'
+            prepare.assert_not_called()
+
+    def test_modern_plain_uefi_refuses_to_let_libvirt_reset_an_old_file(
+        self, tmp_path
+    ):
+        cmd = self._build_start_cmd()
+        cmd.modernOvmf = True
+        cmd.secureBoot = False
+        plain, template = tmp_path / 'vm-uuid.fd', tmp_path / 'template.fd'
+        plain.write_bytes(b'x' * 131072)
+        template.write_bytes(b'y' * 540672)
+        with (
+            patch.object(vm_plugin.nvram_common, 'NVRAM_DIR', str(tmp_path)),
+            patch.object(
+                vm_plugin.nvram_secure_boot, 'MODERN_VARS_TEMPLATE',
+                str(template),
+            ),
+        ):
+            with pytest.raises(
+                vm_plugin.nvram_secure_boot.InvalidFirmwareVolumeError
+            ):
+                self._build_start_vm_xml(cmd)
+            assert plain.read_bytes() == b'x' * 131072
+            plain.write_bytes(b'z' * 540672)
+            self._build_start_vm_xml(cmd)
+            assert plain.read_bytes() == b'z' * 540672
+
     def test_tpm_without_secure_boot_registers_nvram_with_secure_boot_off(self):
         cmd = self._build_start_cmd()
         cmd.secureBoot = False
         cmd.tpm = jsonobject.loads('{"installPath": "/var/lib/libvirt/swtpm/vm-uuid"}')
 
         assert self._prepare_secure_boot_nvram_calls(cmd) == [
-            call('/var/lib/libvirt/qemu/nvram/vm-uuid-host-files/vm-uuid.fd',
-                 '/usr/share/edk2/ovmf/OVMF_VARS.fd', False)
+            call(
+                '/var/lib/libvirt/qemu/nvram/vm-uuid-host-files/vm-uuid.fd',
+                '/usr/share/edk2/ovmf/OVMF_VARS.fd', False,
+                require_modern=False,
+            )
         ]
 
     @pytest.mark.parametrize('secure_boot, boot_mode, video_type, expected', [

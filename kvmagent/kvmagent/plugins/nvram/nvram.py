@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import os
 import os.path
 import pipes
@@ -124,6 +125,13 @@ class NvRamHostFile(object):
             path = self._resolve_path(to)
             file_size = os.path.getsize(path)
             nvram_secure_boot.check_firmware_volume(path)
+            if to.vmUuid is not None:
+                if file_size > vm_host_file.ALLOWED_FILE_MAX_SIZE_BYTES:
+                    raise ValueError(
+                        'NVRAM file exceeds host file size limit: %s' % path
+                    )
+                with open(path, 'rb') as fd:
+                    result.sha256 = hashlib.sha256(fd.read()).hexdigest()
             if file_size > 10 * 1024:  # 10KB
                 vm_host_file.read_vm_host_file_targz(result, path)
             else:
@@ -145,8 +153,40 @@ class NvRamHostFile(object):
         # type: (vm_host_file.VmHostFileTO, list) -> None
         path = self._resolve_path(to)
         if to.vmUuid is not None:
+            def validate(staged):
+                nvram_secure_boot.check_firmware_volume(staged)
+                if getattr(to, 'sha256', None):
+                    with open(staged, 'rb') as fd:
+                        if hashlib.sha256(fd.read()).hexdigest() != to.sha256:
+                            raise ValueError(
+                                'NVRAM SHA-256 mismatch for VM %s' % to.vmUuid
+                            )
+
             vm_host_file.write_vm_host_file_atomically(
-                to, path, nvram_secure_boot.check_firmware_volume, new_paths
+                to, path, validate, new_paths
+            )
+            return
+        if to.operation in (
+            vm_host_file.VmHostFileOperation.UPGRADE_NVRAM,
+            vm_host_file.VmHostFileOperation.RESTORE_PLAIN_NVRAM,
+        ):
+            vm_uuid = (
+                nvram_common.extract_vm_uuid_from_nvram_vm_host_file_path(path)
+            )
+            if path != nvram_common.build_nvram_vm_host_file_path(vm_uuid):
+                raise ValueError('invalid managed NVRAM path: %s' % path)
+            if (
+                to.operation
+                == vm_host_file.VmHostFileOperation.RESTORE_PLAIN_NVRAM
+            ):
+                store = nvram_secure_boot.OvmfVariableStore.load_managed(path)
+                nvram_secure_boot.apply_secure_boot(store, False)
+                store.save(build_nvram_fd_path(vm_uuid))
+                return
+            self.prepare(vm_uuid, path)
+            nvram_secure_boot.prepare_modern_nvram(
+                path, nvram_secure_boot.MODERN_VARS_TEMPLATE, to.secureBoot,
+                build_nvram_fd_path(vm_uuid),
             )
             return
         vm_host_file.write_vm_host_file(to, new_paths)
