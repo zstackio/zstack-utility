@@ -796,7 +796,7 @@ def test_a_swap_error_is_a_fault_until_the_disk_is_disabled():
     manager.keep_io_error()
     host.kernel_log = []
     assert manager.current()['reasons'] == ['SWAP_DISK_IO_ERROR']
-    # After a reboot the disk is not enabled again by itself.
+    # Within the same boot, an Agent restart does not enable the disk again.
     host.swaps.clear()
     with pytest.raises(swap.Rejected) as error:
         manager.restore()
@@ -806,7 +806,7 @@ def test_a_swap_error_is_a_fault_until_the_disk_is_disabled():
     assert manager.disable()['status'] == 'NOT_CONFIGURED' and not ran(host, 'wipefs')
 
 
-def test_a_disk_lost_while_enabled_stays_a_fault_after_it_returns_and_the_host_reboots():
+def test_a_disk_lost_while_enabled_is_enabled_again_after_it_returns_and_the_host_reboots():
     host = active_host()
     manager = disks(host)
     host.links.clear()
@@ -821,6 +821,7 @@ def test_a_disk_lost_while_enabled_stays_a_fault_after_it_returns_and_the_host_r
     assert manager.current()['reasons'] == ['OTHER_SWAP_ACTIVE', 'SWAP_DISK_IO_ERROR']
     manager.keep_io_error()
 
+    # Still the same boot: the recorded error keeps it a fault although the lost swap is gone.
     host.links[BY_ID] = DEV
     host.signatures = {DEV: SIG}
     host.candidates = [candidate(reasons=[swap.SIGNATURE_REASON])]
@@ -829,10 +830,42 @@ def test_a_disk_lost_while_enabled_stays_a_fault_after_it_returns_and_the_host_r
         manager.restore()
     assert error.value.reason == 'SWAP_DISK_IO_ERROR' and not ran(host, 'swapon')
 
-    # The administrator disables it and prepares it again.
-    assert manager.disable()['status'] == 'NOT_CONFIGURED'
-    host.candidates = [candidate()]
-    assert manager.prepare('candidate:' + DEV, overwrite=False)['status'] == 'ACTIVE'
+    # After a reboot the same disk, checked by identity and signature, is enabled again.
+    host.files['/proc/sys/kernel/random/boot_id'] = 'boot-2\n'
+    assert manager.restore() is True and host.swaps == {DEV: 0}
+    assert not ran(host, 'mkswap') and not ran(host, 'wipefs')
+    assert 'ioError' not in manager._record()
+    assert manager.inventory()['status'] == 'ACTIVE'
+
+
+def test_a_swap_error_before_a_reboot_keeps_a_different_disk_a_fault():
+    host = active_host()
+    manager = disks(host)
+    host.kernel_log = [swap_error('102.5')]
+    manager.keep_io_error()
+    host.kernel_log = []
+    host.swaps.clear()
+    host.files['/proc/sys/kernel/random/boot_id'] = 'boot-2\n'
+    # Another disk now carries the recorded name: it is not enabled and the record is kept.
+    host.signatures = {DEV: 'another-signature'}
+    with pytest.raises(swap.Rejected) as error:
+        manager.restore()
+    assert error.value.reason == 'SWAP_DISK_SIGNATURE_MISMATCH' and not ran(host, 'swapon')
+    assert manager.current()['reasons'] == ['SWAP_DISK_SIGNATURE_MISMATCH']
+    assert manager._record()['ioError']
+
+
+def test_a_swap_error_recorded_by_an_older_agent_stays_a_fault_after_a_reboot():
+    host = active_host()
+    manager = disks(host)
+    record = manager._record()
+    record['ioError'] = True
+    manager._save(record)
+    host.swaps.clear()
+    host.files['/proc/sys/kernel/random/boot_id'] = 'boot-2\n'
+    with pytest.raises(swap.Rejected) as error:
+        manager.restore()
+    assert error.value.reason == 'SWAP_DISK_IO_ERROR' and not ran(host, 'swapon')
 
 
 def test_a_disk_absent_only_while_the_host_was_off_is_enabled_again():
