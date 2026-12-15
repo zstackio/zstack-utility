@@ -29,6 +29,8 @@ class VmHostFileOperation(object):
     """operation constants, mirrors org.zstack.header.vm.additions.VmHostFileOperation"""
     WRITE = 'Write'
     PREPARE = 'Prepare'
+    UPGRADE_NVRAM = 'UpgradeNvRam'
+    RESTORE_PLAIN_NVRAM = 'RestorePlainNvRam'
     DELETE = 'Delete'
 
 
@@ -39,6 +41,8 @@ class VmHostFileTO(object):
         self.type = ''
         self.fileFormat = ''
         self.operation = ''
+        self.sha256 = None
+        self.secureBoot = False
         self.contentBase64 = ''
         self.error = None  # type: str
 

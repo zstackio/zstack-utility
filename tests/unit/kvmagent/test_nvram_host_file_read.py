@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import base64
+import hashlib
 import io
 import os
 import struct
@@ -140,6 +141,7 @@ def test_cold_migration_copies_flat_nvram_bytes(flat_nvram, monkeypatch, size):
     file = _read(vm_uuid=flat_nvram.stem)
     assert file.error is None
     assert file.vmUuid == flat_nvram.stem and not file.path
+    assert file.sha256 == hashlib.sha256(data).hexdigest()
     target = flat_nvram.parent / 'target'
     monkeypatch.setattr(nvram_common, 'NVRAM_DIR', str(target))
     file.operation = 'Write'
@@ -148,6 +150,10 @@ def test_cold_migration_copies_flat_nvram_bytes(flat_nvram, monkeypatch, size):
     assert flat_nvram.read_bytes() == data
     assert (target / flat_nvram.name).read_bytes() == data
     assert new_paths == [str(target / flat_nvram.name)]
+    file.sha256 = '0' * 64
+    with pytest.raises(ValueError, match='SHA-256'):
+        nvram.NvRamHostFile().write_file(file)
+    assert (target / flat_nvram.name).read_bytes() == data
 
 
 def test_failed_flat_nvram_write_preserves_destination(flat_nvram):
