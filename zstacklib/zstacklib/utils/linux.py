@@ -1956,29 +1956,17 @@ def _get_dev_route_info(src_dev):
     if not ipv4_out and not ipv6_out:
         return None
 
-    routes = []
     r_out = shell.call("ip route show dev %s | grep -v 'proto kernel' | sed 's/onlink//g'" % src_dev)
-    for line in r_out.split('\n'):
-        if line != "":
-            routes.append(line)
+    routes = _parse_dev_routes(r_out)
 
-    routes6 = []
     r_out = shell.call("ip -6 route show dev %s | grep via | sed 's/onlink//g'" % src_dev)
-    for line in r_out.split('\n'):
-        if line != "":
-            routes6.append(line)
+    routes6 = _parse_dev_routes(r_out)
 
-    direct_routes6 = []
     r_out = shell.call("ip -6 route show dev %s | grep -v via | grep -v ' proto kernel ' | grep -v '^fe80::' | sed 's/onlink//g'" % src_dev)
-    for line in r_out.split('\n'):
-        if line != "":
-            direct_routes6.append(line)
+    direct_routes6 = _parse_dev_routes(r_out)
 
-    connected_routes6 = []
     r_out = shell.call("ip -6 route show dev %s proto kernel | grep -v '^fe80::' | sed 's/onlink//g'" % src_dev)
-    for line in r_out.split('\n'):
-        if line != "":
-            connected_routes6.append(line)
+    connected_routes6 = _parse_dev_routes(r_out)
 
     return {
         'ipv4_addresses': _parse_ip_addresses(ipv4_out),
@@ -1988,6 +1976,14 @@ def _get_dev_route_info(src_dev):
         'direct_routes6': direct_routes6,
         'connected_routes6': connected_routes6,
     }
+
+
+def _parse_dev_routes(output):
+    routes = []
+    for line in output.split('\n'):
+        if line:
+            routes.append(line.replace(' linkdown ', ' '))
+    return routes
 
 
 def _delete_dev_route(src_dev, route_info, ignore_missing_source=False):

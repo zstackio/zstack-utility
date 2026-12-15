@@ -81,7 +81,7 @@ def test_move_dev_route_moves_ipv6_direct_static_route():
         if cmd == "ip -6 route show dev ens4 | grep via | sed 's/onlink//g'":
             return ""
         if cmd == "ip -6 route show dev ens4 | grep -v via | grep -v ' proto kernel ' | grep -v '^fe80::' | sed 's/onlink//g'":
-            return "fd00:5:5:28::/64 proto static metric 101 pref medium\n"
+            return "fd00:5:5:28::/64 proto static metric 101 linkdown pref medium\n"
         if cmd == "ip -6 route show dev ens4 proto kernel | grep -v '^fe80::' | sed 's/onlink//g'":
             return "fd00:5:5:28::62:d0e5 proto kernel metric 101 pref medium\n"
         if cmd == 'ip addr show dev br_ens4 | grep "inet6 fd00:5:5:28::62:d0e5/128"':
@@ -146,7 +146,7 @@ def test_move_dev_route_restores_ipv4_routes_on_bridge():
             return ""
         if cmd == "ip route show dev ens3 | grep -v 'proto kernel' | sed 's/onlink//g'":
             return "\n".join([
-                "default via 192.0.2.1 proto static metric 100",
+                "default via 192.0.2.1 proto static metric 100 linkdown ",
                 "169.254.169.254 via 172.26.115.192 proto static",
                 "192.0.2.1 proto static scope link metric 100",
             ])
@@ -164,6 +164,7 @@ def test_move_dev_route_restores_ipv4_routes_on_bridge():
 
     direct_route = ("ip route replace 192.0.2.1 dev br_ens3 proto static scope link metric 100", True)
     default_route = ("ip route replace default via 192.0.2.1 dev br_ens3 proto static metric 100", True)
+    assert ("ip route del default via 192.0.2.1 proto static metric 100 ", True) in calls
     assert calls.index(direct_route) < calls.index(default_route)
     assert ("ip route replace 169.254.169.254 via 172.26.115.192 dev br_ens3 proto static", True) in calls
 
