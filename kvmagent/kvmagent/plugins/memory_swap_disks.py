@@ -245,7 +245,7 @@ class SwapDisks(object):
         disk['reasons'] = []
         # The enabled disk went away: its swap fails until a reboot, even when the disk comes back.
         lost = any(name != record.get('device') and DELETED_DEVICE.sub('', name) == record.get('device') for name in swaps)
-        if record.get('ioError') or lost:
+        if self._io_error_this_boot(record) or lost:
             disk['reasons'].append('SWAP_DISK_IO_ERROR')
         if record.get('stage') != 'ACTIVE':
             disk['reasons'].append('SWAP_DISK_PREPARATION_INCOMPLETE')
@@ -294,15 +294,26 @@ class SwapDisks(object):
         known = record.get('earlierIoError') or {}
         return known.get('time') if known.get('bootId') == self._boot_id() else None
 
+    def _io_error_this_boot(self, record):
+        """Whether a recorded swap error is from this boot.
+
+        After a reboot the same disk, checked again by identity and signature, is enabled again.
+        An older Agent recorded the error without its boot: it stays until the disk is disabled.
+        """
+        error = record.get('ioError')
+        if isinstance(error, dict):
+            return error.get('bootId') == self._boot_id()
+        return bool(error)
+
     def _boot_id(self):
         return self.files.read('/proc/sys/kernel/random/boot_id').strip()
 
     def keep_io_error(self):
         """Record an observed swap error: neither the kernel log nor a lost disk shows it after a reboot."""
         record = self._record()
-        if record and not record.get('ioError') and record.get('stage') == 'ACTIVE' \
+        if record and not self._io_error_this_boot(record) and record.get('stage') == 'ACTIVE' \
                 and 'SWAP_DISK_IO_ERROR' in self._observe(record, self._swaps())['reasons']:
-            record['ioError'] = True
+            record['ioError'] = {'bootId': self._boot_id()}
             self._save(record)
 
     def _zram_backing_devices(self):
@@ -532,9 +543,16 @@ class SwapDisks(object):
             if self._signature(path) != uuid:
                 raise Rejected('SWAP_DISK_SIGNATURE_MISMATCH')
             self._must(['swapon', '--discard', path])
+        changed = False
+        if record.get('ioError'):
+            # The error was before a reboot and the disk checked out again: it is no longer a fault.
+            del record['ioError']
+            changed = True
         if record.get('device') != device:
             # The same disk, verified by identity and signature, came back under another name.
             record['device'] = device
+            changed = True
+        if changed:
             self._save(record)
         # Older Agent versions prepared disks without taking ownership of host tuning.
         if 'originalTuning' in record:
