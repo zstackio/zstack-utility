@@ -6700,7 +6700,8 @@ class Vm(object):
         if action != 'Update' and action != 'Detach':
             e(interface, 'alias', None, {'name': 'net%s' % nic.nicInternalName.split('.')[1]})
 
-        if iftype != 'hostdev' and iftype != "direct" and nic.type not in ovs.OvsDpdkSupportVnic:
+        if (iftype != 'hostdev' and iftype != "direct" and nic.type not in ovs.OvsDpdkSupportVnic
+                and nic.mtu is not None):
             e(interface, 'mtu', None, attrib={'size': '%d' % nic.mtu})
 
         # logger.warn("nic.state : [%s]" % nic.state)
