@@ -2505,10 +2505,10 @@ class MySqlCommandLineQuery(object):
 class EnableCgroupV2Cmd(Command):
     boot_script = r'''
 set -eu
-if [ "$(uname -m)" != x86_64 ] || [ "$(awk '{print $3}' /etc/zstack-release)" != h84r ]; then
-    echo 'Only H84 (h84r) x86_64 hosts are supported' >&2
-    exit 1
-fi
+case "$(uname -m) $(awk '{print $3}' /etc/zstack-release)" in
+    "x86_64 h84r"|"x86_64 alinux4") ;;
+    *) echo 'Only H84 (h84r) and Alibaba Cloud Linux 4 (alinux4) x86_64 hosts are supported' >&2; exit 1 ;;
+esac
 grep -qw cgroup2 /proc/filesystems || { echo 'The running kernel does not support cgroup v2' >&2; exit 1; }
 if command -v docker >/dev/null 2>&1; then
     docker_version=$(docker --version)
@@ -2525,7 +2525,7 @@ grubby --info=ALL
     def __init__(self):
         super(EnableCgroupV2Cmd, self).__init__()
         self.name = 'enable_cgroup_v2'
-        self.description = 'Configure cgroup v2 boot arguments for H84 x86_64 KVM hosts in a cluster without rebooting'
+        self.description = 'Configure cgroup v2 boot arguments for H84 and Alibaba Cloud Linux 4 x86_64 KVM hosts in a cluster without rebooting'
         ctl.register_command(self)
 
     def install_argparse_arguments(self, parser):
