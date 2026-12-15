@@ -916,10 +916,10 @@ def test_a_running_preparation_is_reported_as_preparing_and_a_running_disable_is
 
 
 def test_a_disk_below_the_minimum_capacity_is_not_a_candidate_but_a_configured_one_is_restored():
-    host = Host([candidate(capacity=(16 << 30) - 1)])
+    host = Host([candidate(capacity=(100 << 30) - 1)])
     item = disks(host).inventory()['candidates'][0]
     assert item['state'] == 'INELIGIBLE' and item['reasons'] == ['CAPACITY_BELOW_MINIMUM']
-    assert disks(Host([candidate(capacity=16 << 30)])).inventory()['canPrepare'] is True
+    assert disks(Host([candidate(capacity=100 << 30)])).inventory()['canPrepare'] is True
     configured = active_host()
     configured.candidates = [candidate(capacity=8 << 30)]
     configured.swaps.clear()
