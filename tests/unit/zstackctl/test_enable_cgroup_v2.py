@@ -199,8 +199,10 @@ else:
     return script, environment, state, log
 
 
-def test_boot_update_is_idempotent_and_does_not_reboot(boot_script):
+@pytest.mark.parametrize('release', ['h84r', 'alinux4'])
+def test_boot_update_is_idempotent_and_does_not_reboot(boot_script, release):
     script, environment, state, log = boot_script
+    environment = dict(environment, HOST_RELEASE=release)
     first = subprocess.run(['/bin/sh', '-c', script], env=environment, capture_output=True, text=True)
     assert first.returncode == 0, first.stderr
     entries = json.loads(state.read_text())
@@ -216,7 +218,7 @@ def test_boot_update_is_idempotent_and_does_not_reboot(boot_script):
 
 @pytest.mark.parametrize('overrides', [
     {'DOCKER_VERSION': '19.03.15'}, {'CGROUP_CHECK_RC': '1'},
-    {'HOST_ARCH': 'aarch64'}, {'HOST_RELEASE': 'rl84'}, {'HOST_RELEASE': ''},
+    {'HOST_ARCH': 'aarch64'}, {'HOST_ARCH': 'aarch64', 'HOST_RELEASE': 'alinux4'}, {'HOST_RELEASE': 'rl84'}, {'HOST_RELEASE': ''},
 ])
 def test_unsupported_hosts_are_rejected_before_writing(boot_script, overrides):
     script, environment, state, log = boot_script

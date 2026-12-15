@@ -62,7 +62,7 @@ zstack-ctl enable_cgroup_v2 --cluster-uuid <clusterUuid> --host-uuids <hostUuid1
 UUID 必须是 32 位十六进制字符。未指定 Host UUID 时，处理该集群内全部 KVM 物理机；指定后只处理选中的物理机，重复 UUID 只执行一次。
 指定的 Host UUID 不存在、不属于该集群或不是 KVM 物理机时，整次请求在远程执行前报错。
 
-目前仅支持 H84 x86_64：在目标物理机上验证 `/etc/zstack-release` 为 `h84r`，且 `uname -m` 为 `x86_64`。
+目前支持 H84 和 Alibaba Cloud Linux 4 的 x86_64 物理机：在目标物理机上验证 `/etc/zstack-release` 为 `h84r` 或 `alinux4`，且 `uname -m` 为 `x86_64`。
 命令使用数据库中的物理机 SSH 信息和管理节点已有的 SSH 密钥连接，检查内核 cgroup v2 支持；
 安装了 Docker 的物理机还要求 Docker 20.10 或更新版本。命令不会安装或升级这些组件。
 
