@@ -7,9 +7,11 @@ preparation fields. It returns a strict request body for the service CLI.
 
 import hashlib
 import errno
+import os
 import re
 
-from kvmagent.plugins.memory_writeback_backends import _fresh_observation, _parse_observed_at
+from kvmagent.plugins.memory_writeback_backends import (
+    _LocalFilesystem, _command, _fresh_observation, _parse_observed_at, _run_command)
 
 
 def _pick(mapping, *keys):
@@ -65,13 +67,44 @@ def _canonical_candidate(inventory, candidate_id):
     return candidate, identity
 
 
-def build_backend_maintenance_request(inventory, backend_preparation):
+def _stack_sha256(fs, runner, major_minor, seen=()):
+    """Digest a block device and every device under it as the service's backendStackDigest does.
+
+    A partition is followed to its disk, any other device to its slaves in name
+    order. A device-mapper table is only hashed, never returned: a crypt table
+    may hold keys.
+    """
+    if major_minor in seen:
+        raise ValueError('BACKEND_DEPENDENCY_CYCLE')
+    seen = seen + (major_minor,)
+    try:
+        base = fs.realpath('/sys/dev/block/' + major_minor)
+        digest = hashlib.sha256(('%s:%s:%d\n' % (major_minor, base, fs.stat(base).st_ino)).encode('utf-8'))
+        if fs.exists(os.path.join(base, 'dm')):
+            table = _command(runner, ['dmsetup', 'table', '/dev/' + os.path.basename(base)], timeout=2)
+            if table['returncode'] != 0:
+                raise ValueError('BACKEND_STACK_IDENTITY_UNAVAILABLE')
+            digest.update(table['stdout'].encode('utf-8'))
+        if fs.exists(os.path.join(base, 'partition')):
+            lowers = [fs.read(os.path.join(os.path.dirname(base), 'dev'))]
+        else:
+            slaves = os.path.join(base, 'slaves')
+            lowers = [fs.read(os.path.join(slaves, name, 'dev')) for name in sorted(fs.listdir(slaves))]
+    except (IOError, OSError):
+        raise ValueError('BACKEND_STACK_IDENTITY_UNAVAILABLE')
+    for lower in lowers:
+        digest.update(_stack_sha256(fs, runner, lower.strip(), seen).encode('utf-8'))
+    return digest.hexdigest()
+
+
+def build_backend_maintenance_request(inventory, backend_preparation, filesystem=None, runner=None):
     """Build the internal CLI request from a fresh probe and API fields.
 
     `backend_preparation` must contain requestId/taskUuid, candidateId,
     expectedHostBootId, expectedPoolGeneration, backendCapacityBytes, and
     resetConfirmed. Raw device path and service plan come only from the
-    selected, freshly probed candidate.
+    selected, freshly probed candidate. ``filesystem`` and ``runner`` are the
+    probe's injection points, used here to read the device stack.
     """
     if not isinstance(backend_preparation, dict):
         raise ValueError('BACKEND_PREPARATION_REQUIRED')
@@ -99,10 +132,8 @@ def build_backend_maintenance_request(inventory, backend_preparation):
     sys_path = str(_stable(stable, 'sysfs_path'))
     if not sys_path.startswith('/sys/devices/') and not sys_path.startswith('/sys/block/'):
         raise ValueError('BACKEND_MAINTENANCE_SYSFS_PATH_INVALID')
-    # Match service backendStackDigest's leaf-device digest exactly.
     sys_inode = _stable(stable, 'sysfs_inode')
-    stack_input = '%s:%s:%s\n' % (major_minor, sys_path, sys_inode)
-    stack_sha256 = hashlib.sha256(stack_input.encode('utf-8')).hexdigest()
+    stack_sha256 = _stack_sha256(filesystem or _LocalFilesystem(), runner or _run_command, major_minor)
     device = str(stable['device'])
     fingerprint = {
         'boot_id': str(_stable(stable, 'boot_id')),
