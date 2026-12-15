@@ -1998,6 +1998,78 @@ class TestDualStackEipSameNic(unittest.TestCase):
             self.assertFalse(eip_cmd.is_eip_present(eip6, {ns_name}, v4_only_nat, None, v6_ns_rules))
             self.assertTrue(eip_cmd.is_eip_present(eip6, {ns_name}, dual_nat, None, v6_ns_rules))
 
+    def test_ipv6_gateway_setup_failure_does_not_hook_prerouting_jump(self):
+        eip6 = _make_eip(ipVersion=6)
+        eip6.nicName = "vnic5.0"
+        eip6.eipUuid = "bbbb222222222"
+        v6_ns_rules = TestZSTAC91420SyncEip._healthy_ns_rules_output(eip6)
+
+        # Case 1: GATEWAY_MAC lookup fails before chain/jump creation
+        eb_sim_mac = _StatefulEbtablesSimulator()
+        orig_make_proc = self._make_stateful_process
+
+        def make_mac_fail_proc(sim, cmds):
+            base = orig_make_proc(sim, cmds)
+
+            def wrapped(*args, **kwargs):
+                proc = base(*args, **kwargs)
+                orig_comm = proc.communicate
+
+                def comm(*c_args, **c_kwargs):
+                    cmd_str = c_args[0] if c_args else (args[0] if args else kwargs.get("cmd_path"))
+                    if not isinstance(cmd_str, str):
+                        cmd_str = cmd_str.decode("utf-8")
+                    if "ip link show" in cmd_str and "awk" in cmd_str:
+                        proc.returncode = 0
+                        return ("", "")
+                    return orig_comm(*c_args, **c_kwargs)
+
+                proc.communicate = comm
+                return proc
+
+            return wrapped
+
+        with mock.patch.object(self, "_make_stateful_process", side_effect=make_mac_fail_proc):
+            def run_mac_fail(eip_cmd):
+                with self.assertRaises(Exception):
+                    self._apply(eip_cmd, eip6)
+                self.assertNotIn("eip-vnic5.0-gw6", eb_sim_mac.chains)
+                self.assertNotIn("-p IPv6 -i vnic5.0 -j eip-vnic5.0-gw6", eb_sim_mac.chains["PREROUTING"])
+                _, nat_out, _ = eb_sim_mac.run_ebtables(["ebtables", "-t", "nat", "-L"])
+                ns_name = eip_cmd.generate_namespace_name(eip6.publicBridgeName, eip6.vip)
+                with mock.patch("kvmagent.plugins.deip.iproute") as mock_iproute, \
+                        mock.patch("kvmagent.plugins.deip.linux") as mock_linux:
+                    mock_linux.is_network_device_up.return_value = True
+                    mock_iproute.IpNetnsShell.return_value.get_mac.return_value = "aa:bb:cc:dd:ee:ff"
+                    self.assertFalse(eip_cmd.is_eip_present(eip6, {ns_name}, nat_out, None, v6_ns_rules))
+
+            self._run_with_sim(eb_sim_mac, run_mac_fail)
+
+        # Case 2: mid-way rule insertion fails before PREROUTING jump is installed
+        eb_sim_rule = _StatefulEbtablesSimulator()
+        orig_run = eb_sim_rule.run_ebtables
+
+        def fail_on_dnat(argv):
+            if "-A" in argv and "eip-vnic5.0-gw6" in argv and "dnat" in argv:
+                return 1, "", "simulated ebtables dnat failure"
+            return orig_run(argv)
+
+        eb_sim_rule.run_ebtables = fail_on_dnat
+
+        def run_rule_fail(eip_cmd):
+            with self.assertRaises(Exception):
+                self._apply(eip_cmd, eip6)
+            self.assertNotIn("-p IPv6 -i vnic5.0 -j eip-vnic5.0-gw6", eb_sim_rule.chains["PREROUTING"])
+            _, nat_out, _ = orig_run(["ebtables", "-t", "nat", "-L"])
+            ns_name = eip_cmd.generate_namespace_name(eip6.publicBridgeName, eip6.vip)
+            with mock.patch("kvmagent.plugins.deip.iproute") as mock_iproute, \
+                    mock.patch("kvmagent.plugins.deip.linux") as mock_linux:
+                mock_linux.is_network_device_up.return_value = True
+                mock_iproute.IpNetnsShell.return_value.get_mac.return_value = "aa:bb:cc:dd:ee:ff"
+                self.assertFalse(eip_cmd.is_eip_present(eip6, {ns_name}, nat_out, None, v6_ns_rules))
+
+        self._run_with_sim(eb_sim_rule, run_rule_fail)
+
 
 if __name__ == "__main__":
     unittest.main()

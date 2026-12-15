@@ -800,16 +800,15 @@ class Eip(object):
         def set_gateway_arp_if_needed_v6():
             CHAIN_NAME = "eip-{{NIC_NAME}}-gw6"
 
-            if bash_r(EBTABLES_CMD + ' -t nat -L {{CHAIN_NAME}} > /dev/null 2>&1') != 0:
-                bash_errorout(EBTABLES_CMD + ' -t nat -N {{CHAIN_NAME}}')
-            bash_errorout(EBTABLES_CMD + ' -t nat -P {{CHAIN_NAME}} RETURN')
-
-            ensure_ebtable_rule_at_head('nat', 'PREROUTING', '-p IPv6 -i {{NIC_NAME}} -j {{CHAIN_NAME}}')
             GATEWAY_MAC = bash_o("eval {{NS}} ip link show {{PRI_IDEV}} | awk '/link\/ether/{print $2}'").strip()
             if not GATEWAY_MAC:
                 raise Exception('cannot find the device[%s] in the namespace[%s]' % (PRI_IDEV, NS_NAME))
 
             GATEWAY_MAC = ip.removeZeroFromMacAddress(GATEWAY_MAC)
+            if bash_r(EBTABLES_CMD + ' -t nat -L {{CHAIN_NAME}} > /dev/null 2>&1') != 0:
+                bash_errorout(EBTABLES_CMD + ' -t nat -N {{CHAIN_NAME}}')
+            bash_errorout(EBTABLES_CMD + ' -t nat -P {{CHAIN_NAME}} RETURN')
+
             # this is hack method to direct ipv6 external traffic to this eip namespace
             create_ebtable_rule_if_needed('nat', CHAIN_NAME,
                                           "-p IPv6 --ip6-destination {{NIC_GATEWAY}}/{{NIC_PREFIXLEN}} -j ACCEPT")
@@ -819,6 +818,7 @@ class Eip(object):
                                           "-p IPv6 --ip6-destination ff00::/8 -j ACCEPT")
             create_ebtable_rule_if_needed('nat', CHAIN_NAME,
                                           "-p IPv6 -j dnat --to-destination {{GATEWAY_MAC}}")
+            ensure_ebtable_rule_at_head('nat', 'PREROUTING', '-p IPv6 -i {{NIC_NAME}} -j {{CHAIN_NAME}}')
             self._cleanup_legacy_ipv6_in_shared_gw_chain(NIC_NAME)
             # cleanup legacy chain name (without eip- prefix)
             delete_ebtables_chain_if_exists('nat', '{{NIC_NAME}}-gw')
