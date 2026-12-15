@@ -60,6 +60,7 @@ if remote_pass is not None and remote_user != 'root':
 
 # include zstacklib.py
 host_info = get_remote_host_info_obj(host_post_info)
+
 host_info = upgrade_to_helix(host_info, host_post_info)
 releasever = get_host_releasever(host_info)
 host_post_info.releasever = releasever
@@ -181,6 +182,8 @@ copy_arg.dest = "/var/lib/zstack/zbsp/package/zbsps-iptables"
 copy_arg.args = "force=yes"
 copy(copy_arg, host_post_info)
 
+
+deploy_agent_mtls(host_post_info, argument_dict)
 
 # name: restart zbspagent
 command = "service zstack-zbs-primarystorage stop && service zstack-zbs-primarystorage start && chkconfig zstack-zbs-primarystorage on"

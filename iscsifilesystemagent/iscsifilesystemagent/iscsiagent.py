@@ -38,7 +38,7 @@ def replyerror(func):
     return wrap
 
 class IscsiAgent(object):
-    http_server = http.HttpServer(port=7760)
+    http_server = http.HttpServer(port=7760, mtls=True)
     http_server.logfile_path = log.get_logfile_path()
 
     def __init__(self):

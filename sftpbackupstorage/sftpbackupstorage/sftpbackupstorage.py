@@ -221,7 +221,7 @@ class SftpBackupStorageAgent(object):
     SSHKEY_PATH = "~/.ssh/id_rsa.sftp"
     SFTP_METADATA_FILE = "bs_sftp_info.json"
 
-    http_server = http.HttpServer(PORT)
+    http_server = http.HttpServer(PORT, mtls=True)
     http_server.logfile_path = log.get_logfile_path()
 
     def get_capacity(self):

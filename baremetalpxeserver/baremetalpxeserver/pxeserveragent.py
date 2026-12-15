@@ -93,7 +93,7 @@ class PxeServerAgent(object):
     DOWNLOAD_FROM_CEPHB_PATH = "/baremetal/pxeserver/cephb/download"
     DELETE_BM_IMAGE_CACHE_PATH = "/baremetal/pxeserver/deletecache"
     MOUNT_BM_IMAGE_CACHE_PATH = "/baremetal/pxeserver/mountcache"
-    http_server = http.HttpServer(port=AGENT_PORT)
+    http_server = http.HttpServer(port=AGENT_PORT, mtls=True)
     http_server.logfile_path = log.get_logfile_path()
 
     BAREMETAL_LIB_PATH = "/var/lib/zstack/baremetal/"

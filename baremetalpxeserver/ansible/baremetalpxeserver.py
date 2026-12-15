@@ -59,6 +59,7 @@ if remote_pass is not None and remote_user != 'root':
     host_post_info.become = True
 # include zstacklib.py
 host_info = get_remote_host_info_obj(host_post_info)
+
 host_info = upgrade_to_helix(host_info, host_post_info)
 releasever = get_host_releasever(host_info)
 host_post_info.releasever = releasever
@@ -267,6 +268,8 @@ copy_arg.dest = "%s/pushgateway" % baremetalpxeserver_pushgateway_root
 copy(copy_arg, host_post_info)
 
 run_remote_command(("systemctl restart pxeServerPushGateway"), host_post_info)
+
+deploy_agent_mtls(host_post_info, argument_dict)
 
 # name: restart baremetalpxeserveragent
 if host_info.distro in RPM_BASED_OS:

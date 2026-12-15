@@ -11,6 +11,8 @@ System dependencies (shell, linux, libvirt) are mocked.
 import io
 import json
 import os
+import runpy
+import sys
 import uuid
 import pytest
 from unittest.mock import patch, MagicMock, mock_open
@@ -203,6 +205,35 @@ class TestHostPluginCapacity:
 @pytest.mark.kvmagent
 class TestHostPluginConnect:
     """Test host_plugin.connect handler."""
+
+    def test_usb_event_uses_host_transport(self, tmp_path, monkeypatch):
+        plugin = _make_plugin()
+        url = 'https://mn:9443/zstack/asyncrest/sendcommand'
+        plugin.config[kva.SEND_COMMAND_URL] = url
+        plugin.config[kva.HOST_UUID] = plugin.host_uuid
+
+        def open_local(path, mode):
+            return (tmp_path / os.path.basename(path)).open(mode)
+
+        with (
+            patch.object(host_plugin, 'open', open_local, create=True),
+            patch.object(host_plugin, 'os'),
+            patch.object(host_plugin, 'bash_roe', return_value=(0, '', '')),
+        ):
+            plugin.handle_usb_device_events()
+
+        script = tmp_path / '_report_device_event.py'
+        assert script.read_text().startswith(f'#!{sys.executable}\n')
+        transport = MagicMock()
+        monkeypatch.setitem(sys.modules, 'zstacklib.utils.agent_transport',
+                            transport)
+        monkeypatch.delenv('DEVPATH', raising=False)
+        runpy.run_path(str(script), run_name='__main__')
+        transport.send_report.assert_called_once()
+        target, body, command = transport.send_report.call_args.args
+        assert target == url
+        assert json.loads(body) == {'hostUuid': plugin.host_uuid}
+        assert command == '/host/reportdeviceevent'
 
     @pytest.mark.xfail(reason='connect handler has too many side effects requiring extensive mocking')
 

@@ -560,7 +560,7 @@ class CephAgent(object):
     LENGTH_OF_UUID = 32
     CEPH_CONF_PATH = "/etc/ceph/ceph.conf"
 
-    http_server = http.HttpServer(port=7761)
+    http_server = http.HttpServer(port=7761, mtls=True)
     http_server.logfile_path = log.get_logfile_path()
     upload_tasks = UploadTasks()
 
@@ -568,8 +568,12 @@ class CephAgent(object):
         self.http_server.register_async_uri(self.INIT_PATH, self.init)
         self.http_server.register_async_uri(self.CONNECT_PATH, self.connect)
         self.http_server.register_async_uri(self.DOWNLOAD_IMAGE_PATH, self.download)
-        self.http_server.register_raw_uri(self.UPLOAD_IMAGE_PATH, self.upload)
-        self.http_server.register_raw_stream_uri(self.EXPORT_IMAGE_PATH, self.export)
+        self.http_server.register_raw_uri(
+            self.UPLOAD_IMAGE_PATH, self.upload, allow_http=True
+        )
+        self.http_server.register_raw_stream_uri(
+            self.EXPORT_IMAGE_PATH, self.export, allow_http=True
+        )
         self.http_server.register_async_uri(self.ADD_EXPORT_TOKEN_PATH, self.add_export_token)
         self.http_server.register_async_uri(self.REMOVE_EXPORT_TOKEN_PATH, self.remove_export_token)
         self.http_server.register_async_uri(self.UPLOAD_PROGRESS_PATH, self.get_upload_progress)

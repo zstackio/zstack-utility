@@ -90,6 +90,7 @@ if remote_pass is not None and remote_user != 'root':
     host_post_info.become = True
 
 host_info = get_remote_host_info_obj(host_post_info)
+
 host_info = upgrade_to_helix(host_info, host_post_info)
 releasever = get_host_releasever(host_info)
 host_post_info.releasever = releasever
@@ -1153,6 +1154,8 @@ def start_kvmagent():
         # or restart libvirtd when restart_libvirtd is true (from control plane settings)
         # take effects
         service_status("libvirtd", "state=restarted enabled=yes", host_post_info)
+
+    deploy_agent_mtls(host_post_info, argument_dict)
 
     # name: restart kvmagent, do not use ansible systemctl due to kvmagent can start by itself, so systemctl will not know
     # the kvm agent status when we want to restart it to use the latest kvm agent code

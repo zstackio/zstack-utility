@@ -54,6 +54,7 @@ if remote_pass is not None and remote_user != 'root':
 
 # include zstacklib.py
 host_info = get_remote_host_info_obj(host_post_info)
+
 host_info = upgrade_to_helix(host_info, host_post_info)
 releasever = get_host_releasever(host_info)
 host_post_info.releasever = releasever
@@ -163,6 +164,8 @@ if iscsiagent_copy != "changed:False":
     agent_install_arg.pkg_name = pkg_iscsiagent
     agent_install(agent_install_arg, host_post_info)
 
+
+deploy_agent_mtls(host_post_info, argument_dict)
 
 # name: restart iscsiagent
 service_status("zstack-iscsi", "state=restarted enabled=yes", host_post_info)

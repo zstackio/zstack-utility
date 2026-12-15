@@ -1239,8 +1239,8 @@ set_tomcat_config() {
     new_timeout=120000
     new_max_thread_num=400
     tomcat_config_path=$ZSTACK_INSTALL_ROOT/apache-tomcat/conf
-    sed -i 's/connectionTimeout=".*"/connectionTimeout="'"$new_timeout"'"/' $tomcat_config_path/server.xml
-    sed -i 's/maxThreads=".*"/maxThreads="'"$new_max_thread_num"'"/' $tomcat_config_path/server.xml
+    sed -i 's/connectionTimeout="[^"]*"/connectionTimeout="'"$new_timeout"'"/' $tomcat_config_path/server.xml
+    sed -i 's/maxThreads="[^"]*"/maxThreads="'"$new_max_thread_num"'"/' $tomcat_config_path/server.xml
 }
 
 help (){
@@ -1490,6 +1490,7 @@ config_system
 
 #If tomcat use the default conf update it
 set_tomcat_config
+zstack-ctl prepare_agent_mtls --configure-connector >>$ZSTACK_INSTALL_LOG 2>&1 || fail "failed to configure Agent mTLS connector"
 
 if [ -f $ZSTACK_VERSION ]; then
     VERSION=`cat $ZSTACK_VERSION`' '

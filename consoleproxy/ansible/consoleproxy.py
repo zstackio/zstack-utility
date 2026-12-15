@@ -44,6 +44,7 @@ host_post_info = HostPostInfo()
 host_post_info.host = host
 host_post_info.host_uuid = host_uuid
 host_post_info.host_inventory = args.i
+host_post_info.private_key = args.private_key
 
 host_post_info.post_url = post_url
 host_post_info.chrony_servers = chrony_servers
@@ -51,6 +52,7 @@ host_post_info.transport = 'local'
 
 # include zstacklib.py
 host_info = get_remote_host_info_obj(host_post_info)
+
 host_info = upgrade_to_helix(host_info, host_post_info)
 releasever = get_host_releasever(host_info)
 host_post_info.releasever = releasever
@@ -213,6 +215,8 @@ agent_install_arg.agent_name = "consoleproxy"
 agent_install_arg.agent_root = consoleproxy_root
 agent_install_arg.pkg_name = pkg_consoleproxy
 agent_install(agent_install_arg, host_post_info)
+
+deploy_agent_mtls(host_post_info, argument_dict)
 
 # name: restart consoleproxy
 if chroot_env == 'false':

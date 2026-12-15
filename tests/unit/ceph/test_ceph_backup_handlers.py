@@ -1022,3 +1022,13 @@ class TestGetOriginFormatFileMode:
             assert module.get_image_format_from_buf(qhdr) == "raw"
         finally:
             os.unlink(path)
+
+
+@pytest.mark.parametrize(
+    'host', ['storage.example:7761', '[2001:db8::1]:7761', '192.0.2.1:17761']
+)
+def test_upload_url_keeps_request_host_and_port(host):
+    agent = _make_agent()
+    req = {module.http.REQUEST_HEADER: {'Host': host}}
+    expected = f'http://{host}{agent.UPLOAD_IMAGE_PATH}'
+    assert agent._get_upload_path(req) == expected

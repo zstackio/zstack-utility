@@ -14,7 +14,9 @@
 
 shutdown_vm() {
     lock_file="/var/lock/shutdown_vms.lock"
-    sendCommandUrl="send_command_url"
+    sendCommandUrl=__MN_CALLBACK_URL__
+    agent_python=__AGENT_PYTHON__
+    hostUuid=__HOST_UUID__
     if [ -e "$lock_file" ]; then
         echo "Another instance is already running. Exiting..."
         exit 1
@@ -40,7 +42,8 @@ shutdown_vm() {
       done
     fi
 
-    curl "$sendCommandUrl" -X POST -H 'Content-Type:application/json' -H 'commandpath:/kvm/reporthoststop'  -d '{"hostUuid": "host_uuid"}' || true
+    "$agent_python" -m zstacklib.utils.agent_transport --url "$sendCommandUrl" \
+      --command-path /kvm/reporthoststop --body "{\"hostUuid\":\"$hostUuid\"}" || true
     echo "notify mn host to shut down"
     rm "$lock_file"
 

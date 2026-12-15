@@ -254,6 +254,9 @@ def load_nvme():
 
 load_nvme()
 
+if client == "false":
+    deploy_agent_mtls(host_post_info, argument_dict)
+
 # name: install zstack-store
 if client == "false":
     command = "bash %s %s %s" % (dest_pkg, fs_rootpath, max_capacity)
