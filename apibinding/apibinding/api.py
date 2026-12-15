@@ -157,7 +157,7 @@ class Api(object):
             rsp = self._get_response(ret_uuid)
             curr += interval
 
-        if curr >= timeout:
+        if rsp.state != 'Done':
             raise ApiError('API call[%s] timeout after %dms' % (apicmd.FULL_NAME, curr))
 
         logger.debug("async call[url: %s, response: %s] after %dms" % (self.api_url, mask_result(apievent, rsp.result), curr))
