@@ -252,19 +252,16 @@ class TestCreateVhostBdevHandler:
     ])
     def test_exclusive_checks_bdev_host_and_full_volume_path(self, host_ip, remote_path, local_mapping, allowed):
         peer = "10.0.0.8"
-        nodes = _status([{"ip": host_ip, "status": "running"}, {"ip": peer, "status": "running"}])
-        local = _bdevs([dict(host=host_ip, volume="pool/v_zbs_", bdev_name="wanted")] if local_mapping else "")
-        remote = _bdevs([dict(host=peer, volume=remote_path, bdev_name="different-name")] if remote_path else [])
+        records = []
+        if local_mapping:
+            records.append(dict(host=host_ip, volume="pool/v_zbs_", bdev_name="wanted"))
+        if remote_path:
+            records.append(dict(host=peer, volume=remote_path, bdev_name="different-name"))
         cmd = dict(hostIp=host_ip, logicalPool="pool", volume="v", bdevName="wanted", shareable=False)
-        with patch.object(zbsutils.shell, "call", side_effect=[nodes, local, remote]) as query, \
-             patch.object(zbsutils.linux, "shellquote", side_effect=_real_quote), \
+        with patch.object(zbsutils.shell, "call", return_value=_bdevs(records)) as query, \
              patch.object(zbsutils, "create_vhost_bdev", return_value=_OK) as create:
             rsp = json.loads(zbsagent.ZbsAgent().create_vhost_bdev(_req(json.dumps(cmd))))
-            assert [shlex.split(call.args[0])[1:] for call in query.call_args_list] == [
-                ["vhost", "status", "--silent"],
-                ["vhost", "list-bdev", "--host", host_ip, "--silent"],
-                ["vhost", "list-bdev", "--host", peer, "--silent"],
-            ]
+            query.assert_called_once_with("%s vhost list-bdev --silent" % zbsutils.ZBSADM_BIN_PATH)
             assert rsp["success"] is allowed
             if allowed:
                 assert rsp["socketPath"] == zbsutils.vhost_socket_path("wanted")
@@ -279,35 +276,39 @@ class TestCreateVhostBdevHandler:
     @pytest.mark.parametrize("output", [
         _FAIL, "not json", "{}", _OK,
         json.dumps(dict(success=True, error=dict(code=1), bdevs=[])),
-        json.dumps(dict(success=True, error=dict(code=0), bdevs=None)),
-        json.dumps(dict(success=True, error=dict(code=0), bdevs=[dict(host="10.0.0.8")])),
-        json.dumps(dict(success=True, error=dict(code=0), bdevs=[dict(volume="pool/v_zbs_")])),
+        _bdevs(None),
+        _bdevs([dict(host="10.0.0.8", bdev_name="wanted")]),
+        _bdevs([dict(volume="pool/v_zbs_", bdev_name="wanted")]),
+        _bdevs([dict(host="10.0.0.8", volume="pool/v_zbs_")]),
         RuntimeError("query failed"),
     ])
     def test_failed_or_incomplete_bdev_query_blocks_creation(self, output):
         cmd = dict(hostIp="10.0.0.9", logicalPool="pool", volume="v", bdevName="wanted", shareable=False)
-        nodes = _status([{"ip": cmd["hostIp"], "status": "running"}, {"ip": "10.0.0.8", "status": "unknown"}])
-        local = _bdevs([dict(host=cmd["hostIp"], volume="pool/v_zbs_", bdev_name="wanted")])
-        with patch.object(zbsutils.shell, "call", side_effect=[nodes, local, output]), \
+        with patch.object(zbsutils.shell, "call", side_effect=[output]), \
              patch.object(zbsutils, "create_vhost_bdev") as create:
             rsp = json.loads(zbsagent.ZbsAgent().create_vhost_bdev(_req(json.dumps(cmd))))
             assert not rsp["success"] and rsp["error"]
             create.assert_not_called()
 
-    @pytest.mark.parametrize("nodes", [_FAIL, _status([]), _status([{"ip": "10.0.0.8"}])])
-    def test_missing_target_or_failed_inventory_blocks_creation(self, nodes):
-        cmd = dict(hostIp="10.0.0.9", logicalPool="pool", volume="v", bdevName="wanted", shareable=False)
-        with patch.object(zbsutils.shell, "call", return_value=nodes) as query, \
-             patch.object(zbsutils, "create_vhost_bdev") as create:
+    def test_missing_target_blocks_creation(self):
+        cmd = dict(logicalPool="pool", volume="v", bdevName="wanted", shareable=False)
+        with patch.object(zbsutils.shell, "call", return_value=_bdevs([])) as query:
             rsp = json.loads(zbsagent.ZbsAgent().create_vhost_bdev(_req(json.dumps(cmd))))
-            assert not rsp["success"] and rsp["error"]
-            query.assert_called_once()
-            create.assert_not_called()
+            assert not rsp["success"] and "target host" in rsp["error"]
+            query.assert_not_called()
+
+    def test_empty_string_means_no_bdev_mappings(self):
+        cmd = dict(hostIp="10.0.0.9", logicalPool="pool", volume="v", bdevName="wanted", shareable=False)
+        with patch.object(zbsutils.shell, "call", return_value=_bdevs("")), \
+             patch.object(zbsutils, "create_vhost_bdev", return_value=_OK) as create:
+            rsp = json.loads(zbsagent.ZbsAgent().create_vhost_bdev(_req(json.dumps(cmd))))
+            assert rsp["success"]
+            create.assert_called_once_with(cmd["hostIp"], "pool", "v", "wanted")
 
     def test_same_name_for_different_local_volume_is_not_reused(self):
         cmd = dict(hostIp="10.0.0.9", logicalPool="pool", volume="v", bdevName="wanted", shareable=False)
         local = _bdevs([dict(host=cmd["hostIp"], volume="other/v_zbs_", bdev_name="wanted")])
-        with patch.object(zbsutils.shell, "call", side_effect=[_RUNNING, local]), \
+        with patch.object(zbsutils.shell, "call", return_value=local), \
              patch.object(zbsutils, "create_vhost_bdev") as create:
             rsp = json.loads(zbsagent.ZbsAgent().create_vhost_bdev(_req(json.dumps(cmd))))
             assert not rsp["success"] and "other/v_zbs_" in rsp["error"]
