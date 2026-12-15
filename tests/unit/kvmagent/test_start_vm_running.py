@@ -46,7 +46,8 @@ class StartVmRunningTest(unittest.TestCase):
         self.pid_error = None
         self.destroy_error = None
         self.cmd = Boundary(vmInstanceUuid='4519defc71ce4d9ba12b7caeb6891a1e', vmName='test_vm_default_name',
-                            memorySnapshotPath=None, addons=None, timeout=60, createPaused=False, nics=[])
+                            memorySnapshotPath=None, addons=None, useHugePage=False,
+                            timeout=60, createPaused=False, nics=[])
         self.old_vm = Boundary(state='Running', get_name=lambda: self.cmd.vmName, destroy=self.destroy)
         self.new_vm = Boundary(start=self.start)
         self.plugin = Boundary(_prepare_ebtables_for_mocbr=lambda cmd: self.events.append(('prepare', cmd)))
