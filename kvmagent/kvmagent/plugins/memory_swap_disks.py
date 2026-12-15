@@ -23,7 +23,7 @@ FSTAB_MARK = '# zstack memory swap disk'
 # What swapoff must leave free after taking the swapped data back.
 SWAPOFF_MARGIN_BYTES = 2 << 30
 # A smaller disk adds no VM memory beyond what the Host keeps in reserve for disk swap.
-MINIMUM_CAPACITY_BYTES = 16 << 30
+MINIMUM_CAPACITY_BYTES = 100 << 30
 NVME_DEVICE = re.compile(r'^/dev/nvme\d+n\d+(p\d+)?\Z')
 SIGNATURE_REASON = 'EXISTING_FILESYSTEM_OR_PARTITION_SIGNATURE'
 # /proc/swaps marks an enabled swap whose device node is gone.
