@@ -784,7 +784,8 @@ def test_a_removed_disk_that_is_no_longer_swap_is_given_up_and_another_can_be_pr
     assert manager.prepare('candidate:' + DEV, overwrite=False)['status'] == 'ACTIVE'
 
 
-def test_a_swap_error_is_a_fault_until_the_disk_is_disabled():
+@pytest.mark.parametrize('unreadable', ['probe error', 'no signature found'])
+def test_a_swap_error_is_a_fault_until_the_disk_is_disabled(unreadable):
     host = active_host()
     manager = disks(host)
     host.kernel_log = [swap_error('100.5', '252:0'), '[101.0] Write-error on swap-device (garbled']
@@ -802,8 +803,12 @@ def test_a_swap_error_is_a_fault_until_the_disk_is_disabled():
         manager.restore()
     assert error.value.reason == 'SWAP_DISK_IO_ERROR' and not ran(host, 'swapon')
     # It can be given up even when its signature cannot be read any more.
-    host.fail['blkid'] = 'Input/output error'
-    assert manager.disable()['status'] == 'NOT_CONFIGURED' and not ran(host, 'wipefs')
+    if unreadable == 'probe error':
+        host.fail['blkid'] = 'Input/output error'
+    else:
+        host.signatures.clear()
+    assert manager.disable()['status'] == 'NOT_CONFIGURED'
+    assert not [c for c in host.commands if c[0] == 'wipefs' and '--no-act' not in c]
 
 
 def test_a_disk_lost_while_enabled_is_enabled_again_after_it_returns_and_the_host_reboots():
