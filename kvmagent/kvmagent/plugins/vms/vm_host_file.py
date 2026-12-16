@@ -1,8 +1,10 @@
 import base64
 import errno
+import hashlib
 import os
 import pipes
 import shutil
+import stat
 import tarfile
 import tempfile
 import time
@@ -27,6 +29,7 @@ class VmHostFileContentFormat(object):
 
 class VmHostFileOperation(object):
     """operation constants, mirrors org.zstack.header.vm.additions.VmHostFileOperation"""
+    CHECK = 'Check'
     WRITE = 'Write'
     PREPARE = 'Prepare'
     UPGRADE_NVRAM = 'UpgradeNvRam'
@@ -79,28 +82,20 @@ def read_vm_host_file_base64(to, path=None):
     if not is_allowed_paths(path):
         to.error = "%s is not in allowed path" % path
         return
-    if not os.path.isfile(path):
-        to.error = "Path %s does not exist" % path
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        to.error = "Path %s is not a regular file" % path
+        return
+    if info.st_size > ALLOWED_FILE_MAX_SIZE_BYTES:
+        to.error = "File %s size %d exceeds limit %d" % (
+            path, info.st_size, ALLOWED_FILE_MAX_SIZE_BYTES
+        )
         return
 
-    try:
-        file_size = os.path.getsize(path)
-        if file_size > ALLOWED_FILE_MAX_SIZE_BYTES:
-            to.error = "File %s size %d exceeds limit %d" % (
-                path, file_size, ALLOWED_FILE_MAX_SIZE_BYTES
-            )
-            return
-    except (OSError, IOError) as e:
-        to.error = "Failed to get file size: %s" % str(e)
-        return
-
-    try:
-        with open(path, 'rb') as f:
-            content = f.read()
-    except (OSError, IOError) as e:
-        to.error = 'failed to read vm host file on %s: %s' % (path, str(e))
-        return
-
+    with open(path, 'rb') as f:
+        content = f.read()
+    if to.vmUuid is not None:
+        to.sha256 = hashlib.sha256(content).hexdigest()
     to.fileFormat = 'Raw'
     to.contentBase64 = base64.b64encode(content)
 
@@ -115,10 +110,10 @@ def read_vm_host_file_targz(to, path=None):
         to.error = "Path %s does not exist" % path
         return
 
-    tmp_dir = tempfile.mkdtemp(prefix="host_file_read_tgz_")
-    tmp_tar_path = os.path.join(tmp_dir, "archive.tar.gz")
-
+    tmp_dir = None
     try:
+        tmp_dir = tempfile.mkdtemp(prefix="host_file_read_tgz_")
+        tmp_tar_path = os.path.join(tmp_dir, "archive.tar.gz")
         base_path = path.rstrip("/")
         base_dir = os.path.dirname(base_path)
         target_name = os.path.basename(base_path)
@@ -160,7 +155,7 @@ def read_vm_host_file_targz(to, path=None):
             "Internal error during read_vm_host_file_targz: %s" % str(ex)
         )
     finally:
-        if os.path.exists(tmp_dir):
+        if tmp_dir and os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir)
 
 
