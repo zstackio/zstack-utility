@@ -121,6 +121,11 @@ class NvRamHostFile(object):
         result.vmUuid = to.vmUuid
         result.type = to.type
 
+        check = to.operation == vm_host_file.VmHostFileOperation.CHECK
+        if check and (not to.vmUuid or to.path):
+            result.error = 'plain NVRAM check requires only a VM UUID'
+            return result
+
         try:
             path = self._resolve_path(to)
             file_size = os.path.getsize(path)
@@ -130,22 +135,31 @@ class NvRamHostFile(object):
                     raise ValueError(
                         'NVRAM file exceeds host file size limit: %s' % path
                     )
+                if check:
+                    result.operation = vm_host_file.VmHostFileOperation.CHECK
+                    return result
+            if file_size <= 10 * 1024:
+                vm_host_file.read_vm_host_file_base64(result, path)
+                return result
+            if to.vmUuid is not None:
                 with open(path, 'rb') as fd:
                     result.sha256 = hashlib.sha256(fd.read()).hexdigest()
-            if file_size > 10 * 1024:  # 10KB
-                vm_host_file.read_vm_host_file_targz(result, path)
-            else:
-                vm_host_file.read_vm_host_file_base64(result, path)
         except (ValueError, TypeError) as e:
             result.error = str(e)
         except nvram_secure_boot.InvalidFirmwareVolumeError as e:
             result.error = 'invalid nvram file %s: %s' % (path, e)
             logger.warning(result.error)
         except OSError as e:
+            # Check + error identifies an inaccessible source, including during a read.
+            # Invalid firmware and packaging errors must never permit initialization.
+            if to.vmUuid is not None:
+                result.operation = vm_host_file.VmHostFileOperation.CHECK
             result.error = 'failed to read nvram file: ' + str(e)
             logger.warning(
                 'failed to read nvram file %s: %s' % (to.vmUuid or to.path, e)
             )
+        else:
+            vm_host_file.read_vm_host_file_targz(result, path)
 
         return result
 
