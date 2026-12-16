@@ -450,8 +450,9 @@ class SwapDisks(object):
                     'swappedBytes': swaps[device], 'availableBytes': available, 'requiredBytes': required})
         path = record.get('byIdPath')
         signature = self._signature(path)
-        # A disk with swap errors that is no longer swap is given up even if it cannot be read any more.
-        broken = signature is None and record.get('ioError') and device not in swaps
+        # A disk with swap errors that is no longer swap is given up even if it cannot be read any more:
+        # bad sectors can also make the probe find no signature at all.
+        broken = not signature and record.get('ioError') and device not in swaps
         if not broken and (signature is None or not signature and not unfinished):
             # An unanswered probe keeps the record: the disk may still carry this preparation's signature.
             raise Rejected('SWAP_SIGNATURE_UNREADABLE')
