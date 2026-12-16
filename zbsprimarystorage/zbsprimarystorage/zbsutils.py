@@ -134,28 +134,22 @@ def _query_vhost(command):
 
 
 def check_exclusive_vhost_bdev(target_host, logical_pool, volume, bdev_name):
-    """Return True if the requested mapping already exists on the target alone."""
-    nodes = _query_vhost("%s vhost status --silent" % ZBSADM_BIN_PATH).vhosts
-    hosts = [node.ip for node in nodes]
-    if not all(hosts) or target_host not in hosts:
-        raise ValueError("cannot determine Vhost nodes for target host[%s]" % target_host)
+    if not target_host:
+        raise ValueError("Vhost target host is required")
+    result = _query_vhost("%s vhost list-bdev --silent" % ZBSADM_BIN_PATH)
     volume_path = "%s/%s%s" % (logical_pool, volume, VHOST_VOLUME_SUFFIX)
     local_mapping = False
     other_hosts = set()
-    for host in hosts:
-        # The global list-bdev command silently omits unreachable nodes.
-        result = _query_vhost("%s vhost list-bdev --host %s --silent" % (
-            ZBSADM_BIN_PATH, linux.shellquote(host)))
-        for bdev in result.bdevs:
-            if bdev.host != host or not bdev.volume or not bdev.bdev_name:
-                raise ValueError("invalid vhost list-bdev record on host[%s]" % host)
-            if bdev.volume == volume_path and host != target_host:
-                other_hosts.add(host)
-            if host == target_host and bdev.bdev_name == bdev_name:
-                if bdev.volume != volume_path:
-                    raise Exception("Vhost bdev[%s] on host[%s] maps to volume[%s], expected[%s]" %
-                                    (bdev_name, host, bdev.volume, volume_path))
-                local_mapping = True
+    for bdev in result.bdevs:
+        if not bdev.host or not bdev.volume or not bdev.bdev_name:
+            raise ValueError("invalid vhost list-bdev record")
+        if bdev.volume == volume_path and bdev.host != target_host:
+            other_hosts.add(bdev.host)
+        if bdev.host == target_host and bdev.bdev_name == bdev_name:
+            if bdev.volume != volume_path:
+                raise Exception("Vhost bdev[%s] on host[%s] maps to volume[%s], expected[%s]" %
+                                (bdev_name, target_host, bdev.volume, volume_path))
+            local_mapping = True
     if other_hosts:
         raise Exception("volume[%s/%s] has a Vhost bdev on host(s)[%s], target host[%s]" %
                         (logical_pool, volume, ", ".join(sorted(other_hosts)), target_host))
