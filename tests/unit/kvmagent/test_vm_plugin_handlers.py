@@ -3902,6 +3902,21 @@ class TestVmStartCmdXmlBuild:
             vm = vm_plugin.Vm.from_StartVmCmd(cmd)
         return vm.domain_xml.decode() if isinstance(vm.domain_xml, bytes) else vm.domain_xml
 
+    @pytest.mark.parametrize('appliance', [False, True])
+    @pytest.mark.parametrize('bond', [False, True])
+    def test_start_prepares_vf_mac_only_for_appliance(self, appliance, bond):
+        cmd = self._build_start_cmd()
+        cmd.isApplianceVm = appliance
+        vf = cmd.nics[1]
+        if not bond:
+            vf.extraPciDeviceAddresses = []
+        with patch.object(vm_plugin.Vm, '_set_vf_mac') as write:
+            xml = self._build_start_vm_xml(cmd)
+        addresses = [vf.pciDeviceAddress] + vf.extraPciDeviceAddresses
+        assert [c[0] for c in write.call_args_list] == ([(addr, vf.mac) for addr in addresses] if appliance else [])
+        devices = vm_plugin.etree.fromstring(xml.encode()).findall("./devices/interface[@type='hostdev']")
+        assert [dev.find('mac').get('address') for dev in devices] == [vf.mac] * len(addresses)
+
     @pytest.mark.parametrize('has_mtu_field, mtu', [
         pytest.param(False, None, id='missing'),
         pytest.param(True, None, id='null'),

@@ -14,6 +14,7 @@ def bond(monkeypatch):
     vm.uuid = "test-vm"
     vm.state = plugin.Vm.VM_STATE_RUNNING
     vm.domain = MagicMock()
+    vm.domain_xmlobject = MagicMock()
     attached = set()
     commands = []
     vm._vf_device_xml = lambda address: address if address in attached else None
