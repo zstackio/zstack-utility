@@ -2696,48 +2696,37 @@ uz_upgrade_zstack_ui_db(){
     echo_subtitle "Upgrade ${PRODUCT_NAME} UI Database"
     trap 'traplogger $LINENO "$BASH_COMMAND" $?'  DEBUG
 
-    #Do not upgrade zstack_ui db when using -k
-    if [ -z $NEED_KEEP_DB ]; then
+    # Skip the UI database upgrade with -k.
+    if [ -z "$NEED_KEEP_DB" ]; then
         upgrade_mysql_configuration
 
-        # upgrade zstack_ui database --dry-run
-        if [ ! -z $DEBUG ]; then
-            if [ x"$FORCE" = x'n' ];then
-                zstack-ctl upgrade_ui_db --dry-run
-            else
-                zstack-ctl upgrade_ui_db --dry-run --force
-            fi
+        local options=()
+        [ "$FORCE" = n ] || options+=(--force)
+
+        if [ -n "$DEBUG" ]; then
+            zstack-ctl upgrade_ui_db --dry-run "${options[@]}"
         else
-            if [ x"$FORCE" = x'n' ];then
-                zstack-ctl upgrade_ui_db --dry-run >>$ZSTACK_INSTALL_LOG 2>&1
-            else
-                zstack-ctl upgrade_ui_db --dry-run --force >>$ZSTACK_INSTALL_LOG 2>&1
-            fi
+            zstack-ctl upgrade_ui_db --dry-run "${options[@]}" >>"$ZSTACK_INSTALL_LOG" 2>&1
         fi
         if [ $? -ne 0 ];then
-            if [ x"$FORCE" = x'n' ]; then
+            if [ "$FORCE" = n ]; then
                 fail "${PRODUCT_NAME} UI Database upgrading dry-run failed. You probably should check SQL file conflict, or use -F option to force upgrade."
             else
                 fail "${PRODUCT_NAME} UI Database upgrading dry-run failed. You probably should check SQL file conflict."
             fi
         fi
-    fi
 
-    if [ -z $NEED_KEEP_DB ];then
-        # upgrade zstack_ui database
-        if [ ! -z $DEBUG ]; then
-            if [ x"$FORCE" = x'n' ];then
-                zstack-ctl upgrade_ui_db
-            else
-                zstack-ctl upgrade_ui_db --force
+        (
+            if command -v greatdb >/dev/null 2>&1; then
+                set +x
+                export ZSTACK_UI_DB_ROOT_PASSWORD="$MYSQL_NEW_ROOT_PASSWORD"
             fi
-        else
-            if [ x"$FORCE" = x'n' ];then
-                zstack-ctl upgrade_ui_db >>$ZSTACK_INSTALL_LOG 2>&1
+            if [ -n "$DEBUG" ]; then
+                zstack-ctl upgrade_ui_db "${options[@]}"
             else
-                zstack-ctl upgrade_ui_db --force >>$ZSTACK_INSTALL_LOG 2>&1
+                zstack-ctl upgrade_ui_db "${options[@]}" >>"$ZSTACK_INSTALL_LOG" 2>&1
             fi
-        fi
+        )
     fi
     if [ $? -ne 0 ];then
         fail "failed to upgrade ${PRODUCT_NAME,,}_ui database"

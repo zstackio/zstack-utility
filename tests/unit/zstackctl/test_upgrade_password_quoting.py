@@ -5,6 +5,9 @@ import os
 import sys
 import types
 
+import pytest
+
+
 def _install_module_stub(name):
     if name in sys.modules:
         return sys.modules[name], False
@@ -235,6 +238,74 @@ def test_upgrade_ui_db_preserves_complex_password_for_every_client(monkeypatch, 
     assert all('-p%s' % password in args for args in mysql_args)
     assert all('-password=%s' % password in args for args in flyway_args)
     assert password in _recorded_args(arg_log, 'ui-migrate.sh')[0]
+
+
+@pytest.mark.parametrize('scenario,host,expected', [
+    ('local', '192.0.2.1', ['query', 'grant']),
+    ('ha', '127.0.0.1', ['query', 'grant']),
+    ('ipv6', 'fd00::1', ['query', 'grant']),
+    ('remote', '192.0.2.2', []),
+    ('dry_run', 'localhost', []),
+    ('granted', 'localhost', ['query']),
+    ('query_error', 'localhost', ['query']),
+    ('grant_error', 'localhost', ['query', 'grant']),
+])
+def test_ui_upgrade_grants_before_migration(monkeypatch, tmp_path, scenario, host, expected):
+    log = _setup_upgrade_environment(monkeypatch, tmp_path, PASSWORD)
+    monkeypatch.setattr(ctl.ctl, 'get_live_mysql_portal', lambda ui: (host, '3307', 'zstack_ui', PASSWORD))
+    monkeypatch.setattr(ctl, 'local_ip_exists', lambda ip: ip in ('192.0.2.1', '127.0.0.1', 'fd00::1'))
+    monkeypatch.setenv('ZSTACK_UI_DB_ROOT_PASSWORD', 'fixture $with spaces&quotes"\n')
+    greatdb = tmp_path / 'bin/greatdb'
+    greatdb.write_text("""#!/bin/bash
+[[ "$MYSQL_PWD" == $'fixture $with spaces&quotes"\\n' && "$*" == *"-h 127.0.0.1 -P 3307"* ]] || exit 2
+if [[ "$*" == *mysql.user* ]]; then
+    echo query >> "$ZSTAC_ARG_LOG"
+    [[ "$*" == *mysql.global_grants* && "$*" == *"'zstack_ui'"* ]] || exit 2
+    [[ "$scenario" != query_error ]] || exit 1
+    [[ "$scenario" == granted ]] || echo "GRANT SYSTEM_USER ON *.* TO 'zstack_ui'@'%';"
+else
+    read -r sql && [[ "$sql" == "GRANT SYSTEM_USER ON *.* TO 'zstack_ui'@'%';" ]] || exit 2
+    echo grant >> "$ZSTAC_ARG_LOG"
+    [[ "$scenario" != grant_error ]]
+fi
+""")
+    greatdb.chmod(0o755)
+    monkeypatch.setenv('scenario', scenario)
+    cmd = ctl.UpgradeUIDbCmd.__new__(ctl.UpgradeUIDbCmd)
+    args = argparse.Namespace(force=True, no_backup=False, dry_run=scenario == 'dry_run')
+    if scenario.endswith('_error'):
+        with pytest.raises(ctl.CtlError, match='SYSTEM_USER'):
+            cmd.run(args)
+    else:
+        cmd.run(args)
+    assert 'ZSTACK_UI_DB_ROOT_PASSWORD' not in os.environ
+    lines = log.read_text().splitlines()
+    assert [line for line in lines if line in ('query', 'grant')] == expected
+    assert ('ARG:migrate' in lines) == (not args.dry_run and not scenario.endswith('_error'))
+    if 'grant' in lines and 'ARG:migrate' in lines:
+        assert lines.index('ARG:info') < lines.index('grant') < lines.index('ARG:migrate')
+
+
+@pytest.mark.parametrize('greatsql', [True, False])
+def test_recreate_ui_grants(monkeypatch, greatsql):
+    restrict = ctl.MysqlRestrictConnection.__new__(ctl.MysqlRestrictConnection)
+    change_ip = ctl.ChangeIpCmd.__new__(ctl.ChangeIpCmd)
+    for cmd in (restrict, change_ip):
+        monkeypatch.setattr(cmd, 'check_greatsql_existence', lambda: greatsql)
+    monkeypatch.setattr(ctl.ctl, 'get_database_portal', lambda: ([], 'zstack', 'test'))
+    monkeypatch.setattr(ctl.ctl, 'get_ui_database_portal', lambda: ([], 'zstack_ui', 'test'))
+    monkeypatch.setattr(change_ip, 'check_mysql_password', lambda *args: None)
+    calls = []
+    monkeypatch.setattr(ctl, 'shell', calls.append)
+    host = '192.0.2.1'
+    change_ip.restoreMysqlConnection(host, 'fixture')
+    restricted = restrict.grant_restrict_privilege('test', 'test', 'fixture', host, False)
+    restored = restrict.grant_restore_privilege('test', 'test', 'fixture')
+    for sql, account_host in [(restricted, host), (restored, '%'), (calls[0], host)]:
+        if greatsql:
+            assert "GRANT SYSTEM_USER ON *.* TO 'zstack_ui'@'%s';" % account_host in sql
+        else:
+            assert 'SYSTEM_USER' not in sql
 
 
 def test_empty_password_omits_client_password_options(monkeypatch, tmp_path):
