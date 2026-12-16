@@ -2328,19 +2328,18 @@ class HostPlugin(kvmagent.KvmAgent):
 
     @lock.file_lock('/run/usb_rules.lock')
     def handle_usb_device_events(self):
-        bash_str = """#!/usr/bin/env python3.11
+        bash_str = """#!%s
 import os
 import fcntl
 import subprocess
 import sys
 import time
-import urllib.request
 
 EVENT_SCRIPT = "/usr/bin/_report_device_event.py"
 DEFER_ENV = "ZSTACK_USB_EVENT_DEFERRED"
-LOG_FILE = %s
+LOG_FILE = %r
 LOCK_FILE = LOG_FILE[:-4] + ".lock" if LOG_FILE.endswith(".log") else LOG_FILE + ".lock"
-LOG_NAME = %s
+LOG_NAME = %r
 
 
 def log_error(msg):
@@ -2391,22 +2390,25 @@ def defer_to_systemd():
         return False
 
 
-def post_msg(data, post_url):
-    headers = {"content-type": "application/json", "commandpath": "/host/reportdeviceevent"}
-    req = urllib.request.Request(post_url, data.encode(), headers)
-    response = urllib.request.urlopen(req)
-    response.close()
-
 if __name__ == "__main__":
     if defer_to_systemd():
         raise SystemExit(0)
     try:
-        post_msg("{'hostUuid':'%s'}", '%s')
+        from zstacklib.utils.agent_transport import send_report
+        send_report(
+            %r,
+            '{"hostUuid":"%s"}',
+            '/host/reportdeviceevent'
+        )
     except Exception as e:
         path = "udev fallback" if os.environ.get("DEVPATH") else "direct"
         log_error("%%s report failed: %%s" %% (path, e))
         raise
-""" % (repr(log.get_logfile_path()), repr(__name__), self.config.get(kvmagent.HOST_UUID), self.config.get(kvmagent.SEND_COMMAND_URL))
+""" % (
+            sys.executable, log.get_logfile_path(), __name__,
+            self.config.get(kvmagent.SEND_COMMAND_URL),
+            self.config.get(kvmagent.HOST_UUID),
+        )
 
         event_report_script = '/usr/bin/_report_device_event.py'
         with open(event_report_script, 'w') as f:
@@ -2454,9 +2456,19 @@ if __name__ == "__main__":
                 KVMAGENT_SHUTDOWN_PATH, KVMAGENT_SHUTDOWN_INIT_PATH, shell_cmd.stdout, shell_cmd.stderr))
             return
 
+        with open(KVMAGENT_SHUTDOWN_INIT_PATH) as stream:
+            script = stream.read()
+        script = script.replace(
+            '__MN_CALLBACK_URL__', shell_quote(cmd.sendCommandUrl)
+        )
+        script = script.replace('__HOST_UUID__', shell_quote(cmd.hostUuid))
+        script = script.replace(
+            '__AGENT_PYTHON__', shell_quote(sys.executable)
+        )
+        with open(KVMAGENT_SHUTDOWN_INIT_PATH, 'w') as stream:
+            stream.write(script)
         shell_cmd = shell.ShellCmd(
-            "sed -i 's/send_command_url/%s/g; s/host_uuid/%s/g' /etc/init.d/shutdown_vm" % (cmd.sendCommandUrl, cmd.hostUuid) +
-            " && ln -s -f /etc/init.d/shutdown_vm /etc/rc1.d/K01shutdown_vm "
+            "ln -s -f /etc/init.d/shutdown_vm /etc/rc1.d/K01shutdown_vm "
             "&& ln -s -f /etc/init.d/shutdown_vm /etc/rc6.d/K01shutdown_vm "
             "&& ln -s -f /etc/init.d/shutdown_vm /etc/rc0.d/K01shutdown_vm "
             "&& chkconfig shutdown_vm on", None, False)

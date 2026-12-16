@@ -356,7 +356,7 @@ class CephAgent(plugin.TaskManager):
     CEPH_CONF_PATH = "/etc/ceph/ceph.conf"
     BACKUP_SNAPSHOT_PREFIX = "rbd-storage-backup-"
 
-    http_server = http.HttpServer(port=7762)
+    http_server = http.HttpServer(port=7762, mtls=True)
     http_server.logfile_path = log.get_logfile_path()
 
     mapping = {

@@ -227,7 +227,7 @@ class ZbsAgent(plugin.TaskManager):
     CREATE_VHOST_BDEV_PATH = "/zbs/primarystorage/vhost/bdev/create"
     DELETE_VHOST_BDEV_PATH = "/zbs/primarystorage/vhost/bdev/delete"
 
-    http_server = http.HttpServer(port=7763)
+    http_server = http.HttpServer(port=7763, mtls=True)
     http_server.logfile_path = log.get_logfile_path()
 
     SUPPORT_GET_VOLUME_CLIENTS = False

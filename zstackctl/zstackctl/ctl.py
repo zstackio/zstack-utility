@@ -29,6 +29,7 @@ from .utils import linux, lock
 from . import management_network_ipv6
 from .zstacklib import *
 from . import log_collector
+from . import agent_mtls
 import jinja2
 import socket
 import struct
@@ -3717,6 +3718,52 @@ class AESCipher:
         except:
             return False
 
+
+class PrepareAgentMtlsCmd(Command):
+    def __init__(self):
+        super(PrepareAgentMtlsCmd, self).__init__()
+        self.name = 'prepare_agent_mtls'
+        self.description = (
+            'prepare MN identity and the Agent callback HTTPS connector'
+        )
+        ctl.register_command(self)
+
+    def install_argparse_arguments(self, parser):
+        parser.add_argument(
+            '--pki-dir', help='existing Agent certificate directory'
+        )
+        parser.add_argument(
+            '--configure-connector', action='store_true',
+            help='configure the Tomcat connector during installation '
+                 'or upgrade only',
+        )
+
+    def run(self, args):
+        directory = agent_mtls.settings(args.pki_dir)
+        source_script = os.path.join(
+            ctl.zstack_home, 'WEB-INF/classes/ansible/zstacklib/agent_pki.py'
+        )
+        if args.configure_connector:
+            port = ctl.read_property(agent_mtls.PORT_PROPERTY)
+            agent_mtls.configure_connector(
+                ctl.tomcat_xml_file_path, directory, port
+            )
+            if args.pki_dir is not None:
+                import runpy
+                write_profile = runpy.run_path(source_script)['profile']
+                agent_mtls.prepare_directories(
+                    (agent_mtls.PROFILE.parent,), pwd.getpwnam('zstack')
+                )
+                write_profile(
+                    directory, 'mn', str(agent_mtls.PROFILE.parent.parent)
+                )
+            return
+        agent_mtls.prepare(
+            source_script, directory, ctl.get_live_mysql_portal()
+        )
+        info('MN Agent certificates prepared')
+
+
 class StartCmd(Command):
     START_SCRIPT = '../../bin/startup.sh'
     SET_ENV_SCRIPT = '../../bin/setenv.sh'
@@ -4064,6 +4111,7 @@ class StartCmd(Command):
         check_prometheus_port()
         check_msyql()
         check_ha_start_guard()
+        ctl.internal_run('prepare_agent_mtls')
         prepare_ipv6_system_parameters_if_needed()
         check_mn_ip()
         check_chrony()
@@ -9853,6 +9901,9 @@ yum clean all >/dev/null 2>&1
         })
 
         ansible(yaml, host_info.host, args.debug, private_key)
+        run_remote_command(
+            'zstack-ctl prepare_agent_mtls --configure-connector', host_info
+        )
         info('successfully installed new management node on machine(%s)' % host_info.host)
 
 class ShowConfiguration(Command):
@@ -9903,43 +9954,60 @@ class MNServerPortChange(Command):
     def __init__(self):
         super(MNServerPortChange, self).__init__()
         self.name = "change_server_ports"
-        self.description = "Modify the port related to mn service. Restart mn after modification to take effect"
+        self.description = "Change the MN port. Restart the MN to apply it."
         ctl.register_command(self)
 
     def install_argparse_arguments(self, parser):
-        parser.add_argument('--update_value', help='Modified port value', required=True)
+        parser.add_argument('--update_value', required=True, type=int,
+                            help='New port number')
+        parser.add_argument('--agent-mtls', action='store_true',
+                            help='Change the Agent mTLS callback port')
 
-    def update_tomcat_port(self, xml_file_path, new_port):
-        tree = ET.parse(xml_file_path)
-        root = tree.getroot()
-
-        found = False
-        old_port = None
-        for connector in root.iter('Connector'):
-            if connector.get('executor') == 'tomcatThreadPool':
-                old_port = connector.get('port')
-                connector.set('port', str(new_port))
-                found = True
-                break
-        if not found or not old_port:
-            raise CtlError("Cannot find tomcat port in the file.")
-        tree.write(xml_file_path, encoding='utf-8', xml_declaration=True)
-        success_info = 'Successfully modify the port from %s to %s, please restart mn to take effect' % (old_port, new_port)
-        info(success_info)
+    def update_tomcat_port(self, xml_file_path, new_port, is_agent_port):
+        tree = ET.parse(
+            xml_file_path,
+            parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        )
+        for connector in tree.iter('Connector'):
+            is_agent = connector.get('name') == agent_mtls.CONNECTOR_NAME
+            if is_agent != is_agent_port:
+                continue
+            if not is_agent and (
+                connector.get('executor') != 'tomcatThreadPool'
+                or connector.get('SSLEnabled') == 'true'
+            ):
+                continue
+            old_port = connector.get('port')
+            if not old_port:
+                raise CtlError('Missing port on the requested connector')
+            agent_mtls.set_connector_port(tree, connector, new_port)
+            tree.write(xml_file_path, encoding='utf-8', xml_declaration=True)
+            return old_port
+        raise CtlError('Cannot find the requested Tomcat connector')
 
     def run(self, args):
-        if not os.path.exists(ctl.properties_file_path):
-            raise CtlError('cannot find properties file(%s)' % ctl.properties_file_path)
-        if not os.path.exists(ctl.ui_properties_file_path):
-            raise CtlError('cannot find properties file(%s)' % ctl.ui_properties_file_path)
-        if not os.path.exists(ctl.tomcat_xml_file_path):
-            raise CtlError('cannot find properties file(%s)' % ctl.tomcat_xml_file_path)
-        ctl.write_property('RESTFacade.port', args.update_value)
-        ctl.write_ui_property("mn_port", args.update_value)
+        files = [ctl.properties_file_path, ctl.tomcat_xml_file_path]
+        if not args.agent_mtls:
+            files.append(ctl.ui_properties_file_path)
+        for path in files:
+            if not os.path.exists(path):
+                raise CtlError('cannot find configuration file(%s)' % path)
+
+        new_port = str(args.update_value)
         try:
-            self.update_tomcat_port(ctl.tomcat_xml_file_path, args.update_value)
-        except ET.ParseError as e:
-            raise CtlError("Error parsing Tomcat XML configuration: %s" % e)
+            old_port = self.update_tomcat_port(
+                ctl.tomcat_xml_file_path, new_port, args.agent_mtls
+            )
+        except (ET.ParseError, ValueError) as error:
+            raise CtlError(str(error))
+        if args.agent_mtls:
+            ctl.write_property(agent_mtls.PORT_PROPERTY, new_port)
+        else:
+            ctl.write_property('RESTFacade.port', new_port)
+            ctl.write_ui_property('mn_port', new_port)
+        info('Changed port from %s to %s. Restart the MN to apply it.'
+             % (old_port, new_port))
+
 
 class SetEnvironmentVariableCmd(Command):
     PATH = os.path.join(ctl.USER_ZSTACK_HOME_DIR, "zstack-ctl/ctl-env")
@@ -13956,6 +14024,7 @@ def main():
     ShowStatus2Cmd()
     ShowStatus3Cmd()
     ShowStatusCmd()
+    PrepareAgentMtlsCmd()
     StartCmd()
     StopCmd()
     SaveConfigCmd()

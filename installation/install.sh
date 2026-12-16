@@ -5280,6 +5280,7 @@ config_system
 
 #If tomcat use the default conf update it
 set_tomcat_config
+zstack-ctl prepare_agent_mtls --configure-connector >>$ZSTACK_INSTALL_LOG 2>&1 || fail "failed to configure Agent mTLS connector"
 
 if [ -f $ZSTACK_VERSION -a -z "$VERSION" ]; then
     VERSION=`cat $ZSTACK_VERSION`' '

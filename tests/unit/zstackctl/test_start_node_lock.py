@@ -77,6 +77,8 @@ def run_start(tmp_path, started, release, entered, results, fail=False, daemon=T
             stream.write(event + '\n')
 
     def cleanup(command):
+        if command == 'prepare_agent_mtls':
+            return
         assert command == 'stop_node'
         record('cleanup')
         (tmp_path / 'management-server.pid').unlink(missing_ok=True)

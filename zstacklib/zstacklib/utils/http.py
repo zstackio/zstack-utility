@@ -3,6 +3,8 @@
 @author: frank
 '''
 import copy
+import socket
+import ssl
 import traceback
 import types
 
@@ -22,6 +24,8 @@ ERROR_CODE = 'error'
 REQUEST_HEADER = 'header'
 REQUEST_BODY = 'body'
 CALLBACK_URI = 'callbackurl'
+_ALLOW_HTTP = 'tools.agent_identity.allow_http'
+_agent_transport = None
 
 logger = log.get_logger(__name__)
 debug.install_runtime_tracedumper()
@@ -155,9 +159,8 @@ class AsyncUirHandler(SyncUriHandler):
         super(AsyncUirHandler, self).__init__(uri_obj)
 
     @thread.AsyncThread
-    def _run_index(self, task_uuid, request):
+    def _run_index(self, task_uuid, request, callback_uri):
         log.set_task_uuid(task_uuid)
-        callback_uri = self._get_callback_uri(request)
         with self.HANDLER_DICT_LOCK:
             if task_uuid in self.HANDLER_DICT:
                 logger.info("ignored duplicated task: {}".format(task_uuid))
@@ -175,7 +178,7 @@ class AsyncUirHandler(SyncUriHandler):
 
         try:
             logger.debug("async http call handler finished[task uuid: %s] to %s: %s" % (task_uuid, callback_uri, content))
-            json_post(callback_uri, content, headers)
+            json_post(callback_uri, content, headers, management=True)
             logger.debug("async http reply[task uuid: %s]" % task_uuid)
         finally:
             with self.HANDLER_DICT_LOCK:
@@ -191,6 +194,8 @@ class AsyncUirHandler(SyncUriHandler):
         if not callback_uri:
             raise Exception('Unable to find callback uri either in headers of request or in registered uri object')
 
+        if _agent_transport is not None:
+            _agent_transport.validate_url(callback_uri)
         return callback_uri
 
     @cherrypy.expose
@@ -208,10 +213,14 @@ class AsyncUirHandler(SyncUriHandler):
         task_uuid = cherrypy.request.headers[TASK_UUID]
         log.set_task_uuid(task_uuid)
         req = Request.from_cherrypy_request(cherrypy.request)
+        try:
+            callback_uri = self._get_callback_uri(req)
+        except ValueError as error:
+            raise cherrypy.HTTPError(400, str(error))
 
         filter_body = log.mask_sensitive_field(self.uri_obj.cmd, req.body)
         logger.debug('async http call[task uuid: %s], body: %s' % (task_uuid, filter_body))
-        self._run_index(task_uuid, req)
+        self._run_index(task_uuid, req, callback_uri)
 
 def tool_disable_multipart_preprocessing():
     """A cherrypy Tool extension to disable default multipart processing"""
@@ -223,10 +232,11 @@ class HttpServer(object):
     classdocs
     '''
 
-    def __init__(self, port=7070, async_callback_uri = None):
+    def __init__(self, port=7070, async_callback_uri=None, mtls=False):
         '''
         Constructor
         '''
+        self.mtls = mtls
         self.async_callback_uri = async_callback_uri
         self.async_uri_handlers = {}
         self.sync_uri_handlers = {}
@@ -259,34 +269,52 @@ class HttpServer(object):
         sync_uri.controller = SyncUriHandler(sync_uri)
         self.sync_uri_handlers[uri] = sync_uri
 
-    def register_raw_uri(self, uri, func):
+    def register_raw_uri(self, uri, func, allow_http=False):
         raw_uri = RawUri()
         raw_uri.func = func
         raw_uri.uri = uri
         raw_uri.controller = RawUriHandler(raw_uri)
+        raw_uri.controller._cp_config = {_ALLOW_HTTP: allow_http}
         self.raw_uri_handlers[uri] = raw_uri
 
-    def register_raw_stream_uri(self, uri, func):
+    def register_raw_stream_uri(self, uri, func, allow_http=False):
         raw_uri = RawUri()
         raw_uri.func = func
         raw_uri.uri = uri
         raw_uri.controller = RawUriStreamHandler(raw_uri)
+        raw_uri.controller._cp_config = {_ALLOW_HTTP: allow_http}
         self.raw_uri_handlers[uri] = raw_uri
 
     def unregister_uri(self, uri):
         del self.async_callback_uri[uri]
 
     def _add_mapping(self, uri_obj):
-        if not self.mapper: self.mapper = cherrypy.dispatch.RoutesDispatcher()
-        self.mapper.connect(name=uri_obj.uri, route=uri_obj.uri, controller=uri_obj.controller, action="index")
+        if not self.mapper:
+            self.mapper = cherrypy.dispatch.RoutesDispatcher()
+        self.mapper.connect(
+            name=uri_obj.uri, route=uri_obj.uri,
+            controller=uri_obj.controller, action="index"
+        )
         if not uri_obj.uri.endswith('/'):
             nuri = uri_obj.uri + '/'
-            self.mapper.connect(name=nuri, route=nuri, controller=uri_obj.controller, action="index")
-            logger.debug('function[%s] registered uri: %s' % (uri_obj.func.__name__, nuri))
+            self.mapper.connect(
+                name=nuri, route=nuri,
+                controller=uri_obj.controller, action="index"
+            )
+            logger.debug(
+                'function[%s] registered uri: %s' %
+                (uri_obj.func.__name__, nuri)
+            )
         else:
             nuri = uri_obj.uri.rstrip('/')
-            self.mapper.connect(name=nuri, route=nuri, controller=uri_obj.controller, action="index")
-            logger.debug('function[%s] registered uri: %s' % (uri_obj.func.__name__, nuri))
+            self.mapper.connect(
+                name=nuri, route=nuri,
+                controller=uri_obj.controller, action="index"
+            )
+            logger.debug(
+                'function[%s] registered uri: %s' %
+                (uri_obj.func.__name__, nuri)
+            )
 
     def _build(self):
         for akey in list(self.async_uri_handlers.keys()):
@@ -303,6 +331,49 @@ class HttpServer(object):
 
         cherrypy.engine.autoreload.unsubscribe()
         site_config = network_ipv6.build_cherrypy_socket_config(self.port)
+
+        if self.mtls:
+            from zstacklib.utils.agent_transport import AgentTransport
+            global _agent_transport
+            _agent_transport = AgentTransport()
+            site_config.update({
+                'server.ssl_module': 'builtin',
+                'server.ssl_certificate': str(_agent_transport.certificate),
+                'server.ssl_private_key': str(_agent_transport.private_key),
+                'server.ssl_context': _agent_transport.server_context(),
+            })
+
+            def authenticate_management_peer(allow_http=False):
+                environ = cherrypy.request.wsgi_environ
+                if environ['wsgi.url_scheme'] == 'http':
+                    if allow_http:
+                        return
+                    raise cherrypy.NotFound()
+                try:
+                    _agent_transport.authorize(environ)
+                except (ValueError, OSError) as error:
+                    raise cherrypy.HTTPError(403, str(error))
+
+            cherrypy.tools.agent_identity = cherrypy.Tool(
+                'before_request_body', authenticate_management_peer, priority=5
+            )
+            self.server_conf['tools.agent_identity.on'] = True
+            if any(uri.controller._cp_config[_ALLOW_HTTP]
+                   for uri in self.raw_uri_handlers.values()):
+                from cheroot.server import ssl_adapters
+                from cheroot.ssl.builtin import BuiltinSSLAdapter
+
+                class DataSSLAdapter(BuiltinSSLAdapter):
+                    def wrap(self, sock):
+                        if sock.recv(1, socket.MSG_PEEK) == b'\x16':
+                            return super(DataSSLAdapter, self).wrap(sock)
+                        return sock, {
+                            'wsgi.url_scheme': 'http',
+                            'HTTPS': 'off'
+                        }
+
+                ssl_adapters['agent-data'] = DataSSLAdapter
+                site_config['server.ssl_module'] = 'agent-data'
 
         # Set the socket connect timeout to 15 seconds, keeping it consistent with the default value of the control plane.
         site_config['server.socket_timeout'] = 15
@@ -364,10 +435,28 @@ def print_curl_command(uri, methmod, headers, body):
     cstr = " ".join(["curl %s" % uri, mstr, hstr, bstr])
     print("\n\033[34mCopy as cURL: %s \033[0m\n" % cstr)
 
-def json_post(uri, body=None, headers={}, method='POST', fail_soon=False, print_curl=False):
+
+def json_post(
+    uri, body=None, headers={}, method='POST', fail_soon=False,
+    print_curl=False, management=False
+):
+    # Only MN callbacks and reports use the Agent identity.
+    # Image downloads and other HTTP clients keep their own transport.
+    management = management or any(
+        name.lower() == 'commandpath' for name in headers
+    )
+    use_mtls = management and _agent_transport is not None
     ret = []
     def post(_):
         try:
+            if use_mtls:
+                ret.append(
+                    _agent_transport.post(
+                        uri, body, headers, method,
+                        retries=urllib3.util.retry.Retry(15)
+                    )
+                )
+                return True
             pool = urllib3.PoolManager(timeout=120.0, retries=urllib3.util.retry.Retry(15))
             header = {'Content-Type': 'application/json', 'Connection': 'close'}
             content = None
@@ -393,7 +482,29 @@ def json_post(uri, body=None, headers={}, method='POST', fail_soon=False, print_
             return True
         except Exception as e:
             if fail_soon:
-                raise e
+                raise
+            if use_mtls:
+                from zstacklib.utils.agent_transport import (
+                    AgentAuthenticationError, AgentConfigurationError,
+                    AgentResponseError,
+                )
+                if isinstance(
+                    e, (
+                        AgentAuthenticationError, AgentConfigurationError,
+                        AgentResponseError, ssl.SSLCertVerificationError
+                    )
+                ) or (
+                    isinstance(e, ssl.SSLError)
+                    and getattr(e, "reason", None) in (
+                        'TLSV1_ALERT_UNKNOWN_CA',
+                        'SSLV3_ALERT_BAD_CERTIFICATE',
+                        'SSLV3_ALERT_UNSUPPORTED_CERTIFICATE',
+                        'SSLV3_ALERT_CERTIFICATE_EXPIRED',
+                        'TLSV1_ALERT_CERTIFICATE_REQUIRED',
+                        'WRONG_VERSION_NUMBER'
+                    )
+                ):
+                    raise
 
             logger.warn('[WARN]: %s' % linux.get_exception_stacktrace())
             return False
@@ -401,7 +512,9 @@ def json_post(uri, body=None, headers={}, method='POST', fail_soon=False, print_
     if fail_soon:
         post(None)
     else:
-        if not linux.wait_callback_success(post, ignore_exception_in_callback=True):
+        if not linux.wait_callback_success(
+            post, ignore_exception_in_callback=not use_mtls
+        ):
             raise Exception('unable to post to %s, body: %s, see before error' % (uri, body))
 
     return ret[0].decode() if isinstance(ret[0], bytes) else ret[0]

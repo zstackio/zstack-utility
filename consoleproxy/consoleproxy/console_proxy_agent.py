@@ -149,7 +149,7 @@ class ConsoleProxyError(Exception):
 class ConsoleProxyAgent(object):
 
     PORT = 7758
-    http_server = http.HttpServer(PORT)
+    http_server = http.HttpServer(PORT, mtls=True)
     http_server.logfile_path = log.get_logfile_path()
 
     CHECK_AVAILABILITY_PATH = "/console/check"

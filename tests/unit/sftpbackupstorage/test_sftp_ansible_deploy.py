@@ -51,6 +51,7 @@ class FakeRemoteExecutor:
             "authorized_key": lambda *args: None,
             "copy": self.copy,
             "agent_install": self.install,
+            "deploy_agent_mtls": lambda post, args: None,
             "handle_ansible_info": lambda message, post, level: self.events.append(("info", message)),
         })
         return module

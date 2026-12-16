@@ -106,7 +106,7 @@ def get_qemu_path():
         
     
 class KvmRESTService(object):
-    http_server = http.HttpServer()
+    http_server = http.HttpServer(mtls=True)
     http_server.logfile_path = log.get_logfile_path()
     
     NO_DAEMON = 'no_deamon'

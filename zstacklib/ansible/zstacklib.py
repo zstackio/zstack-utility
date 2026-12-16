@@ -3237,3 +3237,61 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def deploy_agent_mtls(host_post_info, arguments):
+    """Reuse the Host identity or deploy an MN-issued pair over SSH."""
+    import tempfile
+
+    directory = arguments.get('agent_pki_dir', '/etc/zstack/agent-pki')
+    if not os.path.isabs(directory):
+        raise ValueError('agent_pki_dir must be an absolute path')
+    script = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), 'agent_pki.py'
+    )
+    with tempfile.TemporaryDirectory(prefix='host-') as temporary:
+        stage = os.path.join(directory, '.' + os.path.basename(temporary))
+
+        def copy_to_stage(source, mode):
+            dest = os.path.join(stage, os.path.basename(source))
+            # Ansible parses src and dest as key=value arguments, not shell.
+            copy_to_remote(json.dumps(source), json.dumps(dest),
+                           'mode=' + mode, host_post_info)
+
+        quoted_dir = shell_quote(directory)
+        quoted_stage = shell_quote(stage)
+        run_remote_command(
+            'mkdir -p -m 0750 -- %s && mkdir -m 0700 -- %s'
+            % (quoted_dir, quoted_stage),
+            host_post_info
+        )
+        try:
+            copy_to_stage(script, '0600')
+            copy_to_stage(os.path.join(directory, 'ca.crt'), '0644')
+            install = (
+                'python=$(command -v python3 || command -v python) && '
+                '"$python" %s/agent_pki.py install-host --directory %s '
+                '--stage %s' % (quoted_stage, quoted_dir, quoted_stage)
+            )
+            _, state = run_remote_command(
+                install, host_post_info, return_output=True
+            )
+            if state.strip() == 'renew':
+                subprocess.check_call([
+                    sys.executable, script, 'issue-host', '--directory',
+                    directory, '--stage', temporary
+                ])
+                copy_to_stage(os.path.join(temporary, 'host.key'), '0600')
+                copy_to_stage(os.path.join(temporary, 'host.crt'), '0644')
+                _, state = run_remote_command(
+                    install, host_post_info, return_output=True
+                )
+            if state.strip() != 'valid':
+                raise ValueError(
+                    'host returned an invalid certificate validation result'
+                )
+        finally:
+            if not file_operation(json.dumps(stage), 'state=absent',
+                                  host_post_info):
+                raise RuntimeError('failed to remove Host staging directory %s'
+                                   % stage)
