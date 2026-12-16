@@ -489,6 +489,41 @@ class TestEstablishNewVncProxy:
 # ---------------------------------------------------------------------------
 @pytest.mark.consoleproxy
 class TestEstablishNewHttpProxy:
+    @pytest.mark.parametrize("status, action", [(3, "start"), (0, "reload")])
+    @pytest.mark.parametrize("exit_code, previous", [(0, None), (1, None), (1, "location /old/ { return 200; }")])
+    def test_http_proxy_config_is_ready_when_nginx_loads_it(self, tmp_path, status, action, exit_code, previous):
+        agent = _make_agent()
+        agent.BM2_INSTANCE_NGINX_CONF_DIR = str(tmp_path)
+        conf = tmp_path / "vm-1.conf"
+        if previous is not None:
+            conf.write_text(previous)
+        req = _make_req({
+            "vmUuid": "vm-1",
+            "token": "bm_token",
+            "proxyPort": 4901,
+            "targetHostname": "10.0.0.1",
+            "targetPort": 8080,
+        })
+        actions = []
+
+        def systemctl(command):
+            if command == "systemctl status zstack-baremetal-nginx.service":
+                return status, "", ""
+            actions.append(command)
+            config = conf.read_text()
+            assert "location ^~/bm_token/" in config
+            assert "proxy_pass http://10.0.0.1:8080;" in config
+            return exit_code, "", ""
+
+        with patch.object(module, "bash_roe", side_effect=systemctl):
+            rsp = _load_rsp(agent._establish_new_http_proxy(req))
+
+        assert actions == ["systemctl %s zstack-baremetal-nginx.service" % action]
+        assert rsp["success"] is (exit_code == 0)
+        if exit_code:
+            assert "failed to %s" % action in rsp["error"]
+            assert (conf.read_text() if conf.exists() else None) == previous
+
     @patch.object(module, "bash_roe", return_value=(0, "", ""))
     @patch("os.path.exists", return_value=True)
     def test_establish_http_proxy_success(self, mock_exists, mock_bash):

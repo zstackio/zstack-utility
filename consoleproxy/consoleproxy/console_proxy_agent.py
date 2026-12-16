@@ -413,29 +413,31 @@ class ConsoleProxyAgent(object):
         rsp.proxyPort = cmd.proxyPort
         rsp.token = cmd.token
 
-        # make sure the service is running
-        ret, out, err = bash_roe("systemctl status zstack-baremetal-nginx.service")
-        if ret != 0:
-            ret, out, err = bash_roe("systemctl start zstack-baremetal-nginx.service")
-            if ret != 0:
-                rsp.error = "failed to start zstack-baremetal-nginx.service"
-                rsp.success = False
-            return jsonobject.dumps(rsp)
-
         # add new nginx configuration for bm instance
         if not os.path.exists(self.BM2_INSTANCE_NGINX_CONF_DIR):
             os.makedirs(self.BM2_INSTANCE_NGINX_CONF_DIR, exist_ok=True)
 
         conf_path = os.path.join(self.BM2_INSTANCE_NGINX_CONF_DIR, cmd.vmUuid + ".conf")
+        previous = None
+        if os.path.isfile(conf_path):
+            with open(conf_path) as f:
+                previous = f.read()
+
         with open(conf_path, 'w') as f:
             content = "location ^~/%s/ { proxy_set_header Host $host; proxy_pass http://%s; }" % (
                 cmd.token, format_host_port_for_url(cmd.targetHostname, cmd.targetPort))
             f.write(content)
 
-        # reload the service
-        ret, out, err = bash_roe("systemctl reload zstack-baremetal-nginx.service")
+        ret, _, _ = bash_roe("systemctl status zstack-baremetal-nginx.service")
+        action = "reload" if ret == 0 else "start"
+        ret, _, _ = bash_roe("systemctl %s zstack-baremetal-nginx.service" % action)
         if ret != 0:
-            rsp.error = "failed to reload zstack-baremetal-nginx.service"
+            if previous is None:
+                os.remove(conf_path)
+            else:
+                with open(conf_path, 'w') as f:
+                    f.write(previous)
+            rsp.error = "failed to %s zstack-baremetal-nginx.service" % action
             rsp.success = False
         return jsonobject.dumps(rsp)
 
