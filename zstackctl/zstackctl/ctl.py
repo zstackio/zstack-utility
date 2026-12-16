@@ -7102,9 +7102,9 @@ class MysqlRestrictConnection(Command):
             grant_access_cmd += " DROP USER IF EXISTS 'zstack_ui'@'%s';" % host
             grant_access_cmd += " CREATE USER 'zstack'@'%s' IDENTIFIED BY '%s';" % (host, db_password)
             grant_access_cmd += " CREATE USER 'zstack_ui'@'%s' IDENTIFIED BY '%s';" % (host, ui_db_password)
-            # ZSTAC-73639 When upgrading MN, flyway is called using the zstack@mn_ip and zstack_ui@_ip accounts to execute sql,
-            # which contains some statements that must be SYSTEM_USER
+            # Flyway must be able to replace views and routines defined by root.
             grant_access_cmd += " GRANT SYSTEM_USER ON *.* TO 'zstack'@'%s' WITH GRANT OPTION;" % host
+            grant_access_cmd += " GRANT SYSTEM_USER ON *.* TO 'zstack_ui'@'%s';" % host
             grant_access_cmd += " GRANT ALL PRIVILEGES ON zstack.* TO 'zstack'@'%s' WITH GRANT OPTION;" % host
             grant_access_cmd += " GRANT ALL PRIVILEGES ON zstack_rest.* TO 'zstack'@'%s' WITH GRANT OPTION;" % host
             grant_access_cmd += " GRANT ALL PRIVILEGES ON zstack_ui.* TO 'zstack_ui'@'%s' WITH GRANT OPTION;" % host
@@ -7132,6 +7132,7 @@ class MysqlRestrictConnection(Command):
                " GRANT ALL PRIVILEGES ON zstack.* TO 'zstack'@'%%' WITH GRANT OPTION;" \
                " GRANT ALL PRIVILEGES ON zstack_rest.* TO 'zstack'@'%%' WITH GRANT OPTION;" \
                " GRANT ALL PRIVILEGES ON zstack_ui.* TO 'zstack_ui'@'%%' WITH GRANT OPTION;" \
+               " GRANT SYSTEM_USER ON *.* TO 'zstack_ui'@'%%';" \
                " GRANT ALL PRIVILEGES ON *.* TO 'root'@'%%' WITH GRANT OPTION;" \
                " GRANT SYSTEM_USER ON *.* TO 'root'@'%%' WITH GRANT OPTION;" % (db_password, ui_db_password, root_password_))
         else:
@@ -9200,9 +9201,9 @@ class ChangeIpCmd(Command):
             grant_access_cmd += " DROP USER IF EXISTS 'zstack_ui'@'%s';" % host
             grant_access_cmd += " CREATE USER 'zstack'@'%s' IDENTIFIED BY '%s';" % (host, db_password)
             grant_access_cmd += " CREATE USER 'zstack_ui'@'%s' IDENTIFIED BY '%s';" % (host, ui_db_password)
-            # ZSTAC-73639 When upgrading MN, flyway is called using the zstack@mn_ip and zstack_ui@_ip accounts to execute sql,
-            # which contains some statements that must be SYSTEM_USER
+            # Flyway must be able to replace views and routines defined by root.
             grant_access_cmd += " GRANT SYSTEM_USER ON *.* TO 'zstack'@'%s' WITH GRANT OPTION;" % host
+            grant_access_cmd += " GRANT SYSTEM_USER ON *.* TO 'zstack_ui'@'%s';" % host
             grant_access_cmd += " GRANT ALL PRIVILEGES ON zstack.* TO 'zstack'@'%s' WITH GRANT OPTION;" % host
             grant_access_cmd += " GRANT ALL PRIVILEGES ON zstack_rest.* TO 'zstack'@'%s' WITH GRANT OPTION;" % host
             grant_access_cmd += " GRANT ALL PRIVILEGES ON zstack_ui.* TO 'zstack_ui'@'%s' WITH GRANT OPTION;" % host
@@ -11159,6 +11160,7 @@ class UpgradeUIDbCmd(Command):
         parser.add_argument('--dry-run', help='Check if zstack_ui database could be upgraded. [DEFAULT] not set', action='store_true', default=False)
 
     def run(self, args):
+        root_password = os.environ.pop('ZSTACK_UI_DB_ROOT_PASSWORD', None)
         error_if_tool_is_missing('mysqldump')
         error_if_tool_is_missing('mysql')
 
@@ -11222,6 +11224,27 @@ class UpgradeUIDbCmd(Command):
                 shell_no_pipe('bash %s baseline -baselineVersion=2.3.1 -baselineDescription="2.3.1 version" -user=%s -url=%s' %
                       (flyway_path, db_user, db_url))
 
+        def grant_ui_db_system_user():
+            if root_password is None or (db_hostname != 'localhost' and not local_ip_exists(db_hostname)):
+                return
+
+            # On older installations only the loopback root account can grant SYSTEM_USER.
+            client = ['greatdb', '-u', 'root', '-h', '127.0.0.1', '-P', str(db_port), '--skip-force']
+            env = dict(os.environ, MYSQL_PWD=root_password)
+            sql = """
+                SELECT CONCAT('GRANT SYSTEM_USER ON *.* TO ', QUOTE(u.User), '@', QUOTE(u.Host), ';')
+                FROM mysql.user u
+                WHERE u.User = 'zstack_ui' AND NOT EXISTS (
+                    SELECT 1 FROM mysql.global_grants g
+                    WHERE g.User = u.User AND g.Host = u.Host AND g.Priv = 'SYSTEM_USER'
+                )"""
+            try:
+                grants = subprocess.check_output(client + ['-BNr', '-e', sql], env=env)
+                if grants:
+                    subprocess.run(client, input=grants, env=env, check=True)
+            except subprocess.CalledProcessError as e:
+                raise CtlError('Failed to prepare SYSTEM_USER privileges for zstack_ui before migration.') from e
+
         def migrate():
             schema_path = 'filesystem:%s' % upgrading_schema_dir
 
@@ -11237,6 +11260,7 @@ class UpgradeUIDbCmd(Command):
         backup_current_database()
         create_schema_version_table_if_needed()
         run_flyway_precheck(flyway_path, db_user, db_password, db_url, upgrading_schema_dir)
+        grant_ui_db_system_user()
         migrate()
 
 class UpgradeCtlCmd(Command):
