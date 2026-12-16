@@ -574,7 +574,7 @@ class NetworkPlugin(kvmagent.KvmAgent):
                     if cmd.xmitHashPolicy is None:
                         shell.call('/usr/local/bin/zs-bond -u %s mode %s' % (cmd.bondName, cmd.mode))
                     else:
-                        shell.call('/usr/local/bin/zs-bond -u %s mode %s xmitHashPolicy %s' % (
+                        shell.call('/usr/local/bin/zs-bond -u %s mode %s xmit_hash_policy %s' % (
                         cmd.bondName, cmd.mode, cmd.xmitHashPolicy))
 
             if add_items != reduce_items:
