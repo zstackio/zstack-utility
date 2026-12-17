@@ -1706,8 +1706,10 @@ def check_bridge_with_interface(vlan_interface, expected_bridge_name):
         raise Exception('failed to check vlan interface[%s], it has been occupied by bridge[%s]'
                         % (vlan_interface, bridge_name))
 
-def update_bridge_interface_configuration(old_interface, new_interface, bridge_name, l2_network_uuid):
+def validate_bridge_interface_configuration(old_interface, new_interface, bridge_name):
     check_bridge_with_interface(old_interface, bridge_name)
+    if new_interface and new_interface != old_interface:
+        check_bridge_with_interface(new_interface, bridge_name)
     # Check if configuration files exist for the old or new interface to prevent conflicts due to automatic reload
     interfaces_conf_exist = check_interface_configuration_exist([new_interface, old_interface])
     if interfaces_conf_exist:
@@ -1724,8 +1726,20 @@ def update_bridge_interface_configuration(old_interface, new_interface, bridge_n
             "Please manually remove the IP configuration before proceeding."
             % bridge_name
         )
+
+
+def update_bridge_interface_configuration(old_interface, new_interface, bridge_name, l2_network_uuid):
+    validate_bridge_interface_configuration(old_interface, new_interface, bridge_name)
     ip_link_set_net_device_nomaster(old_interface)
-    ip_link_set_net_device_master(new_interface, bridge_name)
+    try:
+        ip_link_set_net_device_master(new_interface, bridge_name)
+    except Exception:
+        try:
+            ip_link_set_net_device_master(old_interface, bridge_name)
+        except Exception as rollback_err:
+            logger.warning("failed to rollback bridge[%s] master back to [%s]: %s"
+                           % (bridge_name, old_interface, rollback_err))
+        raise
     set_device_uuid_alias(new_interface, l2_network_uuid)
 
 
@@ -3220,6 +3234,16 @@ def change_vxlan_interface(old_vni, new_vni):
         raise Exception("Failed to set new VXLAN interface up: {}".format(new_vxlan))
 
     logger.debug("Successfully changed VXLAN interface from {old} to {new}.".format(old=old_vxlan, new=new_vxlan))
+
+
+def delete_vxlan_interface(vxlan_interface):
+    if not is_network_device_existing(vxlan_interface):
+        return
+    if is_bridge_slave(vxlan_interface):
+        logger.warning("skip deleting vxlan interface[%s] because it is still attached to a bridge" % vxlan_interface)
+        return
+    cmd = shell.ShellCmd("ip link del %s" % vxlan_interface)
+    cmd(is_exception=False)
 
 
 def get_vxlan_interfaces_vtep_map():

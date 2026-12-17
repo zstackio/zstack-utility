@@ -1283,6 +1283,44 @@ configure lldp status rx-only \n
             rsp.success = False
         return jsonobject.dumps(rsp)
 
+    def _rollback_update_bridge_vxlan(self, cmd, old_vxlan_interface, new_vxlan_interface,
+                                      new_existed, old_was_up, fdb_deleted,
+                                      vxlan_change_started, bridge_updated):
+        if bridge_updated:
+            if cmd.peers:
+                try:
+                    linux.delete_vxlan_fdbs([new_vxlan_interface], cmd.peers)
+                except Exception as err:
+                    logger.warning('failed to delete rollback fdb on [%s]: %s' % (new_vxlan_interface, err))
+            try:
+                linux.ip_link_set_net_device_nomaster(new_vxlan_interface)
+                linux.ip_link_set_net_device_master(old_vxlan_interface, cmd.bridgeName)
+                linux.set_device_uuid_alias(old_vxlan_interface, cmd.l2NetworkUuid)
+            except Exception as err:
+                logger.warning('failed to restore bridge[%s] binding to [%s]: %s'
+                               % (cmd.bridgeName, old_vxlan_interface, err))
+
+        if vxlan_change_started:
+            if old_was_up:
+                try:
+                    shell.call('ip link set %s up' % old_vxlan_interface)
+                except Exception as err:
+                    logger.warning('failed to bring old vxlan interface[%s] back up: %s'
+                                   % (old_vxlan_interface, err))
+            if not new_existed and new_vxlan_interface != old_vxlan_interface:
+                try:
+                    linux.delete_vxlan_interface(new_vxlan_interface)
+                except Exception as err:
+                    logger.warning('failed to delete newly created vxlan interface[%s]: %s'
+                                   % (new_vxlan_interface, err))
+
+        if fdb_deleted and cmd.peers:
+            try:
+                linux.populate_vxlan_fdbs([old_vxlan_interface], cmd.peers)
+            except Exception as err:
+                logger.warning('failed to restore fdb on old vxlan interface[%s]: %s'
+                               % (old_vxlan_interface, err))
+
     def update_bridge_vxlan(self, cmd, rsp):
         if not cmd.oldVlan or not cmd.newVlan:
             error_msg = 'both oldVlan and newVlan must be provided.'
@@ -1290,24 +1328,48 @@ configure lldp status rx-only \n
             rsp.error = error_msg
             rsp.success = False
             return jsonobject.dumps(rsp)
-        new_vxlan_interface = None
-        old_vxlan_interface = None
-        if cmd.newVlan:
-            new_vxlan_interface = 'vxlan%s' % cmd.newVlan
-        if cmd.oldVlan:
-            old_vxlan_interface = 'vxlan%s' % cmd.oldVlan
+        new_vxlan_interface = 'vxlan%s' % cmd.newVlan
+        old_vxlan_interface = 'vxlan%s' % cmd.oldVlan
+        new_existed = False
+        old_was_up = False
+        fdb_deleted = False
+        vxlan_change_started = False
+        bridge_updated = False
         try:
+            linux.validate_bridge_interface_configuration(
+                old_vxlan_interface, new_vxlan_interface, cmd.bridgeName)
+            vtep_ip, dst_port = linux.get_vxlan_details(old_vxlan_interface)
+            if not vtep_ip or not dst_port:
+                raise Exception("Failed to get details for VXLAN interface: %s" % old_vxlan_interface)
+
+            new_existed = linux.is_network_device_existing(new_vxlan_interface)
+            old_was_up = linux.is_network_device_up(old_vxlan_interface)
+
             if cmd.peers:
                 linux.delete_vxlan_fdbs([old_vxlan_interface], cmd.peers)
+                fdb_deleted = True
+
+            vxlan_change_started = True
             linux.change_vxlan_interface(cmd.oldVlan, cmd.newVlan)
+
             linux.update_bridge_interface_configuration(old_vxlan_interface, new_vxlan_interface,
                                                         cmd.bridgeName, cmd.l2NetworkUuid)
+            bridge_updated = True
+
             if cmd.peers:
-                linux.populate_vxlan_fdbs([new_vxlan_interface], cmd.peers)
+                if not linux.populate_vxlan_fdbs([new_vxlan_interface], cmd.peers):
+                    raise Exception("failed to populate vxlan fdbs for interface[%s]" % new_vxlan_interface)
+
+            if old_vxlan_interface != new_vxlan_interface:
+                linux.delete_vxlan_interface(old_vxlan_interface)
+
             logger.debug('successfully update bridge[%s] vxlan interface from device[%s] to device[%s]'
                 % (cmd.bridgeName, old_vxlan_interface, new_vxlan_interface))
         except Exception as e:
             logger.warning(traceback.format_exc())
+            self._rollback_update_bridge_vxlan(
+                cmd, old_vxlan_interface, new_vxlan_interface,
+                new_existed, old_was_up, fdb_deleted, vxlan_change_started, bridge_updated)
             rsp.error = ('unable to update bridge[%s] vxlan interface from device[%s] to device[%s], because %s'
                          % (cmd.bridgeName, old_vxlan_interface, new_vxlan_interface, str(e)))
             rsp.success = False
@@ -1323,11 +1385,18 @@ configure lldp status rx-only \n
             old_vlan_interface = '%s.%s' % (cmd.physicalInterfaceName, cmd.oldVlan)
         else:
             old_vlan_interface = '%s' % cmd.physicalInterfaceName
+        vlan_created = False
+        bridge_updated = False
         try:
+            linux.validate_bridge_interface_configuration(
+                old_vlan_interface, new_vlan_interface, cmd.bridgeName)
             if cmd.newVlan:
+                new_existed = linux.is_network_device_existing(new_vlan_interface)
                 linux.create_vlan_eth(cmd.physicalInterfaceName, cmd.newVlan)
+                vlan_created = not new_existed
             linux.update_bridge_interface_configuration(old_vlan_interface, new_vlan_interface,
                                                         cmd.bridgeName, cmd.l2NetworkUuid)
+            bridge_updated = True
             # switch to NoVlan Network need keep physical dev ip and route in bridge
             if not cmd.newVlan and cmd.oldVlan:
                 linux.move_dev_route(cmd.physicalInterfaceName, cmd.bridgeName)
@@ -1338,6 +1407,12 @@ configure lldp status rx-only \n
                 % (cmd.bridgeName, old_vlan_interface, new_vlan_interface))
         except Exception as e:
             logger.warning(traceback.format_exc())
+            if vlan_created and not bridge_updated and new_vlan_interface != old_vlan_interface:
+                try:
+                    linux.delete_vlan_eth(new_vlan_interface)
+                except Exception as cleanup_err:
+                    logger.warning('failed to delete newly created vlan interface[%s]: %s'
+                                   % (new_vlan_interface, cleanup_err))
             rsp.error = ('unable to update bridge[%s] vlan interface from device[%s] to device[%s], because %s'
                          % (cmd.bridgeName, old_vlan_interface, new_vlan_interface, str(e)))
             rsp.success = False
