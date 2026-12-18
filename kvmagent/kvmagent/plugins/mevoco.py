@@ -1977,11 +1977,13 @@ mimetype.assign = (
             if not os.path.exists(macs_root):
                 linux.mkdir(macs_root)
 
-            # macs/index.html
+            # macs/index.html: keep entries without trailing '/' so cloud-init
+            # DataSourceEc2 does not parse AliYun-format macs/ without vpc-id as
+            # Ec2 Classic and overwrite static NIC configs on every reboot.
             mac_index_file_path = os.path.join(macs_root, 'index.html')
             mac_index = ''
             for nic in self.network_interfaces:
-                mac_index += nic.macAddress + '/\n'
+                mac_index += nic.macAddress + '\n'
             write_file_if_changed(mac_index_file_path, mac_index)
 
             # write value to file for each nic
