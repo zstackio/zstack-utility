@@ -799,6 +799,11 @@ class ZbsAgent(plugin.TaskManager):
     def create_vhost_bdev(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
         rsp = CreateVhostBdevRsp()
+        rsp.socketPath = zbsutils.vhost_socket_path(cmd.bdevName)
+
+        if cmd.shareable is False and zbsutils.check_exclusive_vhost_bdev(
+                cmd.hostIp, cmd.logicalPool, cmd.volume, cmd.bdevName):
+            return jsonobject.dumps(rsp)
 
         o = zbsutils.create_vhost_bdev(cmd.hostIp, cmd.logicalPool, cmd.volume, cmd.bdevName)
         r = jsonobject.loads(o)
@@ -806,7 +811,6 @@ class ZbsAgent(plugin.TaskManager):
             raise Exception('failed to create vhost bdev[%s] for volume[%s/%s] on host[%s], error[%s]' % (
                 cmd.bdevName, cmd.logicalPool, cmd.volume, cmd.hostIp, r.error.message))
 
-        rsp.socketPath = zbsutils.vhost_socket_path(cmd.bdevName)
         return jsonobject.dumps(rsp)
 
     @replyerror
