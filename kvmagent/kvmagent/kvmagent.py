@@ -190,7 +190,7 @@ class KvmDaemon(daemon.Daemon):
         super(KvmDaemon, self).__init__(pidfile, py_process_name)
 
     @staticmethod
-    def _process_is_alive(process):
+    def _process_is_alive(process, *, waiting_for_exit=False):
         try:
             # is_running() hides AccessDenied while constructing its fresh
             # Process. Explicit creation-time reads must fail, not imply exit.
@@ -203,10 +203,14 @@ class KvmDaemon(daemon.Daemon):
             threads = process.threads()
             if psutil.Process(process.pid).create_time() != process.create_time():
                 return False
-            if (len(threads) != 1 or threads[0].id != process.pid or
-                    process.num_threads() != 1):
-                raise KvmError('Cannot establish thread-group exit for zombie pid %s' % process.pid)
-            return False
+            thread_count = len(threads)
+            if thread_count == 1 and threads[0].id == process.pid:
+                thread_count = process.num_threads()
+                if thread_count == 1:
+                    return False
+            if waiting_for_exit and thread_count > 1:
+                return True
+            raise KvmError('Cannot establish thread-group exit for zombie pid %s' % process.pid)
         except psutil.ZombieProcess:
             # ZombieProcess subclasses NoSuchProcess, but is not proof of exit.
             raise KvmError('Cannot inspect thread-group exit for zombie pid %s' % process.pid)
@@ -257,7 +261,7 @@ class KvmDaemon(daemon.Daemon):
         try:
             # Retain this Process: terminate/kill also check PID + create_time.
             process.terminate()
-            while self._process_is_alive(process):
+            while self._process_is_alive(process, waiting_for_exit=True):
                 elapsed = time.monotonic() - started
                 if elapsed >= self.STOP_TIMEOUT:
                     raise KvmError('Timed out after %s seconds stopping KVM agent pid %s' %
