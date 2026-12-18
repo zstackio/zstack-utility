@@ -1848,7 +1848,7 @@ upgrade_zstack(){
         fi
     elif [ -f /etc/init.d/zstack-ui ]; then
         # fill CATALINA_ZSTACK_TOOLS with old zstack_ui.bin if not exists
-        /usr/bin/rsync -a --ignore-existing $ZSTACK_INSTALL_ROOT/zstack-ui/zstack_ui.bin $ZSTACK_INSTALL_ROOT/$CATALINA_ZSTACK_TOOLS >/dev/null 2>&1
+        sync_to_zstack_tools "$ZSTACK_INSTALL_ROOT/zstack-ui/zstack_ui.bin"
     fi
 
     #check old license folder and copy old license files to new folder.
@@ -2812,12 +2812,19 @@ cp_virtio_drivers(){
     fi
 }
 
+sync_to_zstack_tools(){
+    local tools_dir
+    # rsync can reject the zstack-owned apache-tomcat symlink when running as root.
+    tools_dir=$(readlink -e "$ZSTACK_INSTALL_ROOT/$CATALINA_ZSTACK_TOOLS") || return 1
+    /usr/bin/rsync -a --ignore-existing "$@" "$tools_dir" >>"$ZSTACK_INSTALL_LOG" 2>&1
+}
+
 cp_third_party_tools(){
     echo_subtitle "Copy third-party tools to ${PRODUCT_NAME} install path"
     trap 'traplogger $LINENO "$BASH_COMMAND" $?'  DEBUG
     if [ -d "/opt/zstack-dvd/$BASEARCH/$ZSTACK_RELEASE/tools" ]; then
-        /usr/bin/rsync -a --ignore-existing /opt/zstack-dvd/$BASEARCH/$ZSTACK_RELEASE/tools/* $ZSTACK_INSTALL_ROOT/$CATALINA_ZSTACK_TOOLS >/dev/null 2>&1
-        chown -R zstack:zstack $ZSTACK_INSTALL_ROOT/$CATALINA_ZSTACK_TOOLS/*
+        sync_to_zstack_tools "/opt/zstack-dvd/$BASEARCH/$ZSTACK_RELEASE/tools/"* || fail "Failed to copy third-party tools"
+        chown -R zstack:zstack "$ZSTACK_INSTALL_ROOT/$CATALINA_ZSTACK_TOOLS/"*
     fi
     cp_virtio_drivers
     install_zstack_network
