@@ -755,15 +755,6 @@ def install_agent_pkg():
         agent_install_arg.virtualenv_site_packages = "yes"
         agent_install(agent_install_arg, host_post_info)
 
-def copy_i40e_driver():
-    """copy intel i40e ethernet dirver"""
-
-    IS_X86_64 = host_info.host_arch == 'x86_64'
-    if IS_X86_64:
-        _src = os.path.join(file_root, "i40e_driver.tar.gz")
-        _dst = "/var/lib/zstack/i40e_driver.tar.gz"
-        copy_to_remote(_src, _dst, None, host_post_info)
-
 @on_debian_based(host_info.distro, exclude=['Kylin'])
 def set_legacy_iptables_ebtables():
     """set legacy mode if needed"""
@@ -889,7 +880,6 @@ copy_lsusb_scripts()
 copy_zs_scripts()
 copy_grubaa64_efi()
 copy_bond_conf()
-copy_i40e_driver()
 copy_cube_tools()
 create_virtio_driver_directory()
 set_max_performance()
