@@ -47,7 +47,9 @@ def test_hostdev_has_no_emulated_model():
     assert xml.find('driver').get('name') == 'vfio'
 
 
-def test_zstac_90099_attach_sriov_bond_syncs_vf_mac_and_slave_alias():
+@pytest.mark.parametrize('appliance', [False, True])
+@pytest.mark.parametrize('bond', [False, True])
+def test_zstac_90099_attach_vf_mac_and_slave_alias(appliance, bond):
     import importlib.util
     from pathlib import Path
     from unittest.mock import MagicMock
@@ -58,7 +60,8 @@ def test_zstac_90099_attach_sriov_bond_syncs_vf_mac_and_slave_alias():
     real_xmlobject = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(real_xmlobject)
 
-    domain_xml = "<domain type='kvm'><name>vr</name><uuid>22222222222222222222222222222222</uuid><devices></devices></domain>"
+    channel = "<channel><target name='applianceVm.vport'/></channel>" if appliance else ""
+    domain_xml = "<domain><devices><channel><target name='org.qemu.guest_agent.0'/></channel>%s</devices></domain>" % channel
     vm = vm_plugin.Vm()
     vm.uuid = '22222222222222222222222222222222'
     vm.state = vm_plugin.Vm.VM_STATE_RUNNING
@@ -77,7 +80,7 @@ def test_zstac_90099_attach_sriov_bond_syncs_vf_mac_and_slave_alias():
             'nicInternalName': 'vnic10.2',
             'type': 'VF',
             'pciDeviceAddress': '0000:3b:02.0',
-            'extraPciDeviceAddresses': ['0000:af:02.0'],
+            'extraPciDeviceAddresses': ['0000:af:02.0'] if bond else [],
             'isolated': False,
             'cleanTraffic': False,
         }
@@ -92,18 +95,22 @@ def test_zstac_90099_attach_sriov_bond_syncs_vf_mac_and_slave_alias():
          patch('kvmagent.plugins.vm_plugin.bash.bash_roe', side_effect=lambda c: (bash_calls.append(c) or 0, '', '')):
         vm._attach_nic(cmd)
 
-    assert bash_calls == [
+    expected = [
         'ip link set enp59s0f0 vf 0 mac fa:16:3e:88:99:aa',
         'ip link set enp175s0f0 vf 1 mac fa:16:3e:88:99:aa',
     ]
-    assert vm.domain.attachDeviceFlags.call_count == 2
+    count = 2 if bond else 1
+    assert bash_calls == (expected[:count] if appliance else [])
+    assert vm.domain.attachDeviceFlags.call_count == count
     primary_xml = vm_plugin.etree.fromstring(vm.domain.attachDeviceFlags.call_args_list[0][0][0])
-    slave_xml = vm_plugin.etree.fromstring(vm.domain.attachDeviceFlags.call_args_list[1][0][0])
     assert primary_xml.find('alias').get('name') == 'net2'
-    assert slave_xml.find('alias').get('name') == 'net2-slave1'
+    if bond:
+        slave_xml = vm_plugin.etree.fromstring(vm.domain.attachDeviceFlags.call_args_list[1][0][0])
+        assert slave_xml.find('alias').get('name') == 'ua-net2-slave1'
 
 
-def test_zstac_89956_reboot_reapplies_hostdev_vf_macs_before_start():
+@pytest.mark.parametrize('appliance', [False, True])
+def test_zstac_89956_reboot_reapplies_only_appliance_vf_macs_before_start(appliance):
     import importlib.util
     from pathlib import Path
     from types import SimpleNamespace
@@ -119,6 +126,7 @@ def test_zstac_89956_reboot_reapplies_hostdev_vf_macs_before_start():
       <uuid>33333333333333333333333333333333</uuid>
       <os><type>hvm</type><boot dev='hd'/></os>
       <devices>
+        <channel><target name='%s'/></channel>
         <interface type='bridge'>
           <mac address='fa:16:3e:00:00:01'/>
           <source bridge='br_eth0'/>
@@ -134,7 +142,7 @@ def test_zstac_89956_reboot_reapplies_hostdev_vf_macs_before_start():
         </interface>
       </devices>
     </domain>
-    """.strip()
+    """.strip() % ('applianceVm.vport' if appliance else 'org.qemu.guest_agent.0')
 
     vm = vm_plugin.Vm()
     vm.uuid = '33333333333333333333333333333333'
@@ -155,12 +163,12 @@ def test_zstac_89956_reboot_reapplies_hostdev_vf_macs_before_start():
          patch('kvmagent.plugins.vm_plugin.bash.bash_roe', side_effect=lambda c: (events.append(c) or 0, '', '')):
         vm.reboot(cmd)
 
-    assert events == [
+    assert events == ([
         'stop',
         'ip link set enp59s0f0 vf 0 mac fa:16:3e:77:88:99',
         'ip link set enp175s0f0 vf 1 mac fa:16:3e:77:88:99',
         'start',
-    ]
+    ] if appliance else ['stop', 'start'])
 
 
 def test_same_mac_multi_nic_device_info_update_and_detach():

@@ -3806,8 +3806,15 @@ class Vm(object):
             raise kvmagent.KvmError('unable to start vm[uuid:%s, name:%s], vm state is not changing to '
                                     'paused after %s seconds' % (self.uuid, self.get_name(), timeout))
 
-    def _sync_domain_vf_nic_macs(self):
+    def _has_appliance_vm_channel(self):
+        # Attach and reboot lack isApplianceVm. ApplianceVmKvmBackend adds this channel at startup.
         if self.domain_xmlobject is None or not hasattr(self.domain_xmlobject, 'devices'):
+            return False
+        return any(getattr(getattr(channel, 'target', None), 'name_', None) == 'applianceVm.vport'
+                   for channel in self.domain_xmlobject.devices.get_child_node_as_list('channel'))
+
+    def _sync_domain_vf_nic_macs(self):
+        if not self._has_appliance_vm_channel():
             return
         for iface in self.domain_xmlobject.devices.get_child_node_as_list('interface'):
             if getattr(iface, 'type_', None) != 'hostdev':
@@ -6718,11 +6725,13 @@ class Vm(object):
         if len(addresses) != 2 or len(set(normalize_pci_address(a) for a in addresses)) != 2:
             raise Exception('VF bond requires exactly two different PCI devices')
         existing = set(a for a in addresses if self._vf_device_xml(a) is not None)
+        is_appliance_vm = self._has_appliance_vm_channel()
         try:
             for index, address in enumerate(addresses):
                 if address in existing:
                     continue
-                Vm._set_vf_mac(address, cmd.nic.mac)
+                if is_appliance_vm:
+                    Vm._set_vf_mac(address, cmd.nic.mac)
                 subcmd = jsonobject.loads(jsonobject.dumps(cmd))
                 subcmd.nic.pciDeviceAddress = address
                 subcmd.nic.extraPciDeviceAddresses = []
@@ -6821,8 +6830,7 @@ class Vm(object):
                     cmd.nic.pci.function = '0x0'
                     logger.debug('assigned PCI slot 0x%02x to nic to avoid conflict with qemu:commandline devices' % free_slot)
 
-            # Sync host PF VF MAC before hotplugging VF / bond slave VFs
-            if cmd.nic.type == 'VF' and cmd.nic.pciDeviceAddress is not None:
+            if cmd.nic.type == 'VF' and cmd.nic.pciDeviceAddress is not None and self._has_appliance_vm_channel():
                 Vm._sync_vf_nic_mac_for_nic(cmd.nic)
 
             # Attach main nic
@@ -8606,7 +8614,8 @@ class Vm(object):
             brMode = cmd.addons['brMode'] if cmd.addons else None
 
             for index, nic in enumerate(cmd.nics):
-                if nic.type == 'VF' and nic.pciDeviceAddress is not None:
+                # Prewriting a UserVm MAC makes libvirt restore it to the idle VF on release.
+                if cmd.isApplianceVm and nic.type == 'VF' and nic.pciDeviceAddress is not None:
                     Vm._sync_vf_nic_mac_for_nic(nic)
                 if nic.type in ovs.OvsDpdkSupportVnic:
                     ovsctl = ovs.getOvsCtl(with_dpdk=True)
