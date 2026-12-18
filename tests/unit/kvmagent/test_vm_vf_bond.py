@@ -3,7 +3,6 @@ import copy
 from unittest.mock import MagicMock
 
 import pytest
-from lxml import etree
 from kvmagent.plugins import vm_plugin as plugin
 from zstacklib.utils import jsonobject
 
