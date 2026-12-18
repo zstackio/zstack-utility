@@ -1300,7 +1300,7 @@ class TestMevocoApplyUserdataInternals:
             assert fd.read() == "#cloud-config\nhostname: 测试虚机\n"
         macs_index_path = os.path.join(userdata_root, "meta-data", "network", "interfaces", "macs", "index.html")
         with open(macs_index_path, encoding="utf-8") as fd:
-            assert fd.read() == "fa:16:3e:00:00:01/\n"
+            assert fd.read() == "fa:16:3e:00:00:01\n"
 
     def test_lighttpd_rewrite_rules_reject_arbitrary_ip_and_default_paths(self, tmp_path: object):
         import re
