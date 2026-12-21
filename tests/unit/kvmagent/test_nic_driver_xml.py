@@ -38,6 +38,44 @@ def test_vhost_backend_preserves_virtio(backend):
     assert xml.find('model').get('type') == 'virtio'
 
 
+def test_dpdk_single_queue_restore_does_not_change_boot_ring_defaults():
+    device = nic('dpdkvhostuserclient', 'virtio')
+    device.uuid = 'dpdk-nic'
+    current = vm_plugin.etree.fromstring('<domain><devices/></domain>')
+    iface = vm_plugin.Vm._build_interface_xml(device, vhostSrcPath='/new', action='Update')
+    current.find('devices').append(iface)
+    defaults = {'rx_queue_size': '1024', 'tx_queue_size': '1024'}
+    assert iface.find('driver').attrib == defaults
+    saved = vm_plugin.etree.fromstring(vm_plugin.etree.tostring(current))
+    old = saved.find('devices/interface')
+    old.remove(old.find('driver'))
+    vm = vm_plugin.Vm.__new__(vm_plugin.Vm)
+    assert vm._patch_vhost_user_queues(current, saved, [device], [device])
+    assert iface.find('driver') is None
+    assert not vm._patch_vhost_user_queues(current, saved, [device], [device])
+    rebuilt = vm_plugin.Vm._build_interface_xml(device, vhostSrcPath='/new', action='Update')
+    assert rebuilt.find('driver').attrib == defaults
+
+
+def test_dpdk_restore_uses_saved_single_queue_ring_sizes_and_current_socket():
+    device = nic('dpdkvhostuserclient', 'virtio')
+    device.uuid = 'dpdk-nic'
+    saved = vm_plugin.etree.fromstring('<domain><devices/></domain>')
+    current = vm_plugin.etree.fromstring('<domain><devices/></domain>')
+    device.vHostAddOn.rxBufferSize = 512
+    saved.find('devices').append(vm_plugin.Vm._build_interface_xml(device, vhostSrcPath='/old', action='Update'))
+    device.vHostAddOn.rxBufferSize = 1024
+    device.vHostAddOn.queueNum = 8
+    current.find('devices').append(vm_plugin.Vm._build_interface_xml(device, vhostSrcPath='/new', action='Update'))
+    iface = current.find('devices/interface')
+    assert iface.find('driver').get('queues') == '8'
+    vm = vm_plugin.Vm.__new__(vm_plugin.Vm)
+    assert vm._patch_vhost_user_queues(current, saved, [device], [device])
+    assert iface.find('driver').attrib == {'rx_queue_size': '512', 'tx_queue_size': '1024'}
+    assert iface.find('source').get('path') == '/new'
+    assert device.vHostAddOn.queueNum == 8
+
+
 def test_hostdev_has_no_emulated_model():
     device = nic('VF', None)
     device.pciDeviceAddress = '0000:01:00.0'

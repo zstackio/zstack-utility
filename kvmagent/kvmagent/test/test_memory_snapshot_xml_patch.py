@@ -15,6 +15,9 @@ class TestMemorySnapshotXmlPatch(unittest.TestCase):
             cls.source = f.read()
         cls.tree = ast.parse(cls.source)
         cls.vm = cls._load_vm_xml_patch_helpers()
+        cls.vm._patch_video_xml_from_saved_image = Mock()
+        cls.vm._remove_legacy_virtio_blk_discard_if_absent_in_saved_image = Mock()
+        cls.vm._patch_legacy_numa_memory_backing_from_saved_image = Mock()
 
     @classmethod
     def _load_vm_xml_patch_helpers(cls):
@@ -195,7 +198,7 @@ class TestMemorySnapshotXmlPatch(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'original restore error'):
             vm.restore('/snapshot')
         self.assertEqual(original, vm.domain_xml)
-        self.conn.defineXML.assert_called_once_with(original)
+        self.conn.defineXML.assert_not_called()
 
     def test_malformed_saved_xml_keeps_original(self):
         vm = self.vm()
