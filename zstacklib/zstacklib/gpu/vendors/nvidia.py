@@ -488,25 +488,20 @@ class NVIDIA(GPUBase):
         vgpus = []
         current_vgpu = None
 
-        for line in output.split('\n'):
-            line = line.rstrip()
-            if not line:
+        for line in output.splitlines():
+            key, separator, value = line.partition(':')
+            if not separator:
                 continue
 
-            # Detect vGPU section start
-            if 'vGPU ID:' in line:
+            # nvidia-smi pads field names to align the colons on some drivers.
+            key = key.strip()
+            value = value.strip()
+            if key == 'vGPU ID':
                 if current_vgpu:
                     vgpus.append(current_vgpu)
                 current_vgpu = {}
-                continue
-
-            # Parse key-value pairs
-            if current_vgpu is not None and ':' in line:
-                key, _, value = line.partition(':')
-                key = key.strip()
-                value = value.strip()
-                if key and value:
-                    current_vgpu[key] = value
+            elif current_vgpu is not None and key and value:
+                current_vgpu[key] = value
 
         if current_vgpu:
             vgpus.append(current_vgpu)
