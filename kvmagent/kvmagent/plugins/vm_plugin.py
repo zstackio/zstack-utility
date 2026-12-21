@@ -1840,6 +1840,32 @@ def is_libvirt_support_migrate_with_bitmap(version):
 def is_libvirt_support_blockdev(version):
     return NumericVersion(version) > NumericVersion('6.0.0')
 
+LIBVIRT_VHOSTUSER_MTU_UPSTREAM_MIN_VERSION = '11.5.0'
+LIBVIRT_VHOSTUSER_MTU_EL8_VERSION = '8.0.0'
+LIBVIRT_VHOSTUSER_MTU_EL8_MIN_RELEASE = '175'
+
+def is_libvirt_support_vhostuser_mtu():
+    # ZSTAC-90594: libvirt < 11.5.0 calls virNetDevSetMTU on vhostuser ifname (no host netdev)
+    # unless patched (Helix 8.4 / EL8 zs-libvirt >= 8.0.0-175).
+    try:
+        libvirt_version, libvirt_release = linux.get_libvirt_rpm_info()
+        if libvirt_version != '' and libvirt_release != '':
+            ver = NumericVersion(libvirt_version)
+            if ver >= NumericVersion(LIBVIRT_VHOSTUSER_MTU_UPSTREAM_MIN_VERSION):
+                return True
+            if (ver == NumericVersion(LIBVIRT_VHOSTUSER_MTU_EL8_VERSION)
+                    and NumericVersion(libvirt_release) >= NumericVersion(LIBVIRT_VHOSTUSER_MTU_EL8_MIN_RELEASE)):
+                return True
+            return False
+    except Exception as err:
+        logger.warn("failed to parse libvirt rpm info for vhostuser mtu check: %s" % err)
+
+    try:
+        return NumericVersion(get_libvirt_version()) >= NumericVersion(LIBVIRT_VHOSTUSER_MTU_UPSTREAM_MIN_VERSION)
+    except Exception as err:
+        logger.warn("failed to parse libvirt version for vhostuser mtu check: %s" % err)
+        return False
+
 def block_device_use_block_type():
     return user_specify_driver() or not file_type_support_block_device()
 
@@ -8985,8 +9011,9 @@ class Vm(object):
             e(interface, 'alias', None, {'name': alias_value})
 
         if (iftype not in ('hostdev', 'direct') and nic.type not in ovs.OvsDpdkSupportVnic
-                and nic.type != 'dpdkvhostuserclient' and nic.mtu is not None):
-            e(interface, 'mtu', None, attrib={'size': '%d' % nic.mtu})
+                and getattr(nic, 'mtu', None) is not None and int(nic.mtu) > 0
+                and (nic.type != 'dpdkvhostuserclient' or is_libvirt_support_vhostuser_mtu())):
+            e(interface, 'mtu', None, attrib={'size': '%d' % int(nic.mtu)})
 
         # logger.warn("nic.state : [%s]" % nic.state)
         if hasattr(nic, 'state') and nic.state == 'disable' :

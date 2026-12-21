@@ -458,7 +458,9 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
 
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
             vm_uuid = cmd.nicVmInstanceUuidMap.__dict__.get(nicName, None)
-            vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall, ifaceId=self._get_iface_id(cmd, nicName))
+            vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall,
+                          ifaceId=self._get_iface_id(cmd, nicName),
+                          mtu=self._get_mtu(cmd, nicName))
         rsp = OvnAddPortResponse()
 
         return jsonobject.dumps(rsp)
@@ -621,8 +623,13 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
                 vsctl.delVnic(localVnic)
 
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
+            explicit_mtu = self._get_mtu(cmd, nicName)
             if nicName not in localVnics:
-                vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False, ifaceId=self._get_iface_id(cmd, nicName))
+                vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False,
+                              ifaceId=self._get_iface_id(cmd, nicName),
+                              mtu=explicit_mtu)
+            elif explicit_mtu is not None:
+                vsctl.ensureVnicMtu(nicName, mtu=explicit_mtu)
 
         return jsonobject.dumps(rsp)
 
@@ -637,6 +644,16 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
         if iface_id is None or str(iface_id).strip() == "":
             return None
         return ovn.normalizeInterfaceId(iface_id)
+
+    def _get_mtu(self, cmd, nicName):
+        mtu_map = getattr(cmd, "mtuMap", None)
+        raw_mtu = None
+        if mtu_map is not None:
+            if isinstance(mtu_map, dict):
+                raw_mtu = mtu_map.get(nicName, None)
+            else:
+                raw_mtu = getattr(mtu_map, "__dict__", {}).get(nicName, None)
+        return ovn.normalizeMtu(raw_mtu)
 
     @kvmagent.replyerror
     @bash.in_bash

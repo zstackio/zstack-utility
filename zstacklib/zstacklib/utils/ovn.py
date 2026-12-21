@@ -38,6 +38,20 @@ LACP_MODE_PASSIVE = "passive"
 SAFE_IFACE_ID = re.compile(r'^[A-Za-z0-9_.:-]+$')
 
 
+def normalizeMtu(mtu):
+    if mtu is None or str(mtu).strip() == "":
+        return None
+    if isinstance(mtu, bool):
+        raise ValueError("invalid mtu: %s" % mtu)
+    try:
+        value = int(str(mtu).strip())
+    except (TypeError, ValueError):
+        raise ValueError("invalid mtu: %s" % mtu)
+    if value <= 0:
+        raise ValueError("invalid mtu: %s" % mtu)
+    return value
+
+
 def getInterfaceId(nicName, nicUuid, ifaceId=None):
     if ifaceId is not None and str(ifaceId).strip() != "":
         return normalizeInterfaceId(ifaceId)
@@ -393,34 +407,61 @@ class VsCtl(object):
 
     @bash.in_bash
     def addVnic(self, nicName, nicUuid, vmUuid, reinstall=False, brName="br-int", nicType="dpdkvhostuserclient",
-                ifaceId=None):
+                ifaceId=None, mtu=None):
         try:
             if vmUuid is not None and vmUuid.strip() != "":
                 vmUuid = vmUuid.replace('-', '')
             srcPath = OVS_DPDK_SRC_PATH + nicName
             interfaceId = getInterfaceId(nicName, nicUuid, ifaceId)
             safeInterfaceId = shlex.quote(str(interfaceId))
+            mtuClause = ""
+            if nicType == "dpdkvhostuserclient":
+                normalizedMtu = normalizeMtu(mtu)
+                if normalizedMtu is not None:
+                    mtuClause = " -- set Interface {nicName} mtu_request={mtu}".format(
+                        nicName=nicName, mtu=normalizedMtu)
             if reinstall:
                 cmd = '{cmd} del-port {brName} {nicName}; ' \
                       '{cmd} add-port {brName} {nicName} ' \
                       '-- set Interface {nicName} type={nicType} options:vhost-server-path={srcPath} ' \
                       '-- set interface {nicName} external-ids:iface-id={interfaceId} ' \
-                      '-- set interface {nicName} external-ids:vm-uuid={vmUuid}'.format(
+                      '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{mtuClause}'.format(
                     cmd=CtlBin, brName=brName, nicName=nicName, nicType=nicType, srcPath=srcPath,
-                    vmUuid=vmUuid, interfaceId=safeInterfaceId)
+                    vmUuid=vmUuid, interfaceId=safeInterfaceId, mtuClause=mtuClause)
             else:
                 cmd = CtlBin + '--may-exist add-port {brName} {nicName} ' \
                                '-- set Interface {nicName} type={nicType} options:vhost-server-path={srcPath} ' \
                                '-- set interface {nicName} external-ids:iface-id={interfaceId} ' \
-                               '-- set interface {nicName} external-ids:vm-uuid={vmUuid}'.format(
+                               '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{mtuClause}'.format(
                     brName=brName, nicName=nicName, nicType=nicType, srcPath=srcPath,
-                    vmUuid=vmUuid, interfaceId=safeInterfaceId)
+                    vmUuid=vmUuid, interfaceId=safeInterfaceId, mtuClause=mtuClause)
             bash.bash_r(cmd)
         except ValueError:
             raise
         except Exception as err:
             logger.error(
                 "Add port {} for bridge {} failed. {}".format(nicName, brName, err))
+
+    @bash.in_bash
+    def ensureVnicMtu(self, nicName, mtu):
+        normalizedMtu = normalizeMtu(mtu)
+        if normalizedMtu is None:
+            return
+        try:
+            r, ifaceType, _ = bash.bash_roe(
+                CtlBin + "--if-exists get Interface {nicName} type".format(nicName=nicName))
+            if r != 0 or ifaceType.strip().strip('"') != "dpdkvhostuserclient":
+                return
+            r, currentMtu, _ = bash.bash_roe(
+                CtlBin + "--if-exists get Interface {nicName} mtu_request".format(nicName=nicName))
+            if r == 0 and currentMtu.strip().strip('"') == str(normalizedMtu):
+                return
+            bash.bash_r(
+                CtlBin + "set Interface {nicName} mtu_request={mtu}".format(
+                    nicName=nicName, mtu=normalizedMtu))
+        except Exception as err:
+            logger.error(
+                "Ensure mtu_request={} for port {} failed. {}".format(normalizedMtu, nicName, err))
 
     @bash.in_bash
     def delVnic(self, nicName, brName="br-int"):
