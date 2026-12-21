@@ -20,6 +20,7 @@ class MemorySnapshotXmlFixture(unittest.TestCase):
                 methods = [copy.deepcopy(method) for method in node.body
                            if isinstance(method, ast.FunctionDef) and method.name in
                            ('restore', '_patch_cpu_xml_from_saved_image', '_patch_xml_from_saved_image',
+                            '_patch_numa_memory_backing_from_saved_image',
                             '_patch_cpu_from_saved_image', '_patch_vcpus_from_saved_image',
                             '_patch_memory_devices_from_saved_image', '_patch_vhost_user_queues')]
                 break
@@ -27,21 +28,20 @@ class MemorySnapshotXmlFixture(unittest.TestCase):
         cls.logger = Mock()
         namespace = {
             'etree': etree,
+            'HOST_ARCH': 'x86_64',
             'logger': cls.logger,
             'kvmagent': types.SimpleNamespace(KvmError=RuntimeError),
             'LibvirtAutoReconnect': lambda fn: lambda *args: fn(cls.conn, *args),
         }
         vm_class = ast.ClassDef(name='Vm', bases=[], keywords=[],
                                 body=methods, decorator_list=[])
-        pci_helpers = [item for item in tree.body if isinstance(item, ast.FunctionDef)
-                       and item.name in ('normalize_pci_attrs', '_normalize_hex_component')]
-        module = ast.Module(body=pci_helpers + [vm_class], type_ignores=[])
+        helpers = [item for item in tree.body if isinstance(item, ast.FunctionDef)
+                   and item.name in ('e', 'normalize_pci_attrs', '_normalize_hex_component')]
+        module = ast.Module(body=helpers + [vm_class], type_ignores=[])
         ast.fix_missing_locations(module)
         exec(compile(module, '<vm_plugin_cpu_xml_patch>', 'exec'), namespace)
         cls.vm = namespace['Vm']
-        # These independent patches read libvirt separately and are outside this fixture.
         cls.vm._remove_legacy_virtio_blk_discard_if_absent_in_saved_image = Mock()
-        cls.vm._patch_legacy_numa_memory_backing_from_saved_image = Mock()
 
     def setUp(self):
         self.conn.reset_mock(side_effect=True)
@@ -91,6 +91,23 @@ class TestDpdkSnapshot(MemorySnapshotXmlFixture):
         self.conn.restoreFlags.assert_called_once_with('/snapshot', self.instance.domain_xml)
         self.conn.defineXML.assert_called_once_with(self.instance.domain_xml)
         self.assertFalse(self.instance._patch_vhost_user_queues(root, etree.fromstring(saved), [self.nic], self.cmd.nics))
+
+    def test_queue_and_numa_restore_survive_cpu_patch_failure(self):
+        numa = "<cpu><numa><cell id='0' cpus='0' memory='524288'/></numa></cpu>"
+        backing = "<memoryBacking><source type='anonymous'/></memoryBacking>"
+        self.instance.domain_xml = self.xml(self.driver).replace('<devices>', numa + '<devices>')
+        self.conn.saveImageGetXMLDesc.return_value = self.xml().replace('<devices>', numa + backing + '<devices>')
+        self.instance._patch_cpu_from_saved_image = Mock(side_effect=RuntimeError('CPU patch failed'))
+
+        self.instance.restore('/snapshot', self.cmd)
+
+        self.conn.saveImageGetXMLDesc.assert_called_once_with('/snapshot', 0)
+        self.instance._patch_cpu_from_saved_image.assert_called_once()
+        restored = etree.fromstring(self.instance.domain_xml)
+        self.assertIsNone(restored.find('devices/interface/driver'))
+        self.assertIsNotNone(restored.find("memoryBacking/source[@type='anonymous']"))
+        self.conn.defineXML.assert_called_once_with(self.instance.domain_xml)
+        self.conn.restoreFlags.assert_called_once_with('/snapshot', self.instance.domain_xml)
 
     def test_duplicate_command_mac_and_inconsistent_current_queues_are_rejected(self):
         self.conn.saveImageGetXMLDesc.return_value = self.xml()
