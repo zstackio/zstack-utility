@@ -9310,15 +9310,24 @@ host side snapshot files chian:
     @kvmagent.replyerror
     def query_block_job_status(self, req):
         cmd = jsonobject.loads(req[http.REQUEST_BODY])
-        rsp = kvmagent.AgentResponse()
-        for i in range(0, 6):
-            _, err = execute_qmp_command(cmd.vmUuid, '{"execute":"query-block-jobs"}')
-            if err:
+        rsp = QueryBlockJobStatusResponse()
+        # QMP can briefly return an empty list just after a job is created.
+        for attempt in range(6):
+            if attempt:
+                time.sleep(0.5)
+            block_jobs, err = execute_qmp_command(cmd.vmUuid, '{"execute":"query-block-jobs"}')
+            if err or block_jobs is None:
                 rsp.success = False
                 rsp.error = "Failed to query block jobs, report error"
                 return jsonobject.dumps(rsp)
-            time.sleep(0.5)
+            if block_jobs:
+                break
 
+        rsp.status = 'completed'
+        for status in ('running', 'ready'):
+            if any(job.get('status') == status for job in block_jobs):
+                rsp.status = status
+                break
         return jsonobject.dumps(rsp)
 
     @kvmagent.replyerror
