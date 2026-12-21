@@ -3372,8 +3372,10 @@ def _build_ceph_disk_xml_for_migration(disk, volume):
     configured_monitors = [(mon.hostname, str(mon.port)) for mon in volume.monInfo]
     monitors_changed = current_monitors != set(configured_monitors)
 
-    auth = disk.find('auth')
-    secret = disk.find('auth/secret')
+    auth_parent_path = 'source' if disk.find('source/auth') is not None else '.'
+    auth_parent = disk.find(auth_parent_path)
+    auth = auth_parent.find('auth')
+    secret = auth_parent.find('auth/secret')
     if volume.secretUuid:
         auth_matches = (
             auth is not None and auth.get('username') == 'zstack'
@@ -3394,10 +3396,11 @@ def _build_ceph_disk_xml_for_migration(disk, volume):
         for hostname, port in configured_monitors:
             e(source, 'host', attrib={'name': hostname, 'port': port})
     if not auth_matches:
-        for auth in new_disk.findall('auth'):
-            new_disk.remove(auth)
+        auth_parent = new_disk.find(auth_parent_path)
+        for auth in auth_parent.findall('auth'):
+            auth_parent.remove(auth)
         if volume.secretUuid:
-            auth = e(new_disk, 'auth', attrib={'username': 'zstack'})
+            auth = e(auth_parent, 'auth', attrib={'username': 'zstack'})
             e(auth, 'secret', attrib={'type': 'ceph', 'uuid': volume.secretUuid})
     return new_disk
 
