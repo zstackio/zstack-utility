@@ -48,6 +48,7 @@ class VmHostFileChangedCmd(object):
         self.hostUuid = None   # type: str
         self.vmUuid = None     # type: str
         self.types = None      # type: list
+        self.stopped = False
 
 
 class _VmHostFileMonitorEntry(object):
@@ -59,6 +60,9 @@ class _VmHostFileMonitorEntry(object):
         self.md5_cache = {}         # type: dict
         # consecutive number of scans in which this VM was not active
         self.miss_count = 0         # type: int
+        self.stopped = False
+        self.report_done = threading.Event()
+        self.report_done.set()
 
 
 class _VmHostFileChangeEntry(object):
@@ -89,6 +93,45 @@ class VmHostFileMonitor(object):
         with self._lock:
             self._entries[vm_uuid] = _VmHostFileMonitorEntry(vm_uuid, host_uuid, types)
         logger.debug('vm host file monitor: added vm[uuid:%s] types=%s' % (vm_uuid, types))
+
+    def stop_vm(self, vm_uuid, host_uuid=None, url=None):
+        with self._lock:
+            entry = self._entries.get(vm_uuid)
+            if entry:
+                if url and entry.stopped:
+                    return
+                entry.stopped = True
+
+        def wait_for_report():
+            if entry and not entry.report_done.wait(5):
+                logger.warn('vm host file report still pending at stop for vm[uuid:%s]' % vm_uuid)
+
+        # Platform stop waits here before resource release. Never wait on the libvirt event thread.
+        if not url:
+            wait_for_report()
+            return
+
+        @thread.AsyncThread
+        def report_stopped():
+            wait_for_report()
+            with self._lock:
+                if self._entries.get(vm_uuid) is not entry:
+                    return
+            cmd = VmHostFileChangedCmd()
+            cmd.hostUuid = host_uuid
+            cmd.vmUuid = vm_uuid
+            cmd.stopped = True
+            http.json_dump_post(url, cmd, {'commandpath': KVM_REPORT_VM_HOST_FILE_CHANGED})
+
+        report_stopped()
+
+    def resume_vm(self, vm_uuid):
+        with self._lock:
+            entry = self._entries.get(vm_uuid)
+            if entry and entry.stopped:
+                new_entry = _VmHostFileMonitorEntry(vm_uuid, entry.host_uuid, entry.types)
+                new_entry.md5_cache = entry.md5_cache.copy()
+                self._entries[vm_uuid] = new_entry
 
     def start(self):
         with self._lock:
@@ -152,20 +195,13 @@ class VmHostFileMonitor(object):
                              'removed from monitoring' % (uid, MISS_COUNT_THRESHOLD))
                 entries_snapshot.pop(uid, None)
 
-        # check surviving entries
+        # Keep inactive entries for quick restarts, but never sample stopped files.
         for vm_uuid, entry in entries_snapshot.items():
+            if vm_uuid not in active_uuids or entry.stopped or not entry.report_done.is_set():
+                continue
             changed_entries = self._detect_changes(entry)
             if changed_entries:
                 self._report_change(entry, changed_entries)
-
-    def _update_md5_cache(self, vm_uuid, entries):
-        # type: (str, list[_VmHostFileChangeEntry]) -> None
-        with self._lock:
-            entry = self._entries.get(vm_uuid)
-            if not entry:
-                return
-            for change_entry in entries:
-                entry.md5_cache[change_entry.path] = change_entry.current_md5
 
     def _resolve_path(self, vm_uuid, file_type):
         # type: (str, str) -> str | None
@@ -191,7 +227,7 @@ class VmHostFileMonitor(object):
 
             if path not in entry.md5_cache:
                 # first time: record baseline, do not report
-                self._update_md5_cache(entry.vm_uuid, [_VmHostFileChangeEntry(t, path, current_md5)])
+                entry.md5_cache[path] = current_md5
                 continue
 
             prev_md5 = entry.md5_cache[path]
@@ -210,9 +246,13 @@ class VmHostFileMonitor(object):
 
         @thread.AsyncThread
         def _do_report():
-            if not self._report_semaphore.acquire(blocking=False):
-                logger.debug('too many reporting threads, report in next scanning')
-                return
+            with self._lock:
+                if self._entries.get(entry.vm_uuid) is not entry or entry.stopped or not entry.report_done.is_set():
+                    return
+                if not self._report_semaphore.acquire(blocking=False):
+                    logger.debug('too many reporting threads, report in next scanning')
+                    return
+                entry.report_done.clear()
 
             try:
                 cmd = VmHostFileChangedCmd()
@@ -221,9 +261,12 @@ class VmHostFileMonitor(object):
                 cmd.types = [e.type for e in changed_entries]
                 logger.debug('vm host file monitor: reporting change for vm[uuid:%s] types=%s to %s'
                             % (entry.vm_uuid, cmd.types, url))
-                http.json_dump_post(url, cmd, {'commandpath': KVM_REPORT_VM_HOST_FILE_CHANGED})
-                self._update_md5_cache(entry.vm_uuid, changed_entries)
+                ack = http.json_dump_post(url, cmd, {'commandpath': KVM_REPORT_VM_HOST_FILE_CHANGED}, fail_soon=True)
+                if ack == 'true':
+                    for change in changed_entries:
+                        entry.md5_cache[change.path] = change.current_md5
             finally:
+                entry.report_done.set()
                 self._report_semaphore.release()
 
         _do_report()
@@ -240,6 +283,14 @@ def register_get_active_vms(func):
 def add_monitor(vm_uuid, host_uuid, types, report_url=None):
     # type: (str, str, list, str) -> None
     _monitor.add_monitor(vm_uuid, host_uuid, types, report_url)
+
+
+def stop_vm(vm_uuid, host_uuid=None, url=None):
+    _monitor.stop_vm(vm_uuid, host_uuid, url)
+
+
+def resume_vm(vm_uuid):
+    _monitor.resume_vm(vm_uuid)
 
 
 def start_monitor():
