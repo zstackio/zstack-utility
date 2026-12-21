@@ -52,6 +52,20 @@ def normalizeTxSteering(txSteering):
     return mode
 
 
+def normalizeMtu(mtu):
+    if mtu is None or str(mtu).strip() == "":
+        return None
+    if isinstance(mtu, bool):
+        raise ValueError("invalid mtu: %s" % mtu)
+    try:
+        value = int(str(mtu).strip())
+    except (TypeError, ValueError):
+        raise ValueError("invalid mtu: %s" % mtu)
+    if value <= 0:
+        raise ValueError("invalid mtu: %s" % mtu)
+    return value
+
+
 def getInterfaceId(nicName, nicUuid, ifaceId=None):
     if ifaceId is not None and str(ifaceId).strip() != "":
         return normalizeInterfaceId(ifaceId)
@@ -357,7 +371,7 @@ class VsCtl(object):
 
     @bash.in_bash
     def addVnic(self, nicName, nicUuid, vmUuid, reinstall=False, brName="br-int", nicType="dpdkvhostuserclient",
-                ifaceId=None, txSteering=TX_STEERING_HASH):
+                ifaceId=None, txSteering=TX_STEERING_HASH, mtu=None):
         try:
             if vmUuid is not None and vmUuid.strip() != "":
                 vmUuid = vmUuid.replace('-', '')
@@ -365,25 +379,32 @@ class VsCtl(object):
             interfaceId = getInterfaceId(nicName, nicUuid, ifaceId)
             safeInterfaceId = shlex.quote(str(interfaceId))
             txSteeringClause = ""
+            mtuClause = ""
             if nicType == "dpdkvhostuserclient":
                 mode = normalizeTxSteering(txSteering)
                 txSteeringClause = " -- set Interface {nicName} other_config:tx-steering={txSteering}".format(
                     nicName=nicName, txSteering=mode)
+                normalizedMtu = normalizeMtu(mtu)
+                if normalizedMtu is not None:
+                    mtuClause = " -- set Interface {nicName} mtu_request={mtu}".format(
+                        nicName=nicName, mtu=normalizedMtu)
             if reinstall:
                 cmd = '{cmd} del-port {brName} {nicName}; ' \
                       '{cmd} add-port {brName} {nicName} ' \
                       '-- set Interface {nicName} type={nicType} options:vhost-server-path={srcPath} ' \
                       '-- set interface {nicName} external-ids:iface-id={interfaceId} ' \
-                      '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{txSteeringClause}'.format(
+                      '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{txSteeringClause}{mtuClause}'.format(
                     cmd=CtlBin, brName=brName, nicName=nicName, nicType=nicType, srcPath=srcPath,
-                    vmUuid=vmUuid, interfaceId=safeInterfaceId, txSteeringClause=txSteeringClause)
+                    vmUuid=vmUuid, interfaceId=safeInterfaceId, txSteeringClause=txSteeringClause,
+                    mtuClause=mtuClause)
             else:
                 cmd = CtlBin + '--may-exist add-port {brName} {nicName} ' \
                                '-- set Interface {nicName} type={nicType} options:vhost-server-path={srcPath} ' \
                                '-- set interface {nicName} external-ids:iface-id={interfaceId} ' \
-                               '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{txSteeringClause}'.format(
+                               '-- set interface {nicName} external-ids:vm-uuid={vmUuid}{txSteeringClause}{mtuClause}'.format(
                     brName=brName, nicName=nicName, nicType=nicType, srcPath=srcPath,
-                    vmUuid=vmUuid, interfaceId=safeInterfaceId, txSteeringClause=txSteeringClause)
+                    vmUuid=vmUuid, interfaceId=safeInterfaceId, txSteeringClause=txSteeringClause,
+                    mtuClause=mtuClause)
             bash.bash_r(cmd)
         except ValueError:
             raise
@@ -409,6 +430,27 @@ class VsCtl(object):
         except Exception as err:
             logger.error(
                 "Ensure tx-steering={} for port {} failed. {}".format(mode, nicName, err))
+
+    @bash.in_bash
+    def ensureVnicMtu(self, nicName, mtu):
+        normalizedMtu = normalizeMtu(mtu)
+        if normalizedMtu is None:
+            return
+        try:
+            r, ifaceType, _ = bash.bash_roe(
+                CtlBin + "--if-exists get Interface {nicName} type".format(nicName=nicName))
+            if r != 0 or ifaceType.strip().strip('"') != "dpdkvhostuserclient":
+                return
+            r, currentMtu, _ = bash.bash_roe(
+                CtlBin + "--if-exists get Interface {nicName} mtu_request".format(nicName=nicName))
+            if r == 0 and currentMtu.strip().strip('"') == str(normalizedMtu):
+                return
+            bash.bash_r(
+                CtlBin + "set Interface {nicName} mtu_request={mtu}".format(
+                    nicName=nicName, mtu=normalizedMtu))
+        except Exception as err:
+            logger.error(
+                "Ensure mtu_request={} for port {} failed. {}".format(normalizedMtu, nicName, err))
 
     @bash.in_bash
     def delVnic(self, nicName, brName="br-int"):
