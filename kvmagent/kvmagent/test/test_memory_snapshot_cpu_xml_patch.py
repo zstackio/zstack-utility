@@ -7,7 +7,7 @@ from xml.etree import ElementTree as etree
 from unittest.mock import Mock
 
 
-class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
+class MemorySnapshotXmlFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         source_path = os.environ.get('VM_PLUGIN_SOURCE') or os.path.join(
@@ -21,7 +21,7 @@ class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
                            if isinstance(method, ast.FunctionDef) and method.name in
                            ('restore', '_patch_cpu_xml_from_saved_image', '_patch_xml_from_saved_image',
                             '_patch_cpu_from_saved_image', '_patch_vcpus_from_saved_image',
-                            '_patch_memory_devices_from_saved_image')]
+                            '_patch_memory_devices_from_saved_image', '_patch_vhost_user_queues')]
                 break
         cls.conn = Mock()
         cls.logger = Mock()
@@ -33,15 +33,114 @@ class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
         }
         vm_class = ast.ClassDef(name='Vm', bases=[], keywords=[],
                                 body=methods, decorator_list=[])
-        module = ast.Module(body=[vm_class], type_ignores=[])
+        pci_helpers = [item for item in tree.body if isinstance(item, ast.FunctionDef)
+                       and item.name in ('normalize_pci_attrs', '_normalize_hex_component')]
+        module = ast.Module(body=pci_helpers + [vm_class], type_ignores=[])
         ast.fix_missing_locations(module)
         exec(compile(module, '<vm_plugin_cpu_xml_patch>', 'exec'), namespace)
         cls.vm = namespace['Vm']
+        # These independent patches read libvirt separately and are outside this fixture.
+        cls.vm._remove_legacy_virtio_blk_discard_if_absent_in_saved_image = Mock()
+        cls.vm._patch_legacy_numa_memory_backing_from_saved_image = Mock()
 
     def setUp(self):
         self.conn.reset_mock(side_effect=True)
         self.logger.reset_mock()
 
+
+class TestDpdkSnapshot(MemorySnapshotXmlFixture):
+    mac = 'fa:16:3e:00:00:01'
+
+    def setUp(self):
+        super().setUp()
+        self.nic = types.SimpleNamespace(uuid='nic-1', mac=self.mac, type='dpdkvhostuserclient',
+                                         driverType='virtio', pciDeviceAddress=None, srcPath='/new',
+                                         vHostAddOn=types.SimpleNamespace(queueNum=8))
+        self.cmd = types.SimpleNamespace(imagePlatform='Windows', isApplianceVm=False, nics=[self.nic])
+        self.instance = self.vm()
+        self.instance.uuid = 'vm-1'
+        self.instance._patch_disk_xml_order_from_saved_image = Mock()
+        self.driver = "<driver queues='8' rx_queue_size='1024' tx_queue_size='1024'/>"
+        self.instance.domain_xml = self.xml(self.driver)
+
+    def xml(self, driver='', mac=None, slot='0x03', path='/new', other=''):
+        return ("<domain><devices><interface type='vhostuser'><mac address='%s'/>"
+                "<source type='unix' path='%s'/><model type='virtio'/>%s"
+                "<address type='pci' domain='0' bus='0' slot='%s' function='0'/>"
+                "</interface>%s</devices></domain>" % (mac or self.mac, path, driver, slot, other))
+
+    def test_single_queue_keeps_existing_layout(self):
+        self.nic.vHostAddOn.queueNum = 1
+        original = self.instance.domain_xml = self.xml()
+        self.conn.saveImageGetXMLDesc.return_value = self.xml(path='/old')
+        self.instance.restore('/snapshot', self.cmd)
+        self.assertEqual(original, self.instance.domain_xml)
+
+    def test_restore_legacy_single_queue_with_reordered_interfaces(self):
+        other = "<interface type='bridge'><mac address='fa:16:3e:00:00:02'/><driver queues='4'/></interface>"
+        self.instance.domain_xml = self.xml(self.driver, other=other)
+        saved = self.xml(mac=self.mac.upper(), slot='3', path='/old').replace('<devices>', '<devices>' + other)
+        self.conn.saveImageGetXMLDesc.return_value = saved
+        self.instance.restore('/snapshot', self.cmd)
+        root = etree.fromstring(self.instance.domain_xml)
+        self.assertIsNone(root.find("devices/interface[@type='vhostuser']/driver"))
+        self.assertEqual('/new', root.find('devices/interface/source').get('path'))
+        self.assertEqual('4', root.find("devices/interface[@type='bridge']/driver").get('queues'))
+        self.assertEqual(8, self.nic.vHostAddOn.queueNum)
+        self.conn.saveImageGetXMLDesc.assert_called_once_with('/snapshot', 0)
+        self.conn.restoreFlags.assert_called_once_with('/snapshot', self.instance.domain_xml)
+        self.conn.defineXML.assert_called_once_with(self.instance.domain_xml)
+        self.assertFalse(self.instance._patch_vhost_user_queues(root, etree.fromstring(saved), [self.nic], self.cmd.nics))
+
+    def test_duplicate_command_mac_and_inconsistent_current_queues_are_rejected(self):
+        self.conn.saveImageGetXMLDesc.return_value = self.xml()
+        self.cmd.nics.append(types.SimpleNamespace(type='VNIC', mac=self.mac.upper()))
+        with self.assertRaisesRegex(RuntimeError, 'duplicate MAC'):
+            self.instance.restore('/snapshot', self.cmd)
+        self.cmd.nics.pop()
+        self.instance.domain_xml = self.xml("<driver queues='4'/>")
+        with self.assertRaisesRegex(RuntimeError, 'queue count differs'):
+            self.instance.restore('/snapshot', self.cmd)
+        self.conn.restoreFlags.assert_not_called()
+        self.conn.defineXML.assert_not_called()
+
+    def test_restore_explicit_single_queue_preserves_other_settings(self):
+        self.cmd.imagePlatform = 'WindowsVirtio'
+        self.instance.domain_xml = self.xml("<driver queues='8' rx_queue_size='1024' tx_queue_size='1024' "
+                                            "name='vhost'><host csum='on'/></driver>")
+        self.conn.saveImageGetXMLDesc.return_value = self.xml("<driver queues='1' rx_queue_size='512'/>")
+        self.instance.restore('/snapshot', self.cmd)
+        driver = etree.fromstring(self.instance.domain_xml).find('devices/interface/driver')
+        self.assertEqual({'queues': '1', 'rx_queue_size': '512', 'name': 'vhost'}, driver.attrib)
+        self.assertEqual('on', driver.find('host').get('csum'))
+
+    def test_unrelated_backends_and_existing_multiqueue_are_unchanged(self):
+        original = self.instance.domain_xml
+        for platform, backend, saved in [('Windows', 'dpdkvhostuserclient', self.driver),
+                                         ('Windows', 'dpdkvhostuserclient', "<driver queues='4'/>"),
+                                         ('Linux', 'dpdkvhostuserclient', ''), ('Windows', 'vDPA', ''),
+                                         ('Windows', 'VNIC', '')]:
+            with self.subTest(platform=platform, backend=backend, saved=saved):
+                self.cmd.imagePlatform = platform
+                self.nic.type = backend
+                self.conn.saveImageGetXMLDesc.return_value = self.xml(saved)
+                self.instance.restore('/snapshot', self.cmd)
+                self.assertEqual(original, self.instance.domain_xml)
+
+    def test_invalid_or_ambiguous_saved_interface_never_reaches_libvirt_restore(self):
+        duplicate = "<interface type='bridge'><mac address='%s'/></interface>" % self.mac
+        for saved in ('<domain>', self.xml(slot='4'), self.xml(slot='invalid'), self.xml(mac='fa:16:3e:00:00:02'),
+                      self.xml(other=duplicate), self.xml("<driver queues='0'/>"), self.xml('<driver/><driver/>'),
+                      self.xml().replace('virtio', 'e1000'), self.xml().replace('vhostuser', 'bridge')):
+            with self.subTest(saved=saved):
+                self.conn.saveImageGetXMLDesc.return_value = saved
+                with self.assertRaisesRegex(RuntimeError, self.mac):
+                    self.instance.restore('/snapshot', self.cmd)
+                self.conn.restoreFlags.assert_not_called()
+                self.conn.defineXML.assert_not_called()
+
+
+class TestMemorySnapshotCpuXmlPatch(MemorySnapshotXmlFixture):
     @staticmethod
     def xml(cpu):
         return ('<domain><name>snapshot-vm</name><uuid>vm-uuid</uuid>' + cpu +

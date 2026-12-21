@@ -38,6 +38,24 @@ def test_vhost_backend_preserves_virtio(backend):
     assert xml.find('model').get('type') == 'virtio'
 
 
+def test_dpdk_restore_uses_saved_single_queue_and_current_socket():
+    device = nic('dpdkvhostuserclient', 'virtio')
+    device.uuid = 'dpdk-nic'
+    saved = vm_plugin.etree.fromstring('<domain><devices/></domain>')
+    current = vm_plugin.etree.fromstring('<domain><devices/></domain>')
+    saved.find('devices').append(vm_plugin.Vm._build_interface_xml(device, vhostSrcPath='/old', action='Update'))
+    assert saved.find('devices/interface/driver') is None
+    device.vHostAddOn.queueNum = 8
+    current.find('devices').append(vm_plugin.Vm._build_interface_xml(device, vhostSrcPath='/new', action='Update'))
+    iface = current.find('devices/interface')
+    assert iface.find('driver').get('queues') == '8'
+    vm = vm_plugin.Vm.__new__(vm_plugin.Vm)
+    assert vm._patch_vhost_user_queues(current, saved, [device], [device])
+    assert iface.find('driver') is None
+    assert iface.find('source').get('path') == '/new'
+    assert device.vHostAddOn.queueNum == 8
+
+
 def test_hostdev_has_no_emulated_model():
     device = nic('VF', None)
     device.pciDeviceAddress = '0000:01:00.0'

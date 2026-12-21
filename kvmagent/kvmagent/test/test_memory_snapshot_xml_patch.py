@@ -15,6 +15,8 @@ class TestMemorySnapshotXmlPatch(unittest.TestCase):
             cls.source = f.read()
         cls.tree = ast.parse(cls.source)
         cls.vm = cls._load_vm_xml_patch_helpers()
+        cls.vm._remove_legacy_virtio_blk_discard_if_absent_in_saved_image = Mock()
+        cls.vm._patch_legacy_numa_memory_backing_from_saved_image = Mock()
 
     @classmethod
     def _load_vm_xml_patch_helpers(cls):
