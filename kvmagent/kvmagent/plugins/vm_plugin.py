@@ -3779,9 +3779,9 @@ class Vm(object):
         self._sync_domain_vf_nic_macs()
         self.start(cmd.timeout)
 
-    def restore(self, path):
+    def restore(self, path, cmd=None):
         self._patch_disk_xml_order_from_saved_image(path)
-        self._patch_xml_from_saved_image(path)
+        self._patch_xml_from_saved_image(path, cmd)
         self._remove_legacy_virtio_blk_discard_if_absent_in_saved_image(path)
         self._patch_legacy_numa_memory_backing_from_saved_image(path)
 
@@ -3990,8 +3990,19 @@ class Vm(object):
             logger.warn('failed to patch disk xml order from saved image, '
                         'falling back to original xml: %s' % str(ex))
 
-    def _patch_xml_from_saved_image(self, path):
-        """Restore the saved CPU ABI and hotplug layout."""
+    def _patch_xml_from_saved_image(self, path, cmd=None):
+        """Restore saved device layout before libvirt consumes the new domain XML."""
+        nics = []
+        if cmd and cmd.imagePlatform in ('Windows', 'WindowsVirtio') and not cmd.isApplianceVm:
+            for nic in cmd.nics or []:
+                if nic.type != 'dpdkvhostuserclient' or nic.driverType != 'virtio':
+                    continue
+                if nic.pciDeviceAddress is not None and nic.srcPath is None:
+                    continue  # hostdev in _build_interface_xml
+                if getattr(nic, 'vHostAddOn', None) is None:
+                    continue
+                if (nic.vHostAddOn.queueNum or 1) > 1:
+                    nics.append(nic)
         try:
             @LibvirtAutoReconnect
             def get_saved_xml(conn):
@@ -3999,7 +4010,19 @@ class Vm(object):
 
             saved_tree = etree.fromstring(get_saved_xml())
             current_tree = etree.fromstring(self.domain_xml)
+        except Exception as ex:
+            if nics:
+                raise kvmagent.KvmError('cannot verify saved NIC queues for VM[%s], MACs[%s]: %s' %
+                                        (self.uuid, ', '.join(str(n.mac) for n in nics), ex))
+            logger.warn('failed to patch xml from saved image, falling back to original xml: %s' % str(ex))
+            return
 
+        # Keep queue validation outside the best-effort CPU patch. Never discard a
+        # successfully restored queue layout if an unrelated CPU patch fails.
+        if nics and self._patch_vhost_user_queues(current_tree, saved_tree, nics, cmd.nics):
+            self.domain_xml = etree.tostring(current_tree, encoding='unicode')
+
+        try:
             patched = []
             if self._patch_cpu_from_saved_image(current_tree, saved_tree):
                 patched.append('cpu')
@@ -4016,6 +4039,69 @@ class Vm(object):
         except Exception as ex:
             logger.warn('failed to patch xml from saved image, '
                         'falling back to original xml: %s' % str(ex))
+
+    def _patch_vhost_user_queues(self, current, saved, candidates, command_nics):
+        def fail(nic, reason):
+            raise kvmagent.KvmError('cannot restore vhost-user queues for VM[%s] NIC[%s] MAC[%s]: %s' %
+                                    (self.uuid, nic.uuid, nic.mac, reason))
+
+        def find_interface(tree, nic, mac):
+            matches = [iface for iface in tree.findall('./devices/interface')
+                       if iface.find('mac') is not None and iface.find('mac').get('address', '').lower() == mac]
+            if len(matches) != 1:
+                fail(nic, 'expected one matching interface, got %s' % len(matches))
+            iface = matches[0]
+            if iface.get('type') != 'vhostuser' or iface.find("model[@type='virtio']") is None:
+                fail(nic, 'expected a vhostuser interface with virtio model')
+            if len(iface.findall('driver')) > 1:
+                fail(nic, 'ambiguous driver elements')
+            return iface
+
+        def pci_address(iface, nic):
+            address = iface.find("address[@type='pci']")
+            if address is not None and all(key in address.attrib for key in ('domain', 'bus', 'slot', 'function')):
+                pci = normalize_pci_attrs(address.attrib)
+                if not pci:
+                    fail(nic, 'invalid PCI address')
+                return pci
+
+        changed = False
+        command_macs = [(nic.mac or '').lower() for nic in command_nics]
+        for nic in candidates:
+            mac = (nic.mac or '').lower()
+            if not mac or command_macs.count(mac) != 1:
+                fail(nic, 'missing or duplicate MAC in restore command')
+            src = find_interface(saved, nic, mac)
+            dst = find_interface(current, nic, mac)
+            src_pci, dst_pci = pci_address(src, nic), pci_address(dst, nic)
+            if src_pci and dst_pci and src_pci != dst_pci:
+                fail(nic, 'PCI address changed from %s to %s' % (src_pci, dst_pci))
+
+            old_driver = src.find('driver')
+            driver = dst.find('driver')
+            old = old_driver.attrib if old_driver is not None else {}
+            attrs = driver.attrib if driver is not None else {}
+            for values in (old, attrs):
+                count = values.get('queues', '1')
+                if not count.isdigit() or int(count) < 1:
+                    fail(nic, 'invalid queue count %s' % count)
+            saved_count = int(old.get('queues', '1'))
+            current_count = int(attrs.get('queues', '1'))
+            if saved_count != 1 or current_count == 1:
+                continue
+            if current_count != nic.vHostAddOn.queueNum:
+                fail(nic, 'queue count differs from the restore command')
+
+            keys = ('rx_queue_size', 'tx_queue_size', 'queues')
+            for key in keys:
+                if key in old:
+                    attrs[key] = old[key]
+                else:
+                    attrs.pop(key, None)
+            if not attrs and not len(driver) and not (driver.text or '').strip():
+                dst.remove(driver)
+            changed = True
+        return changed
 
     @staticmethod
     def _patch_cpu_from_saved_image(current_tree, saved_tree):
@@ -9486,7 +9572,7 @@ class VmPlugin(kvmagent.KvmAgent):
                     snapshot_path = cmd.memorySnapshotPath
 
                 try:
-                    vm.restore(snapshot_path)
+                    vm.restore(snapshot_path, cmd)
                 finally:
                     if mount_path:
                         self.umount_snapshot_path(mount_path)
