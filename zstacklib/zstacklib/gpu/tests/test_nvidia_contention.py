@@ -105,6 +105,45 @@ class TestNVIDIAContention(unittest.TestCase):
         self.assertEqual(metrics, [])
         bash_roe.assert_not_called()
 
+    def test_collect_vgpu_metrics_preserves_zero_with_aligned_fields(self):
+        output = """GPU 00000000:3B:00.0
+    Active vGPUs                          : 1
+    vGPU ID                               : 123
+        VM Name                           : vm-a
+        MDEV UUID                         : 11111111-2222-3333-4444-555555555555
+        Utilization
+            Gpu                           : 0 %
+            Memory                        : 0 %
+"""
+        with patch.object(NVIDIA, "_has_active_mdev_devices", return_value=True), \
+                patch.object(NVIDIA, "_run_monitoring_command", return_value=(0, output, "")):
+            metrics = NVIDIA.collect_vgpu_metrics()
+
+        self.assertEqual(len(metrics), 1)
+        self.assertEqual(metrics[0].vm_uuid, "vm-a")
+        self.assertEqual(metrics[0].mdev_uuid, "11111111222233334444555555555555")
+        self.assertEqual(metrics[0].utilization, 0.0)
+        self.assertEqual(metrics[0].memory_utilization, 0.0)
+
+    def test_collect_vgpu_metrics_separates_compact_and_padded_sections(self):
+        output = """    vGPU ID: 1
+        VM Name: vm-a
+        MDEV UUID: aaa
+            Gpu: 42%
+            Memory: 17%
+    vGPU ID           : 2
+        VM Name       : vm-a
+        MDEV UUID     : bbb
+            Gpu       : N/A
+            Memory    : 8 %
+"""
+        with patch.object(NVIDIA, "_has_active_mdev_devices", return_value=True), \
+                patch.object(NVIDIA, "_run_monitoring_command", return_value=(0, output, "")):
+            metrics = NVIDIA.collect_vgpu_metrics()
+
+        self.assertEqual([(m.mdev_uuid, m.utilization, m.memory_utilization)
+                          for m in metrics], [("aaa", 42.0, 17.0), ("bbb", None, 8.0)])
+
     def test_basic_info_carries_driver_version_for_all_gpus(self):
         infos = NVIDIA.parse_basic_info(_basic_output())
 
