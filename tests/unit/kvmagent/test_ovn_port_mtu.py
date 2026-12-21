@@ -99,6 +99,7 @@ def _load_ovn_plugin_methods(ovn_mod):
         ),
         OvnAddPortResponse=lambda: SimpleNamespace(success=True, error=''),
         OvnSyncPortResponse=lambda: SimpleNamespace(success=True, error=''),
+        VSWITCH_TYPE_ZNS='ZNS',
     )
     exec(compile(ast.fix_missing_locations(module), str(path), 'exec'), scope)
     return scope['IsolatedOvnNetworkPlugin'](), vsctl
@@ -204,4 +205,56 @@ def test_ovn_plugin_add_and_sync_ports_propagate_mtu(isolated_ovn):
     vsctl.ensureVnicMtu.assert_not_called()
     vsctl.addVnic.assert_called_once_with(
         'vnic63.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, mtu=None
+    )
+
+
+def test_ovn_plugin_zns_skips_missing_iface_id_without_fallback(isolated_ovn):
+    ovn_mod, _ = isolated_ovn
+    plugin, vsctl = _load_ovn_plugin_methods(ovn_mod)
+
+    add_payload = json.dumps({
+        'vSwitchType': 'ZNS',
+        'sync': False,
+        'reInstall': False,
+        'nicMap': {'vnic1.0': 'nic-uuid-1', 'vnic1.1': 'nic-uuid-2'},
+        'nicVmInstanceUuidMap': {'vnic1.0': 'vm-1', 'vnic1.1': 'vm-1'},
+        'ifaceIdMap': {'vnic1.0': 'ca5ef459-1d6c-45b6-9a98-fd56e1b4398b'},
+    })
+    rsp = json.loads(plugin.ovn_add_port({'body': add_payload}))
+    assert rsp['success'] is False
+    assert 'vnic1.1' in rsp['error']
+    vsctl.addVnic.assert_called_once_with(
+        'vnic1.0', 'nic-uuid-1', 'vm-1', False,
+        ifaceId='ca5ef459-1d6c-45b6-9a98-fd56e1b4398b', mtu=None
+    )
+
+    vsctl.reset_mock()
+    vsctl.getVnicsByVmUuid.return_value = ['vnic1.0']
+    sync_payload = json.dumps({
+        'vSwitchType': 'ZNS',
+        'vmUuid': 'vm-1',
+        'nicMap': {'vnic1.0': 'nic-uuid-1', 'vnic1.1': 'nic-uuid-2'},
+        'ifaceIdMap': {'vnic1.0': 'ca5ef459-1d6c-45b6-9a98-fd56e1b4398b'},
+        'mtuMap': {'vnic1.0': 1400},
+    })
+    sync_rsp = json.loads(plugin.ovn_sync_ports({'body': sync_payload}))
+    assert sync_rsp['success'] is False
+    assert 'vnic1.1' in sync_rsp['error']
+    vsctl.delVnic.assert_not_called()
+    vsctl.addVnic.assert_not_called()
+    vsctl.ensureVnicMtu.assert_called_once_with('vnic1.0', mtu=1400)
+
+    vsctl.reset_mock()
+    ovn_payload = json.dumps({
+        'vSwitchType': 'OvnDpdk',
+        'sync': False,
+        'reInstall': False,
+        'nicMap': {'vnic2.0': 'nic-uuid-3'},
+        'nicVmInstanceUuidMap': {'vnic2.0': 'vm-2'},
+        'ifaceIdMap': {},
+    })
+    ovn_rsp = json.loads(plugin.ovn_add_port({'body': ovn_payload}))
+    assert ovn_rsp['success'] is True
+    vsctl.addVnic.assert_called_once_with(
+        'vnic2.0', 'nic-uuid-3', 'vm-2', False, ifaceId=None, mtu=None
     )
