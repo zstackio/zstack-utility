@@ -3939,6 +3939,100 @@ class TestVmStartCmdXmlBuild:
         else:
             assert mtu_element.get('size') == str(mtu)
 
+    @pytest.mark.parametrize('rpm_info, libvirt_ver, nic_mtu, expect_mtu', [
+        pytest.param(('8.0.0', '175'), '8.0.0', 1300, '1300', id='el8-patched-175'),
+        pytest.param(('8.0.0', '180'), '8.0.0', 1300, '1300', id='el8-patched-180'),
+        pytest.param(('11.5.0', '1'), '11.5.0', 1300, '1300', id='upstream-11.5.0'),
+        pytest.param(('', ''), '11.5.0', 1300, '1300', id='non-rpm-upstream-11.5.0'),
+        pytest.param(('8.0.0', '165'), '8.0.0', 1300, None, id='el8-unpatched-165'),
+        pytest.param(('6.2.0', '65'), '6.2.0', 1300, None, id='kylin-unpatched-6.2.0'),
+        pytest.param(('8.2.0', '1'), '8.2.0', 1300, None, id='euler-unpatched-8.2.0'),
+        pytest.param(('', ''), '8.0.0', 1300, None, id='non-rpm-unpatched-8.0.0'),
+        pytest.param(('8.0.0', '175'), '8.0.0', None, None, id='el8-patched-mtu-none'),
+        pytest.param(('8.0.0', '175'), '8.0.0', 0, None, id='el8-patched-mtu-zero'),
+    ])
+    def test_start_xml_dpdkvhostuserclient_mtu_gated_by_libvirt_version(
+            self, rpm_info, libvirt_ver, nic_mtu, expect_mtu):
+        cmd = self._build_start_cmd()
+        cmd.nics = jsonobject.loads(json.dumps([
+            {
+                'uuid': '19838ba3fbd04297a06109da75fb8781',
+                'type': 'dpdkvhostuserclient',
+                'mac': 'fa:19:ba:9f:79:00',
+                'mtu': nic_mtu,
+                'bridgeName': 'br-int',
+                'nicInternalName': 'vnic63.0',
+                'srcPath': '/var/run/openvswitch/vnic63.0',
+                'cleanTraffic': False,
+                'ips': ['fd63:6399:7526::10'],
+                'useVirtio': True,
+                'driverType': 'virtio',
+                'vHostAddOn': {'queueNum': 4, 'rxBufferSize': 1024, 'txBufferSize': 1024},
+                'bootOrder': 0,
+                'pci': None,
+            },
+        ]))
+        with patch.object(vm_plugin.linux, 'get_libvirt_rpm_info', return_value=rpm_info), \
+                patch.object(vm_plugin, 'get_libvirt_version', return_value=libvirt_ver):
+            xml = self._build_start_vm_xml(cmd)
+
+        root = vm_plugin.etree.fromstring(xml.encode())
+        interface = root.find('./devices/interface[@type="vhostuser"]')
+        assert interface is not None
+        assert interface.find('target').get('dev') == 'vnic63.0'
+        mtu_element = interface.find('mtu')
+        if expect_mtu is None:
+            assert mtu_element is None
+        else:
+            assert mtu_element is not None
+            assert mtu_element.get('size') == expect_mtu
+
+    @pytest.mark.parametrize('rpm_info, expect_mtu', [
+        pytest.param(('8.0.0', '175'), '1300', id='attach-patched'),
+        pytest.param(('6.2.0', '65'), None, id='attach-kylin-unpatched'),
+    ])
+    def test_attach_xml_dpdkvhostuserclient_mtu_gated_by_libvirt_version(self, rpm_info, expect_mtu):
+        vm_plugin.ovs.OvsDpdkSupportVnic = []
+        nic = jsonobject.loads(json.dumps({
+            'uuid': '19838ba3fbd04297a06109da75fb8781',
+            'type': 'dpdkvhostuserclient',
+            'mac': 'fa:19:ba:9f:79:00',
+            'mtu': 1300,
+            'bridgeName': 'br-int',
+            'nicInternalName': 'vnic63.0',
+            'srcPath': '/var/run/openvswitch/vnic63.0',
+            'cleanTraffic': False,
+            'ips': ['fd63:6399:7526::10'],
+            'useVirtio': True,
+            'driverType': 'virtio',
+            'vHostAddOn': {'queueNum': 4, 'rxBufferSize': 1024, 'txBufferSize': 1024},
+            'bootOrder': 0,
+            'pci': None,
+        }))
+
+        def _e_with_text(parent, tag, value=None, attrib=None, usenamesapce=False):
+            _ = usenamesapce
+            if attrib is None:
+                attrib = {}
+            attrib = {k: str(v) for k, v in attrib.items()}
+            elem = vm_plugin.etree.SubElement(parent, tag, attrib)
+            if value:
+                elem.text = str(value)
+            return elem
+
+        with patch.object(vm_plugin.linux, 'get_libvirt_rpm_info', return_value=rpm_info), \
+                patch.object(vm_plugin, 'get_libvirt_version', return_value=rpm_info[0]), \
+                patch.object(vm_plugin, 'e', side_effect=_e_with_text):
+            interface = vm_plugin.Vm._build_interface_xml(nic, None, nic.srcPath, 'Attach', None)
+
+        assert interface.get('type') == 'vhostuser'
+        mtu_element = interface.find('mtu')
+        if expect_mtu is None:
+            assert mtu_element is None
+        else:
+            assert mtu_element is not None
+            assert mtu_element.get('size') == expect_mtu
+
     @pytest.mark.parametrize('host_arch,machine_type', [
         ('x86_64', 'pc'),
         ('x86_64', 'q35'),

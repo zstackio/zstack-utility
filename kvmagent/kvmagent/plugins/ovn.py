@@ -460,7 +460,8 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
             vm_uuid = cmd.nicVmInstanceUuidMap.__dict__.get(nicName, None)
             vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall,
                           ifaceId=self._get_iface_id(cmd, nicName),
-                          txSteering=self._get_tx_steering(cmd, nicName))
+                          txSteering=self._get_tx_steering(cmd, nicName),
+                          mtu=self._get_mtu(cmd, nicName))
         rsp = OvnAddPortResponse()
 
         return jsonobject.dumps(rsp)
@@ -624,12 +625,17 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
 
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
             explicit_mode = self._get_explicit_tx_steering(cmd, nicName)
+            explicit_mtu = self._get_mtu(cmd, nicName)
             if nicName not in localVnics:
                 vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False,
                               ifaceId=self._get_iface_id(cmd, nicName),
-                              txSteering=explicit_mode or ovn.TX_STEERING_HASH)
-            elif explicit_mode is not None:
-                vsctl.ensureVnicTxSteering(nicName, txSteering=explicit_mode)
+                              txSteering=explicit_mode or ovn.TX_STEERING_HASH,
+                              mtu=explicit_mtu)
+            else:
+                if explicit_mode is not None:
+                    vsctl.ensureVnicTxSteering(nicName, txSteering=explicit_mode)
+                if explicit_mtu is not None:
+                    vsctl.ensureVnicMtu(nicName, mtu=explicit_mtu)
 
         return jsonobject.dumps(rsp)
 
@@ -660,6 +666,16 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
     def _get_tx_steering(self, cmd, nicName):
         explicit_mode = self._get_explicit_tx_steering(cmd, nicName)
         return explicit_mode if explicit_mode is not None else ovn.TX_STEERING_HASH
+
+    def _get_mtu(self, cmd, nicName):
+        mtu_map = getattr(cmd, "mtuMap", None)
+        raw_mtu = None
+        if mtu_map is not None:
+            if isinstance(mtu_map, dict):
+                raw_mtu = mtu_map.get(nicName, None)
+            else:
+                raw_mtu = getattr(mtu_map, "__dict__", {}).get(nicName, None)
+        return ovn.normalizeMtu(raw_mtu)
 
     @kvmagent.replyerror
     @bash.in_bash

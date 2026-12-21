@@ -138,6 +138,7 @@ def _load_ovn_plugin_methods(ovn_mod):
         '_get_iface_id',
         '_get_explicit_tx_steering',
         '_get_tx_steering',
+        '_get_mtu',
     }
     methods = []
     for node in tree.body:
@@ -164,6 +165,7 @@ def _load_ovn_plugin_methods(ovn_mod):
             TX_STEERING_HASH=ovn_mod.TX_STEERING_HASH,
             normalizeInterfaceId=ovn_mod.normalizeInterfaceId,
             normalizeTxSteering=ovn_mod.normalizeTxSteering,
+            normalizeMtu=ovn_mod.normalizeMtu,
         ),
         logger=MagicMock(),
         http=SimpleNamespace(REQUEST_BODY='body'),
@@ -192,10 +194,10 @@ def test_ovn_plugin_add_and_sync_ports_propagate_tx_steering(isolated_ovn):
     })
     plugin.ovn_add_port({'body': add_payload})
     vsctl.addVnic.assert_any_call(
-        'vnic1.0', 'nic-uuid-1', 'vm-1', False, ifaceId='lsp-1', txSteering='hash'
+        'vnic1.0', 'nic-uuid-1', 'vm-1', False, ifaceId='lsp-1', txSteering='hash', mtu=None
     )
     vsctl.addVnic.assert_any_call(
-        'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='thread'
+        'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='thread', mtu=None
     )
 
     vsctl.reset_mock()
@@ -208,8 +210,9 @@ def test_ovn_plugin_add_and_sync_ports_propagate_tx_steering(isolated_ovn):
     })
     plugin.ovn_sync_ports({'body': sync_payload})
     vsctl.ensureVnicTxSteering.assert_called_once_with('vnic1.0', txSteering='hash')
+    vsctl.ensureVnicMtu.assert_not_called()
     vsctl.addVnic.assert_called_once_with(
-        'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='thread'
+        'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='thread', mtu=None
     )
 
     # Gray upgrade / omitted txSteeringMap: do not overwrite existing port, still default new port to hash
@@ -222,8 +225,100 @@ def test_ovn_plugin_add_and_sync_ports_propagate_tx_steering(isolated_ovn):
     })
     plugin.ovn_sync_ports({'body': legacy_sync_payload})
     vsctl.ensureVnicTxSteering.assert_not_called()
+    vsctl.ensureVnicMtu.assert_not_called()
     vsctl.addVnic.assert_called_once_with(
-        'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='hash'
+        'vnic1.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='hash', mtu=None
+    )
+
+
+def test_ovn_vsctl_add_vnic_sets_mtu_request(isolated_ovn):
+    ovn_mod, bash_mod = isolated_ovn
+    commands = []
+    bash_mod.bash_r = commands.append
+
+    ovn_mod.VsCtl().addVnic('vnic63.0', 'nic-uuid-1', 'vm-uuid-1', mtu=1300)
+    assert len(commands) == 1
+    assert '--may-exist add-port br-int vnic63.0' in commands[0]
+    assert 'set Interface vnic63.0 mtu_request=1300' in commands[0]
+
+    commands.clear()
+    ovn_mod.VsCtl().addVnic('vnic63.0', 'nic-uuid-1', 'vm-uuid-1', reinstall=True, mtu='1400')
+    assert len(commands) == 1
+    assert 'del-port br-int vnic63.0;' in commands[0]
+    assert 'set Interface vnic63.0 mtu_request=1400' in commands[0]
+
+    commands.clear()
+    ovn_mod.VsCtl().addVnic('vnic63.0', 'nic-uuid-1', 'vm-uuid-1', mtu=None)
+    assert len(commands) == 1
+    assert 'mtu_request=' not in commands[0]
+
+    commands.clear()
+    for bad_mtu in (0, -1, True, 'invalid'):
+        with pytest.raises(ValueError, match='invalid mtu'):
+            ovn_mod.VsCtl().addVnic('vnic63.0', 'nic-uuid-1', 'vm-uuid-1', mtu=bad_mtu)
+    assert commands == []
+
+
+def test_ovn_vsctl_ensure_vnic_mtu_self_heals_only_when_drifted(isolated_ovn):
+    ovn_mod, bash_mod = isolated_ovn
+    commands = []
+    state = {'type': '"dpdkvhostuserclient"\n', 'mtu_request': '[]\n'}
+
+    def fake_roe(cmd):
+        if 'get Interface vnic63.0 type' in cmd:
+            return 0, state['type'], ''
+        if 'get Interface vnic63.0 mtu_request' in cmd:
+            return 0, state['mtu_request'], ''
+        raise AssertionError(f'unexpected command: {cmd}')
+
+    bash_mod.bash_roe = fake_roe
+    bash_mod.bash_r = commands.append
+
+    ovn_mod.VsCtl().ensureVnicMtu('vnic63.0', mtu=1300)
+    assert len(commands) == 1
+    assert 'set Interface vnic63.0 mtu_request=1300' in commands[0]
+
+    commands.clear()
+    state['mtu_request'] = '1300\n'
+    ovn_mod.VsCtl().ensureVnicMtu('vnic63.0', mtu=1300)
+    assert commands == []
+
+    state['type'] = '"system"\n'
+    state['mtu_request'] = '[]\n'
+    ovn_mod.VsCtl().ensureVnicMtu('vnic63.0', mtu=1300)
+    assert commands == []
+
+
+def test_ovn_plugin_add_and_sync_ports_propagate_mtu(isolated_ovn):
+    ovn_mod, _ = isolated_ovn
+    plugin, vsctl = _load_ovn_plugin_methods(ovn_mod)
+
+    add_payload = json.dumps({
+        'sync': False,
+        'reInstall': False,
+        'nicMap': {'vnic63.0': 'nic-uuid-1', 'vnic63.1': 'nic-uuid-2'},
+        'nicVmInstanceUuidMap': {'vnic63.0': 'vm-1', 'vnic63.1': 'vm-1'},
+        'mtuMap': {'vnic63.0': 1300},
+    })
+    plugin.ovn_add_port({'body': add_payload})
+    vsctl.addVnic.assert_any_call(
+        'vnic63.0', 'nic-uuid-1', 'vm-1', False, ifaceId=None, txSteering='hash', mtu=1300
+    )
+    vsctl.addVnic.assert_any_call(
+        'vnic63.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='hash', mtu=None
+    )
+
+    vsctl.reset_mock()
+    vsctl.getVnicsByVmUuid.return_value = ['vnic63.0']
+    sync_payload = json.dumps({
+        'vmUuid': 'vm-1',
+        'nicMap': {'vnic63.0': 'nic-uuid-1', 'vnic63.1': 'nic-uuid-2'},
+        'mtuMap': {'vnic63.0': 1300, 'vnic63.1': 1400},
+    })
+    plugin.ovn_sync_ports({'body': sync_payload})
+    vsctl.ensureVnicMtu.assert_called_once_with('vnic63.0', mtu=1300)
+    vsctl.addVnic.assert_called_once_with(
+        'vnic63.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='hash', mtu=1400
     )
 
 
