@@ -1809,16 +1809,12 @@ def is_high_mmio_size_supported():
     return NumericVersion(qemu_img.get_release_version()) >= NumericVersion("6.2.0-902")
 
 def is_memory_backing_supported(memfd=False, qemu_version=None):
-    libvirt_version = NumericVersion(get_libvirt_version())
     if memfd:
-        return libvirt_version >= NumericVersion("4.10.0")
+        return NumericVersion(get_libvirt_version()) >= NumericVersion("4.10.0")
 
-    # QEMU removed -numa node,mem= in 5.1.0. The memoryBacking/access
-    # element has been supported by libvirt since 1.0.6 and makes libvirt
-    # generate the compatible memdev form instead.
+    # New machine types since QEMU 5.1 require memdev instead of -numa node,mem=.
     version = qemu.get_version() if qemu_version is None else qemu_version
-    return (NumericVersion(version) >= NumericVersion("5.1.0") and
-            libvirt_version >= NumericVersion("1.0.6"))
+    return NumericVersion(version) >= NumericVersion("5.1.0")
 
 
 @linux.with_arch(todo_list=['x86_64'])
