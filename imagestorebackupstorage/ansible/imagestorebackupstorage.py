@@ -116,7 +116,7 @@ if host_info.distro in RPM_BASED_OS:
         'h84r': ' collectd-disk pyparted iscsi-initiator-utils',
         'uos20r': ' collectd-disk pyparted iscsi-initiator-utils',
         'h2203sp1o': ' collectd-disk iscsi-initiator-utils python2-pyparted',
-        'alinux4': ' iscsi-initiator-utils python3-pyparted',
+        'alinux4': ' collectd-disk iscsi-initiator-utils python3-pyparted',
     }
 
     for k in kylin:
