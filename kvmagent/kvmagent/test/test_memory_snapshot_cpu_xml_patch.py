@@ -23,6 +23,7 @@ class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
                 methods = [copy.deepcopy(method) for method in node.body
                            if isinstance(method, ast.FunctionDef) and method.name in
                            ('restore', '_patch_cpu_xml_from_saved_image', '_patch_xml_from_saved_image',
+                            '_disk_matches', '_reorder_disk_xml_by_saved_image',
                             '_patch_cpu_from_saved_image', '_patch_vcpus_from_saved_image',
                             '_patch_memory_devices_from_saved_image')]
                 break
