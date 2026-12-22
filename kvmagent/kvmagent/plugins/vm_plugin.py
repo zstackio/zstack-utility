@@ -10963,6 +10963,7 @@ class VmPlugin(kvmagent.KvmAgent):
             # A successful stop must mean guest writers have actually terminated.
             if not linux.wait_callback_success(lambda _: not linux.find_vm_process_by_uuid(cmd.uuid), None, timeout=10, interval=1):
                 raise kvmagent.KvmError('QEMU process still exists after stop: %s' % cmd.uuid)
+            vm_host_file_monitor.stop_vm(cmd.uuid)
             # notify vrouter agent nic removed from source host
             for nic in cmd.vmNics or []:
                 if nic.type == 'TFVNIC':
@@ -15801,7 +15802,7 @@ host side snapshot files chian:
     def _vm_shutdown_event(self, conn, dom, event, detail, opaque):
         try:
             event = LibvirtEventManager.event_to_string(event)
-            if event not in (LibvirtEventManager.EVENT_SHUTDOWN,):
+            if event not in (LibvirtEventManager.EVENT_SHUTDOWN, LibvirtEventManager.EVENT_STOPPED):
                 return
 
             vm_uuid = dom.name()
@@ -15810,6 +15811,12 @@ host side snapshot files chian:
             url = self.config.get(kvmagent.SEND_COMMAND_URL)
             if not url:
                 logger.warn('cannot find SEND_COMMAND_URL, unable to report shutdown event of vm[uuid:%s]' % vm_uuid)
+                return
+
+            if event == LibvirtEventManager.EVENT_STOPPED:
+                if detail in (libvirt.VIR_DOMAIN_EVENT_STOPPED_SHUTDOWN, libvirt.VIR_DOMAIN_EVENT_STOPPED_DESTROYED,
+                              libvirt.VIR_DOMAIN_EVENT_STOPPED_CRASHED, libvirt.VIR_DOMAIN_EVENT_STOPPED_FAILED):
+                    vm_host_file_monitor.stop_vm(vm_uuid, self.config.get(kvmagent.HOST_UUID), url)
                 return
 
             @thread.AsyncThread
@@ -15860,6 +15867,7 @@ host side snapshot files chian:
                 return
 
             vm_uuid = dom.name()
+            vm_host_file_monitor.resume_vm(vm_uuid)
 
             # this is an operation outside zstack, report it
             url = self.config.get(kvmagent.SEND_COMMAND_URL)

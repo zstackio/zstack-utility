@@ -45,7 +45,10 @@ class VmLifecycleWithoutNicsTest(unittest.TestCase):
             'notify_vrouter': lambda cmd: self.events.append(('vrouter', cmd)),
             'transform_to_tf_uuid': lambda uuid: 'tf-' + uuid,
             'logger': Boundary(debug=lambda message: None, warn=lambda message: None),
-            'linux': Boundary(get_exception_stacktrace=lambda: ''),
+            'linux': Boundary(get_exception_stacktrace=lambda: '',
+                              wait_callback_success=lambda check, arg, **kwargs: check(arg),
+                              find_vm_process_by_uuid=lambda uuid: self.events.append('check_qemu')),
+            'vm_host_file_monitor': Boundary(stop_vm=lambda uuid: self.events.append('drain_reports')),
         }
         self.destroy_vm = load_method(VM_PLUGIN, 'VmPlugin', 'destroy_vm', namespace)
         self.stop_vm = load_method(VM_PLUGIN, 'VmPlugin', 'stop_vm', namespace)
@@ -71,7 +74,7 @@ class VmLifecycleWithoutNicsTest(unittest.TestCase):
     def test_stop_without_nics_succeeds(self):
         rsp = self.stop_vm(self.plugin, {'body': json.dumps({'uuid': '0b42630f37d8417480eced62ad89719f', 'type': 'cold'})})
         self.assertTrue(rsp.success)
-        self.assertEqual(['stop'], self.events)
+        self.assertEqual(['stop', 'check_qemu', 'drain_reports'], self.events)
 
     def test_tf_nics_still_notify_vrouter(self):
         rsp = self.run_destroy({'uuid': 'a' * 32, 'vmNics': [{'type': 'TFVNIC', 'uuid': 'nic'}, {'type': 'VNIC', 'uuid': 'other'}]})
