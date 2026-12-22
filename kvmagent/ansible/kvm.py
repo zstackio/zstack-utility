@@ -489,13 +489,22 @@ def install_kvm_pkg():
             if 'storcli' in _dep_list:
                 update_list += ' storcli'
 
+            include_qsd = ''
+            if 'qemu-storage-daemon' not in _skip_list:
+                include_qsd = ('if [ "$pkg" = qemu-kvm ] && rpm -q qemu-storage-daemon >/dev/null; then '
+                               'pkg="$pkg qemu-storage-daemon"; fi;')
+
             # name: install/update kvm related packages on RedHat based OS from user defined repo
             command = ("echo {1} >/var/lib/zstack/dependencies && yum --disablerepo=* --enablerepo={0} clean metadata >/dev/null && \
                     pkg_list=`rpm -q {1} | grep \"not installed\" | awk '{{ print $2 }}'`' {2}' && \
-                    for pkg in {4}; do yum --disablerepo=* --enablerepo={0} install -y $pkg >/dev/null || exit 1; done; \
+                    for pkg in {4}; do \
+                        {include_qsd} \
+                        yum --disablerepo=* --enablerepo={0} install -y $pkg >/dev/null || exit 1; \
+                    done; \
                     pkg_list=`rpm -q {3} | grep \"not installed\" | awk '{{ print $2 }}'` && \
                     for pkg in $pkg_list; do yum --disablerepo=* --enablerepo={0} install -y $pkg >/dev/null || exit 1; done; \
-                    ").format(zstack_repo, dep_list, update_list, no_update_list, dep_list if update_packages == 'true' else '$pkg_list')
+                    ").format(zstack_repo, dep_list, update_list, no_update_list,
+                              dep_list if update_packages == 'true' else '$pkg_list', include_qsd=include_qsd)
             host_post_info.post_label = "ansible.shell.install.pkg"
             host_post_info.post_label_param = dep_list
             run_remote_command(command, host_post_info)
