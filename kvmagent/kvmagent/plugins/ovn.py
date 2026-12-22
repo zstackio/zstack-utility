@@ -456,13 +456,26 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
         if cmd.reInstall is not None:
             reinstall = cmd.reInstall
 
+        is_zns = getattr(cmd, "vSwitchType", None) == VSWITCH_TYPE_ZNS
+        missing_zns_iface_nics = []
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
+            iface_id = self._get_iface_id(cmd, nicName)
+            if is_zns and iface_id is None:
+                logger.warn(
+                    "skip ovn_add_port for ZNS nic %s (uuid=%s): missing ifaceId"
+                    % (nicName, nicUuid)
+                )
+                missing_zns_iface_nics.append(nicName)
+                continue
             vm_uuid = cmd.nicVmInstanceUuidMap.__dict__.get(nicName, None)
             vsctl.addVnic(nicName, nicUuid, vm_uuid, reinstall,
-                          ifaceId=self._get_iface_id(cmd, nicName),
+                          ifaceId=iface_id,
                           txSteering=self._get_tx_steering(cmd, nicName),
                           mtu=self._get_mtu(cmd, nicName))
         rsp = OvnAddPortResponse()
+        if missing_zns_iface_nics:
+            rsp.success = False
+            rsp.error = "missing ifaceId for ZNS nics: %s" % ",".join(sorted(missing_zns_iface_nics))
 
         return jsonobject.dumps(rsp)
 
@@ -623,12 +636,22 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
             if localVnic not in cmd.nicMap.__dict__.keys():
                 vsctl.delVnic(localVnic)
 
+        is_zns = getattr(cmd, "vSwitchType", None) == VSWITCH_TYPE_ZNS
+        missing_zns_iface_nics = []
         for nicName, nicUuid in cmd.nicMap.__dict__.items():
             explicit_mode = self._get_explicit_tx_steering(cmd, nicName)
             explicit_mtu = self._get_mtu(cmd, nicName)
             if nicName not in localVnics:
+                iface_id = self._get_iface_id(cmd, nicName)
+                if is_zns and iface_id is None:
+                    logger.warn(
+                        "skip ovn_sync_ports addVnic for ZNS nic %s (uuid=%s): missing ifaceId"
+                        % (nicName, nicUuid)
+                    )
+                    missing_zns_iface_nics.append(nicName)
+                    continue
                 vsctl.addVnic(nicName, nicUuid, cmd.vmUuid, False,
-                              ifaceId=self._get_iface_id(cmd, nicName),
+                              ifaceId=iface_id,
                               txSteering=explicit_mode or ovn.TX_STEERING_HASH,
                               mtu=explicit_mtu)
             else:
@@ -636,6 +659,10 @@ class OvnNetworkPlugin(kvmagent.KvmAgent):
                     vsctl.ensureVnicTxSteering(nicName, txSteering=explicit_mode)
                 if explicit_mtu is not None:
                     vsctl.ensureVnicMtu(nicName, mtu=explicit_mtu)
+
+        if missing_zns_iface_nics:
+            rsp.success = False
+            rsp.error = "missing ifaceId for ZNS nics: %s" % ",".join(sorted(missing_zns_iface_nics))
 
         return jsonobject.dumps(rsp)
 

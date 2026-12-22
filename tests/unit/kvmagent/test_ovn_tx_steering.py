@@ -175,6 +175,7 @@ def _load_ovn_plugin_methods(ovn_mod):
         ),
         OvnAddPortResponse=lambda: SimpleNamespace(success=True, error=''),
         OvnSyncPortResponse=lambda: SimpleNamespace(success=True, error=''),
+        VSWITCH_TYPE_ZNS='ZNS',
     )
     exec(compile(ast.fix_missing_locations(module), str(path), 'exec'), scope)
     return scope['IsolatedOvnNetworkPlugin'](), vsctl
@@ -319,6 +320,64 @@ def test_ovn_plugin_add_and_sync_ports_propagate_mtu(isolated_ovn):
     vsctl.ensureVnicMtu.assert_called_once_with('vnic63.0', mtu=1300)
     vsctl.addVnic.assert_called_once_with(
         'vnic63.1', 'nic-uuid-2', 'vm-1', False, ifaceId=None, txSteering='hash', mtu=1400
+    )
+
+
+def test_ovn_plugin_zns_skips_missing_iface_id_without_fallback(isolated_ovn):
+    ovn_mod, _ = isolated_ovn
+    plugin, vsctl = _load_ovn_plugin_methods(ovn_mod)
+
+    # Batch ZNS addport: valid NIC is added with its ifaceId; NIC missing ifaceId is NOT added/overwritten
+    add_payload = json.dumps({
+        'vSwitchType': 'ZNS',
+        'sync': False,
+        'reInstall': False,
+        'nicMap': {'vnic1.0': 'nic-uuid-1', 'vnic1.1': 'nic-uuid-2'},
+        'nicVmInstanceUuidMap': {'vnic1.0': 'vm-1', 'vnic1.1': 'vm-1'},
+        'ifaceIdMap': {'vnic1.0': 'ca5ef459-1d6c-45b6-9a98-fd56e1b4398b'},
+        'txSteeringMap': {'vnic1.0': 'hash', 'vnic1.1': 'hash'},
+    })
+    raw_rsp = plugin.ovn_add_port({'body': add_payload})
+    rsp = json.loads(raw_rsp)
+    assert rsp['success'] is False
+    assert 'vnic1.1' in rsp['error']
+    vsctl.addVnic.assert_called_once_with(
+        'vnic1.0', 'nic-uuid-1', 'vm-1', False,
+        ifaceId='ca5ef459-1d6c-45b6-9a98-fd56e1b4398b', txSteering='hash', mtu=None
+    )
+
+    # ZNS syncports: existing local port is preserved, missing new port without ifaceId is skipped
+    vsctl.reset_mock()
+    vsctl.getVnicsByVmUuid.return_value = ['vnic1.0']
+    sync_payload = json.dumps({
+        'vSwitchType': 'ZNS',
+        'vmUuid': 'vm-1',
+        'nicMap': {'vnic1.0': 'nic-uuid-1', 'vnic1.1': 'nic-uuid-2'},
+        'ifaceIdMap': {'vnic1.0': 'ca5ef459-1d6c-45b6-9a98-fd56e1b4398b'},
+        'txSteeringMap': {'vnic1.0': 'hash', 'vnic1.1': 'hash'},
+    })
+    raw_sync_rsp = plugin.ovn_sync_ports({'body': sync_payload})
+    sync_rsp = json.loads(raw_sync_rsp)
+    assert sync_rsp['success'] is False
+    assert 'vnic1.1' in sync_rsp['error']
+    vsctl.delVnic.assert_not_called()
+    vsctl.addVnic.assert_not_called()
+    vsctl.ensureVnicTxSteering.assert_called_once_with('vnic1.0', txSteering='hash')
+
+    # Non-ZNS (OVN_DPDK) continues allowing missing ifaceId fallback
+    vsctl.reset_mock()
+    ovn_payload = json.dumps({
+        'vSwitchType': 'OvnDpdk',
+        'sync': False,
+        'reInstall': False,
+        'nicMap': {'vnic2.0': 'nic-uuid-3'},
+        'nicVmInstanceUuidMap': {'vnic2.0': 'vm-2'},
+        'ifaceIdMap': {},
+    })
+    ovn_rsp = json.loads(plugin.ovn_add_port({'body': ovn_payload}))
+    assert ovn_rsp['success'] is True
+    vsctl.addVnic.assert_called_once_with(
+        'vnic2.0', 'nic-uuid-3', 'vm-2', False, ifaceId=None, txSteering='hash', mtu=None
     )
 
 
