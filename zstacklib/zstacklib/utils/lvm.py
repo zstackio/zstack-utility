@@ -1191,6 +1191,41 @@ def check_missing_pv(vgUuid):
                 raise Exception("vg %s was missing pv[name:%s, uuid:%s] , unable to restore" % (vgUuid, pv_name, pv_uuid))
             restore_missing_pv(pv_name)
 
+def list_lvs(vgUuid):
+    cmd = ("timeout -s SIGKILL 30 %s -a --reportformat json -o vg_uuid,lv_uuid %s" %
+           (subcmd("lvs"), linux.shellquote(vgUuid)))
+    rc, output, err = bash.bash_roe(cmd)
+    if rc != 0:
+        logger.warn("failed to query LVs for VG %s: %s" % (vgUuid, err))
+        return
+
+    rows = simplejson.loads(output)["report"][0]["lv"]
+    if any(not row.get("vg_uuid") or not row.get("lv_uuid") for row in rows):
+        logger.warn("missing UUID in LV report for VG %s" % vgUuid)
+        return
+    return rows
+
+
+@linux.ignoreerror
+def remove_stale_lvm_mappings(vgUuid, dm_tables):
+    lvs = list_lvs(vgUuid)
+    if not lvs:
+        return
+
+    prefix = "LVM-" + lvs[0]["vg_uuid"].replace("-", "")
+    lv_uuids = {prefix + lv["lv_uuid"].replace("-", "") for lv in lvs}
+    dm_names = {uuid: name for name, (_, _, uuid) in dm_tables.items()
+                if uuid.startswith(prefix) and len(uuid) == len(prefix) + 32}
+    for uuid in sorted(dm_names.keys() - lv_uuids):
+        name = dm_names[uuid]
+        logger.warn("removing stale DM mapping %s with UUID %s" % (name, uuid))
+        rc, _, err = bash.bash_roe("timeout -s SIGKILL 30 dmsetup remove --uuid %s" % linux.shellquote(uuid))
+        if rc != 0:
+            logger.warn("failed to remove stale DM mapping %s: %s" % (uuid, err))
+        else:
+            del dm_tables[name]
+
+
 def list_lvs_expected_devices(vgUuid):
     cmd = ("%s --segments --reportformat json --config report/mark_hidden_devices=0 "
            "-o vg_name,pv_name,pv_major,pv_minor,lv_name,segtype -S %s" %
@@ -1252,7 +1287,7 @@ def list_dm_actual_devices():
                 complete = False
                 continue
             devices.add(tokens[3])
-        dm_tables[fields[0].strip()] = (devices, complete)
+        dm_tables[fields[0].strip()] = (devices, complete, fields[1].strip())
     return dm_tables
 
 def find_mismatched_lvs(lvs, dm_tables):
@@ -1277,11 +1312,12 @@ def find_mismatched_lvs(lvs, dm_tables):
 
 @linux.ignoreerror
 def refresh_mismatched_lvs(vgUuid):
+    dm_tables = list_dm_actual_devices()
+    if not dm_tables:
+        return
+    remove_stale_lvm_mappings(vgUuid, dm_tables)
     lvs = list_lvs_expected_devices(vgUuid)
     if not lvs:
-        return
-    dm_tables = list_dm_actual_devices()
-    if dm_tables is None:
         return
     mismatched_lvs = find_mismatched_lvs(lvs, dm_tables)
     if not mismatched_lvs:

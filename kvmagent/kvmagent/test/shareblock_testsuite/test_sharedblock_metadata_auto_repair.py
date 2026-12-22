@@ -58,6 +58,7 @@ class TestSharedBlockPlugin(TestCase, SharedBlockPluginTestStub):
 
         self.lvm_repair_cmd_test()
         self.dm_table_refresh_test()
+        self.stale_dm_cleanup_test()
 
         ver = lvm.get_sanlock_patch_version()
         if not (ver and ver.isdigit()) or int(ver) < 7:
@@ -113,6 +114,59 @@ class TestSharedBlockPlugin(TestCase, SharedBlockPluginTestStub):
         finally:
             lvm.delete_lv(test_lv, raise_exception=False)
             bash.bash_r("dmsetup remove %s" % wrong_dm_name)
+
+    def stale_dm_cleanup_test(self):
+        image = misc.uuid()
+        backing = misc.uuid() + misc.uuid()[:8]
+        meta = lvm.get_meta_lv_path(image)
+        lv_names = (image, backing, meta)
+        backing_lv = "/dev/{}/{}".format(vgUuid, backing)
+        old_uuids = {}
+
+        def dm_uuid(name):
+            return bash.bash_errorout("dmsetup info -c --noheadings -o uuid %s-%s" % (vgUuid, name)).strip()
+
+        def reconnect_and_list_dm_uuids():
+            rsp = self.connect(blockUuids[0 : 1], blockUuids, vgUuid, hostUuid, hostId, forceWipe=False)
+            self.assertEqual(True, rsp.success, rsp.error)
+            return bash.bash_errorout("dmsetup info -c --noheadings -o uuid").split()
+
+        try:
+            for name in lv_names:
+                path = "/dev/{}/{}".format(vgUuid, name)
+                self.assertTrue(lvm.create_lv_from_absolute_path(path, 4194304, tag=lvm.IMAGE_TAG, lock=False))
+                old_uuid = dm_uuid(name)
+                lvm.delete_lv(path)
+                self.assertFalse(lvm.lv_exists(path), path)
+                old_uuids[name] = old_uuid
+
+            self.assertTrue(lvm.create_lv_from_absolute_path(backing_lv, 4194304, tag=lvm.IMAGE_TAG, lock=False))
+            new_uuid = dm_uuid(backing)
+            self.assertNotEqual(old_uuids[backing], new_uuid)
+            lvm.deactive_lv(backing_lv)
+
+            # Recreate the stale mappings without pointing them at freed extents.
+            for name, uuid in old_uuids.items():
+                bash.bash_errorout("dmsetup create %s-%s --uuid %s --table '0 8192 zero'" % (vgUuid, name, uuid))
+                self.assertEqual(uuid, dm_uuid(name))
+
+            with open("/dev/mapper/%s-%s" % (vgUuid, image), "rb"):
+                uuids = reconnect_and_list_dm_uuids()
+                self.assertIn(old_uuids[image], uuids)
+                self.assertNotIn(old_uuids[backing], uuids)
+                self.assertNotIn(old_uuids[meta], uuids)
+
+            lvm.active_lv_with_check(backing_lv, shared=True)
+            self.assertEqual(new_uuid, dm_uuid(backing))
+
+            uuids = reconnect_and_list_dm_uuids()
+            self.assertNotIn(old_uuids[image], uuids)
+            self.assertEqual(new_uuid, dm_uuid(backing))
+        finally:
+            for uuid in old_uuids.values():
+                bash.bash_r("dmsetup remove --uuid %s" % uuid)
+            for name in lv_names:
+                lvm.delete_lv("/dev/{}/{}".format(vgUuid, name), raise_exception=False)
 
     def lvlk_repair_test(self):
         volume_uuid = misc.uuid()
