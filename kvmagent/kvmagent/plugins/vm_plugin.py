@@ -4111,10 +4111,11 @@ class Vm(object):
             logger.warn('failed to patch xml from saved image, falling back to original xml: %s' % str(ex))
             return
 
-        # Preserve both layouts even if the best-effort CPU patch fails.
+        # Preserve these changes even if the best-effort CPU patch fails.
         queues_changed = nics and self._patch_vhost_user_queues(current_tree, saved_tree, nics, cmd.nics)
         backing_changed = x86_numa and self._patch_numa_memory_backing_from_saved_image(current_tree, saved_tree)
-        if queues_changed or backing_changed:
+        pmu_changed = self._patch_pmu_from_saved_image(current_tree, saved_tree)
+        if queues_changed or backing_changed or pmu_changed:
             self.domain_xml = etree.tostring(current_tree, encoding='unicode')
 
         try:
@@ -4231,6 +4232,24 @@ class Vm(object):
         if backing is None:
             backing = e(current, 'memoryBacking')
         backing.extend(node for node in (source, access) if node is not None)
+        return True
+
+    @staticmethod
+    def _patch_pmu_from_saved_image(current, saved):
+        current_pmu = current.find('./features/pmu')
+        saved_pmu = saved.find('./features/pmu')
+        if current_pmu is None and saved_pmu is None:
+            return False
+        if current_pmu is not None and saved_pmu is not None and current_pmu.attrib == saved_pmu.attrib:
+            return False
+
+        features = current.find('features')
+        if current_pmu is not None:
+            features.remove(current_pmu)
+        if saved_pmu is not None:
+            if features is None:
+                features = e(current, 'features')
+            features.append(saved_pmu)
         return True
 
     @staticmethod

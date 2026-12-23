@@ -1,3 +1,4 @@
+import itertools
 import unittest
 import xml.etree.ElementTree as etree
 from unittest import mock
@@ -12,6 +13,32 @@ class TestMemorySnapshotRestore(unittest.TestCase):
 
         def saveImageGetXMLDesc(self, path, flags):
             return self.saved_xml
+
+    def test_restore_preserves_saved_pmu_and_current_disk_path(self):
+        def domain(state, path):
+            pmu = '<pmu state="%s"/>' % state if state else ''
+            return ('<domain><features><acpi/>%s</features><devices><disk><source file="%s"/></disk>'
+                    '</devices></domain>') % (pmu, path)
+
+        states = (None, 'off', 'on')
+        for arch, saved, current in itertools.product(('aarch64', 'x86_64'), states, states):
+            with self.subTest(arch=arch, saved=saved, current=current):
+                vm = vm_plugin.Vm()
+                vm.domain_xml = domain(current, '/current')
+                conn = mock.Mock()
+                conn.saveImageGetXMLDesc.return_value = domain(saved, '/old')
+                with mock.patch.object(vm_plugin, 'HOST_ARCH', arch), \
+                        mock.patch.object(vm_plugin.LibvirtAutoReconnect, 'conn', conn):
+                    vm.restore('/snapshot')
+
+                conn.defineXML.assert_called_once_with(vm.domain_xml)
+                conn.restoreFlags.assert_called_once_with('/snapshot', vm.domain_xml)
+                root = etree.fromstring(vm.domain_xml)
+                self.assertEqual([saved] if saved else [], [p.get('state') for p in root.findall('features/pmu')])
+                self.assertIsNotNone(root.find('features/acpi'))
+                self.assertEqual('/current', root.find('devices/disk/source').get('file'))
+                if saved == current:
+                    self.assertEqual(domain(current, '/current'), vm.domain_xml)
 
     def test_i440fx_only_includes_pc_machine_types(self):
         self.assertTrue(vm_plugin.is_i440fx_machine_type('pc'))
