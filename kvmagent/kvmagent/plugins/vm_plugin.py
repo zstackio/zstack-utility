@@ -2896,6 +2896,75 @@ class Vm(object):
         define_xml()
         restore_from_file()
 
+    @staticmethod
+    def _disk_matches(current, saved):
+        if current.get('device') != saved.get('device'):
+            return False
+
+        current_serial = (current.findtext('serial') or '').strip()
+        saved_serial = (saved.findtext('serial') or '').strip()
+        if current_serial and saved_serial:
+            return current_serial == saved_serial
+
+        current_target = current.find('target')
+        saved_target = saved.find('target')
+        if current_target is not None and saved_target is not None:
+            return bool(current_target.get('dev')) and all(
+                current_target.get(attr) == saved_target.get(attr) for attr in ['dev', 'bus'])
+
+        current_source = current.find('source')
+        saved_source = saved.find('source')
+        if current_source is not None and saved_source is not None:
+            return current_source.get('protocol') == saved_source.get('protocol') and any(
+                current_source.get(attr) and current_source.get(attr) == saved_source.get(attr)
+                for attr in ['file', 'dev', 'name'])
+
+        return False
+
+    @staticmethod
+    def _reorder_disk_xml_by_saved_image(current_tree, saved_tree):
+        current_devices = current_tree.find('devices')
+        saved_devices = saved_tree.find('devices')
+
+        if current_devices is None or saved_devices is None:
+            return False
+
+        current_disks = [dev for dev in list(current_devices) if dev.tag == 'disk']
+        saved_disks = [dev for dev in list(saved_devices) if dev.tag == 'disk']
+        if len(current_disks) < 2 or len(saved_disks) < 2:
+            return False
+
+        ordered_disks = []
+        used_disk_ids = set()
+        for saved_disk in saved_disks:
+            matched_disks = [disk for disk in current_disks if id(disk) not in used_disk_ids
+                             and Vm._disk_matches(disk, saved_disk)]
+            if len(matched_disks) != 1:
+                continue
+
+            disk = matched_disks[0]
+            ordered_disks.append(disk)
+            used_disk_ids.add(id(disk))
+
+        if not ordered_disks:
+            return False
+
+        for disk in current_disks:
+            if id(disk) not in used_disk_ids:
+                ordered_disks.append(disk)
+
+        if [id(disk) for disk in ordered_disks] == [id(disk) for disk in current_disks]:
+            return False
+
+        first_disk_index = list(current_devices).index(current_disks[0])
+        for disk in current_disks:
+            current_devices.remove(disk)
+
+        for index, disk in enumerate(ordered_disks):
+            current_devices.insert(first_disk_index + index, disk)
+
+        return True
+
     def _patch_xml_from_saved_image(self, path):
         """Restore the saved CPU ABI and hotplug layout."""
         try:
@@ -2907,6 +2976,8 @@ class Vm(object):
             current_tree = etree.fromstring(self.domain_xml)
 
             patched = []
+            if self._reorder_disk_xml_by_saved_image(current_tree, saved_tree):
+                patched.append('disk order')
             if self._patch_cpu_from_saved_image(current_tree, saved_tree):
                 patched.append('cpu')
             if self._patch_vcpus_from_saved_image(current_tree, saved_tree):
