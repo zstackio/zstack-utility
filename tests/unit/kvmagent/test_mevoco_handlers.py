@@ -1579,6 +1579,77 @@ class TestMevocoApplyUserdataInternals:
         assert not os.path.exists(os.path.join(vm_root, "password"))
         assert os.path.exists(os.path.join(vm_root, "meta-data", "instance-id"))
 
+    def test_write_metadata_files_prunes_stale_macs_and_network_dir(self, tmp_path: object):
+        import shutil
+
+        plugin = _make_plugin()
+        linux = cast(MagicMock, importlib.import_module("zstacklib.utils.linux"))
+        linux.mkdir = MagicMock(side_effect=lambda path, _mode=None: os.makedirs(path, exist_ok=True))
+        linux.rm_dir_force = MagicMock(
+            side_effect=lambda p: shutil.rmtree(p, ignore_errors=True)
+            if os.path.isdir(p)
+            else (os.remove(p) if os.path.exists(p) else None)
+        )
+
+        meta_root = os.path.join(str(tmp_path), "meta-data")
+        os.makedirs(meta_root, exist_ok=True)
+        metadata = _Obj(
+            vmUuid="vm-1",
+            vmHostname="vm1.local",
+            regionName="zone1",
+            mac="fa:16:3e:00:00:01",
+            vpcId=None,
+            dnsServersIp=None,
+        )
+        nic1 = _Obj(
+            macAddress="fa:16:3e:00:00:01",
+            gateway="10.0.0.1",
+            netmask="255.255.255.0",
+            ip="10.0.0.2",
+            vpcCidrBlock="10.0.0.0/24",
+            vSwitchCidrBlock="10.0.0.0/24",
+        )
+        nic2 = _Obj(
+            macAddress="fa:16:3e:00:00:02",
+            gateway="10.0.1.1",
+            netmask="255.255.255.0",
+            ip="10.0.1.2",
+            vpcCidrBlock="10.0.1.0/24",
+            vSwitchCidrBlock="10.0.1.0/24",
+        )
+
+        plugin._write_metadata_files(
+            meta_root,
+            _Obj(metadata=metadata, vmIp="10.0.0.2", networkInterfaces=[nic1, nic2]),
+        )
+        macs_root = os.path.join(meta_root, "network", "interfaces", "macs")
+        with open(os.path.join(meta_root, "index.html"), encoding="utf-8") as fd:
+            assert "network/\n" in fd.read()
+        with open(os.path.join(macs_root, "index.html"), encoding="utf-8") as fd:
+            assert fd.read() == "fa:16:3e:00:00:01\nfa:16:3e:00:00:02\n"
+        assert os.path.isdir(os.path.join(macs_root, "fa:16:3e:00:00:01"))
+        assert os.path.isdir(os.path.join(macs_root, "fa:16:3e:00:00:02"))
+
+        # Detaching secondary NIC removes its stale <mac> directory
+        plugin._write_metadata_files(
+            meta_root,
+            _Obj(metadata=metadata, vmIp="10.0.0.2", networkInterfaces=[nic1]),
+        )
+        with open(os.path.join(macs_root, "index.html"), encoding="utf-8") as fd:
+            assert fd.read() == "fa:16:3e:00:00:01\n"
+        assert os.path.isdir(os.path.join(macs_root, "fa:16:3e:00:00:01"))
+        assert not os.path.exists(os.path.join(macs_root, "fa:16:3e:00:00:02"))
+
+        # Non-desktop VM (empty networkInterfaces) removes stale meta-data/network directory
+        plugin._write_metadata_files(
+            meta_root,
+            _Obj(metadata=metadata, vmIp="10.0.0.2", networkInterfaces=[]),
+        )
+        with open(os.path.join(meta_root, "index.html"), encoding="utf-8") as fd:
+            assert "network/" not in fd.read()
+        assert not os.path.exists(os.path.join(meta_root, "network"))
+        assert os.path.exists(os.path.join(meta_root, "instance-id"))
+
 
 
 @pytest.mark.kvmagent
