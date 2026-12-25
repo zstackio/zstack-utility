@@ -1977,14 +1977,22 @@ mimetype.assign = (
             if not os.path.exists(macs_root):
                 linux.mkdir(macs_root)
 
-            # macs/index.html: keep entries without trailing '/' so cloud-init
-            # DataSourceEc2 does not parse AliYun-format macs/ without vpc-id as
-            # Ec2 Classic and overwrite static NIC configs on every reboot.
+            # macs/index.html is only generated for Wuying desktop VMs (role=desktop).
+            # Keep entries without trailing '/' for compatibility with existing Wuying images.
             mac_index_file_path = os.path.join(macs_root, 'index.html')
             mac_index = ''
+            active_macs = set()
             for nic in self.network_interfaces:
                 mac_index += nic.macAddress + '\n'
+                if getattr(nic, 'macAddress', None):
+                    active_macs.add(nic.macAddress)
             write_file_if_changed(mac_index_file_path, mac_index)
+
+            if os.path.isdir(macs_root):
+                for entry in os.listdir(macs_root):
+                    if entry == 'index.html' or entry in active_macs:
+                        continue
+                    linux.rm_dir_force(os.path.join(macs_root, entry))
 
             # write value to file for each nic
             for nic in self.network_interfaces:
@@ -2048,8 +2056,8 @@ mimetype.assign = (
             write_file_if_changed(nameservers_file_path, to.metadata.dnsServersIp)
             dns_conf_index_path = os.path.join(dns_conf_dir, 'index.html')
             write_file_if_changed(dns_conf_index_path, 'nameservers\n')
+        network_root = os.path.join(meta_root, 'network')
         if to.networkInterfaces:
-            network_root = os.path.join(meta_root, 'network')
             if not os.path.exists(network_root):
                 linux.mkdir(network_root)
             network_index = os.path.join(network_root, 'index.html')
@@ -2060,10 +2068,11 @@ mimetype.assign = (
             interfaces_index = os.path.join(interfaces_root, 'index.html')
             write_file_if_changed(interfaces_index, 'macs/\n')
 
-        # network/interfaces/macs
-        if to.networkInterfaces:
+            # network/interfaces/macs
             handler = self.NetworkInterfaceHandler(meta_root, to.networkInterfaces)
             handler.write_network_interface_files()
+        else:
+            linux.rm_dir_force(network_root)
 
     @in_bash
     def _apply_userdata_vmdata(self, to):
