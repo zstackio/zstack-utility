@@ -36,7 +36,7 @@ class TestVmNvramLifecycle(TestCase):
             rsp = jsonobject.loads(plugin.destroy_vm(req))
 
         self.assertTrue(rsp.success)
-        vm.destroy.assert_called_once_with()
+        vm.destroy.assert_called_once_with(keep_nvram=False)
 
     def test_start_keeps_existing_uefi_nvram(self):
         cmd = vm_utils.create_startvm_body_jsonobject()

@@ -32,7 +32,8 @@ class VmLifecycleWithoutNicsTest(unittest.TestCase):
 
     def setUp(self):
         self.events = []
-        self.vm = Boundary(destroy=lambda: self.events.append('destroy'))
+        self.vm = Boundary(destroy=lambda keep_nvram=False: self.events.append(('destroy', keep_nvram)),
+                           domain_xmlobject=Boundary(has_element=lambda path: path == 'os.nvram'))
         namespace = {
             'kvmagent': Boundary(replyerror=lambda handler: handler, KvmError=KvmError),
             'jsonobject': Boundary(loads=self.loads, dumps=lambda rsp: rsp),
@@ -60,6 +61,7 @@ class VmLifecycleWithoutNicsTest(unittest.TestCase):
         values = json.loads(body)
         nics = values.get('vmNics')
         return Boundary(uuid=values['uuid'], debug=values.get('debug', False),
+                        keepNvram=values.get('keepNvram'),
                         vmNics=None if nics is None else [Boundary(**nic) for nic in nics])
 
     def run_destroy(self, body):
@@ -69,7 +71,19 @@ class VmLifecycleWithoutNicsTest(unittest.TestCase):
         vm_uuid = '164ca253505549f89350b619c362b114'
         rsp = self.run_destroy({'uuid': vm_uuid})
         self.assertTrue(rsp.success)
-        self.assertEqual(['destroy', ('clean_firmware', vm_uuid)], self.events)
+        self.assertEqual([('destroy', False), ('clean_firmware', vm_uuid)], self.events)
+
+    def test_recoverable_destroy_keeps_nvram_even_on_retry_without_domain(self):
+        cmd = {'uuid': 'a' * 32, 'keepNvram': True}
+        self.assertTrue(self.run_destroy(cmd).success)
+        self.vm = None
+        self.assertTrue(self.run_destroy(cmd).success)
+        self.assertEqual([('destroy', True)], self.events)
+
+    def test_recoverable_destroy_does_not_change_bios_undefine(self):
+        self.vm.domain_xmlobject.has_element = lambda path: False
+        self.assertTrue(self.run_destroy({'uuid': 'a' * 32, 'keepNvram': True}).success)
+        self.assertEqual([('destroy', False), ('clean_firmware', 'a' * 32)], self.events)
 
     def test_stop_without_nics_succeeds(self):
         rsp = self.stop_vm(self.plugin, {'body': json.dumps({'uuid': '0b42630f37d8417480eced62ad89719f', 'type': 'cold'})})
@@ -79,7 +93,7 @@ class VmLifecycleWithoutNicsTest(unittest.TestCase):
     def test_tf_nics_still_notify_vrouter(self):
         rsp = self.run_destroy({'uuid': 'a' * 32, 'vmNics': [{'type': 'TFVNIC', 'uuid': 'nic'}, {'type': 'VNIC', 'uuid': 'other'}]})
         self.assertTrue(rsp.success)
-        self.assertEqual('destroy', self.events[0])
+        self.assertEqual(('destroy', False), self.events[0])
         self.assertEqual(1, len([event for event in self.events if event[0] == 'vrouter']))
         self.assertEqual(('clean_firmware', 'a' * 32), self.events[-1])
 

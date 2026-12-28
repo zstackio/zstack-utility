@@ -4547,9 +4547,9 @@ class Vm(object):
             logger.warn('failed to undefine vm, timeout after 60 secs')
             raise kvmagent.KvmError('failed to stop vm, timeout after 60 secs')
 
-    def destroy(self):
+    def destroy(self, keep_nvram=False):
         managed_nvram = nvram.build_nvram_fd_path(self.uuid, True) != nvram.build_nvram_fd_path(self.uuid)
-        self.stop(strategy='cold', keep_nvram=managed_nvram)
+        self.stop(strategy='cold', keep_nvram=keep_nvram or managed_nvram)
 
     def pause(self, timeout=5):
         def loop_suspend(_):
@@ -11033,10 +11033,12 @@ class VmPlugin(kvmagent.KvmAgent):
         try:
             self._record_operation(cmd.uuid, self.VM_OP_DESTROY)
 
+            keep_nvram = getattr(cmd, 'keepNvram', False) is True
             vm = get_vm_by_uuid(cmd.uuid, False)
             if vm:
+                keep_nvram = keep_nvram and vm.domain_xmlobject.has_element('os.nvram')
                 vmUseOpenvSwitch = ovs.isVmUseOpenvSwitch(cmd.uuid)
-                vm.destroy()
+                vm.destroy(keep_nvram=keep_nvram)
                 delVnicFromOvsByVmUuidIfExist(cmd.uuid)
                 if vmUseOpenvSwitch:
                     ovs.getOvsCtl(with_dpdk=True).destoryNicBackend(cmd.uuid)
@@ -11050,7 +11052,8 @@ class VmPlugin(kvmagent.KvmAgent):
                         ]
                         notify_vrouter(vrouter_cmd)
                 logger.debug('successfully destroyed vm[uuid:%s]' % cmd.uuid)
-            self.clean_vm_firmware_flash(cmd.uuid)
+            if not keep_nvram:
+                self.clean_vm_firmware_flash(cmd.uuid)
         except kvmagent.KvmError as e:
             logger.warn(linux.get_exception_stacktrace())
             rsp.error = str(e)

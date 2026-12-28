@@ -221,6 +221,16 @@ class FirmwareCleanupTest(unittest.TestCase):
         self.assertTrue(vm.domain.flags[-1] & self.libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
         self.assertFalse(vm.domain.flags[-1] & self.libvirt.VIR_DOMAIN_UNDEFINE_KEEP_NVRAM)
 
+    def test_recoverable_destroy_preserves_nvram_on_undefine_retry(self):
+        vm = self.vm(fail_first=True)
+        vm.stop = types.MethodType(self.stop, vm)
+        production_method("Vm", "destroy", self.scope)(vm, keep_nvram=True)
+        self.assertFalse(vm.domain.defined)
+        self.assertEqual(2, len(vm.domain.flags))
+        for flags in vm.domain.flags:
+            self.assertTrue(flags & self.libvirt.VIR_DOMAIN_UNDEFINE_KEEP_NVRAM)
+            self.assertFalse(flags & self.libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
+
     def test_destroy_preserves_managed_nvram_and_tpm(self):
         vm = self.vm()
         self.nvram.build_nvram_fd_path = lambda uuid, managed=False: 'managed.fd' if managed else 'old.fd'
