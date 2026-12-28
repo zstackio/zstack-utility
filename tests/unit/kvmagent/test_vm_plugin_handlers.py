@@ -4401,34 +4401,41 @@ class TestVmStartCmdXmlBuild:
         prepare.assert_not_called()
         remove.assert_not_called()
 
-    @pytest.mark.parametrize('with_tpm', [False, True])
-    def test_modern_uefi_uses_managed_nvram_only_with_tpm_or_secure_boot(
-        self, with_tpm
+    @pytest.mark.parametrize('with_tpm, secure_boot, plain_available, loader', [
+        (False, False, True, 'OVMF_CODE.fd'),
+        (True, False, True, 'OVMF_CODE.secboot.fd'),
+        (False, True, True, 'OVMF_CODE.secboot.fd'),
+        (True, True, True, 'OVMF_CODE.secboot.fd'),
+        (False, False, False, 'OVMF_CODE.secboot.fd'),
+    ])
+    def test_modern_uefi_loader_and_nvram(
+        self, with_tpm, secure_boot, plain_available, loader
     ):
         cmd = self._build_start_cmd()
         cmd.modernOvmf = True
-        cmd.secureBoot = False
+        cmd.secureBoot = secure_boot
         if with_tpm:
             cmd.tpm = jsonobject.loads(
                 '{"installPath": "/var/lib/libvirt/swtpm/vm-uuid"}'
             )
         with (
+            patch.object(vm_plugin, 'isfile', return_value=plain_available),
             patch('os.path.getsize', return_value=540672),
             patch.object(
                 vm_plugin.nvram_secure_boot, 'prepare_secure_boot_nvram'
             ) as prepare,
         ):
             root = ET.fromstring(self._build_start_vm_xml(cmd))
-        assert root.findtext('os/loader') == (
-            '/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd'
-        )
-        assert root.find('os/loader').get('secureBoot') is None
+        assert root.findtext('os/loader') == '/usr/share/edk2/ovmf/' + loader
+        assert root.find('os/loader').get('secureBoot') == ('yes' if secure_boot else None)
+        assert root.find('os/nvram').get('template') == '/usr/share/edk2/ovmf/OVMF_VARS.fd'
         assert root.find('features/smm').get('state') == 'on'
         assert (root.find('devices/tpm') is not None) == with_tpm
         nvram = root.findtext('os/nvram/source') or root.findtext('os/nvram')
-        if with_tpm:
+        if with_tpm or secure_boot:
             assert nvram.endswith('/vm-uuid-host-files/vm-uuid.fd')
             assert prepare.call_args[0][0] == nvram
+            assert prepare.call_args[0][2] is secure_boot
             assert prepare.call_args.kwargs['require_modern']
         else:
             assert nvram == '/var/lib/libvirt/qemu/nvram/vm-uuid.fd'

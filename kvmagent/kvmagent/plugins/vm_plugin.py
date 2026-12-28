@@ -17,6 +17,7 @@ import xml.etree.ElementTree as etree
 import re
 import shlex
 import platform
+from os.path import isfile
 from time import sleep
 
 import netaddr
@@ -7848,7 +7849,9 @@ class Vm(object):
             if host_arch == "x86_64" and cmd.bootMode == "UEFI":
                 e(os, 'type', 'hvm', attrib={'machine': machine_type})
                 if use_modern_firmware:
-                    loader = '/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd'
+                    loader = '/usr/share/edk2/ovmf/OVMF_CODE.fd'
+                    if need_register_nvram or not isfile(loader):
+                        loader = '/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd'
                     nvram_template = nvram_secure_boot.MODERN_VARS_TEMPLATE
                 else:
                     loader = '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd'
