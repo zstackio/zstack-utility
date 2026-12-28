@@ -2386,7 +2386,7 @@ uz_stop_zstack(){
     trap 'traplogger $LINENO "$BASH_COMMAND" $?'  DEBUG
     zstack-ctl stop >>$ZSTACK_INSTALL_LOG 2>&1
     # make sure zstack is stopped
-    ps axu | grep java | grep 'appName=zstack' >>$ZSTACK_INSTALL_LOG 2>&1
+    ps axu | grep java | grep 'appName=[z]stack' >>$ZSTACK_INSTALL_LOG 2>&1
     if [ $? -eq 0 ];then
         fail "Stop ${PRODUCT_NAME,,} failed!"
     fi
