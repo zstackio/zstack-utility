@@ -5377,7 +5377,7 @@ setup_install_param
 #Delete old monitoring data if NEED_DROP_DB
 if [ -n "$NEED_DROP_DB" ]; then
   # Stop mn process before dropping DB to avoid DB operation failures
-  zstack-ctl stop_node 2>/dev/null || true
+  zstack-ctl stop_node >>"$ZSTACK_INSTALL_LOG" 2>&1 || true
   ZSTACK_PID=`ps aux | grep 'appName=zstack' | grep -v 'grep' | awk '{ print $2 }'`
   [ -n "$ZSTACK_PID" ] && kill -9 $ZSTACK_PID 2>/dev/null || true
   kill -9 `ps aux | grep "/var/lib/zstack/prometheus/data" | grep -v 'grep' | awk -F ' ' '{ print $2 }'` 2>/dev/null
@@ -5387,7 +5387,10 @@ if [ -n "$NEED_DROP_DB" ]; then
   rm -rf /var/lib/zstack/influxdb/
 fi
 
-zstack-ctl configure management.server.ip="${MANAGEMENT_IP}"
+if ! zstack-ctl configure management.server.ip="${MANAGEMENT_IP}" ||
+   ! zstack-ctl get_configuration management.server.ip >/dev/null; then
+    fail2 "Failed to configure management.server.ip. Check the management IP and retry."
+fi
 configure_management_ip6
 
 zstack-ctl configure RepoVersion.Strategy="permissive"
