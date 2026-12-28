@@ -83,7 +83,7 @@ class StartVmRunningTest(unittest.TestCase):
         if self.stop_error:
             raise self.stop_error
 
-    def factory(self, cmd):
+    def factory(self, cmd, memory_config=None):
         self.events.append(('factory', cmd))
         return self.new_vm
 
