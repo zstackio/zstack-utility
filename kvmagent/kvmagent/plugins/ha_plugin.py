@@ -476,7 +476,7 @@ class PhysicalNicFencer(AbstractHaFencer):
 
         if not xml:
             file_name = '%s.xml' % vm_uuid
-            xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+            xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
             if not xml:
                 xml = bash.bash_o('timeout 5 virsh dumpxml %s' % vm_uuid)
 
@@ -612,7 +612,7 @@ class PhysicalNicFencer(AbstractHaFencer):
         vm_in_process_uuid_list = find_vm_uuid_list_by_process()
         for vm_uuid in vm_in_process_uuid_list:
             file_name = '%s.xml' % vm_uuid
-            xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+            xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
             if not xml:
                 logger.warn('cannot read xml file %s' % file_name)
                 continue
@@ -642,7 +642,7 @@ class PhysicalNicFencer(AbstractHaFencer):
         cannot be read (safe fallback, let virsh decide).
         """
         file_name = "%s.xml" % vm_uuid
-        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
         if not xml:
             return True  # XML unreadable, fall back to virsh
 
@@ -666,7 +666,7 @@ class PhysicalNicFencer(AbstractHaFencer):
         vm_in_process_uuid_list = find_vm_uuid_list_by_virsh()
         for vm_uuid in vm_in_process_uuid_list:
             file_name = '%s.xml' % vm_uuid
-            xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+            xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
             # Skip expensive virsh domiflist when XML shows VM has no bridge
             # related to faulted NICs (core fix for ZSTAC-79557)
             if not self._vm_may_use_faulted_nic_by_xml(vm_uuid, falut_nic):
@@ -1864,7 +1864,7 @@ def find_ps_running_vm(store_uuid):
     for file_name in os.listdir(LIVE_LIBVIRT_XML_DIR):
         if not live_vm_xml_pattern.match(file_name):
             continue
-        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
         if not xml:
             continue
 
@@ -1947,7 +1947,7 @@ def get_runnning_vm_root_volume_on_ps(maxAttempts, strategy, mountPath, isFlushb
         if len(xs) != 2 or xs[1] != "xml":
             continue
 
-        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
         if not mountPath in xml:
             continue
 
@@ -2059,7 +2059,7 @@ def kill_progresses_using_mount_path(mount_path):
 
 def get_block_vm_root_volume_path(vm_uuid, root_volume_path):
     file_name = "%s.xml" % vm_uuid
-    xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+    xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
     xmlobj = xmlobject.loads(xml)
     sysinfo = xmlobj.sysinfo
     if xmlobject.has_element(sysinfo, "oemStrings") is not True:
@@ -3550,7 +3550,7 @@ class HaPlugin(kvmagent.KvmAgent):
             logger.debug('failed to read vm %s zstack metadata from virsh in network group fencer, %s' % (vm_uuid, stderr))
 
         file_name = '%s.xml' % vm_uuid
-        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
         if not xml:
             xml = bash.bash_o('timeout 5 virsh dumpxml %s' % vm_uuid)
 

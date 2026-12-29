@@ -3546,11 +3546,11 @@ def touch_file(fpath):
     with open(fpath, 'a'):
         os.utime(fpath, None)
 
-def read_file(path):
+def read_file(path, encoding=None):
     if not os.path.exists(path):
         return None
     try:
-        with open(path, 'r') as fd:
+        with open(path, 'r', encoding=encoding) as fd:
             return fd.read()
     except IOError as e:
         stack_info = stack()

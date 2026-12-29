@@ -29,6 +29,26 @@ def live_vms(tmp_path, monkeypatch):
     return write
 
 
+def test_utf8_live_xml_with_ascii_default(live_vms, tmp_path, monkeypatch):
+    def ascii_open(path, mode, encoding=None):
+        return open(path, mode, encoding=encoding or 'ascii')
+
+    monkeypatch.setattr(ha_plugin.linux, 'open', ascii_open, raising=False)
+    (tmp_path / (VM + '.xml')).write_text(
+        '<domstatus><domain><description>\u4e91\u4e3b\u673a-\u7532</description><devices>'
+        '<interface><source bridge="br_bond0"/></interface>'
+        '<disk><source dev="/dev/healthy/root"/><boot order="1"/></disk>'
+        '</devices></domain></domstatus>', encoding='utf-8')
+    live_vms(OTHER_VM, '<disk><source dev="/dev/failed/root"/><boot order="1"/></disk>')
+
+    assert ha_plugin.find_ps_running_vm('/dev/failed/') == [OTHER_VM]
+    assert ha_plugin.find_ps_running_vm('/dev/healthy/') == [VM]
+    monkeypatch.setattr(ha_plugin.AbstractHaFencer, '_ha_fencers', {})
+    fencer = ha_plugin.PhysicalNicFencer(1, 3, 'ps', [])
+    assert fencer._vm_may_use_faulted_nic_by_xml(VM, ['bond0'])
+    assert not fencer._vm_may_use_faulted_nic_by_xml(VM, ['bond1'])
+
+
 def test_heartbeat_tracks_only_the_boot_disk_after_memfd(live_vms):
     live_vms(VM, '<disk device="disk"><source protocol="cbd" name="physical/pool-a/root_zbs_:/etc/zbs/client.conf"/>'
                  '<boot order="2"/></disk>'
