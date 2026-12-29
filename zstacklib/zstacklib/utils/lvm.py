@@ -2865,7 +2865,7 @@ def get_running_vm_root_volume_on_pv(vgUuid, pvUuids, checkIo=True):
         if len(xs) != 2 or xs[1] != "xml":
             continue
 
-        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
         if not '/dev/' + vgUuid in xml:
             continue
 
@@ -2902,7 +2902,7 @@ def get_running_vm_root_volume_on_vg(vgUuid):
         if len(xs) != 2 or xs[1] != "xml":
             continue
 
-        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name))
+        xml = linux.read_file(os.path.join(LIVE_LIBVIRT_XML_DIR, file_name), encoding='utf-8')
         if not '/dev/' + vgUuid in xml:
             continue
 
