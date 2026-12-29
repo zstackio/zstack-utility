@@ -3862,10 +3862,12 @@ class TestVmStartCmdXmlBuild:
             for iothread in driver.findall('./iothreads/iothread')
         ]
 
-    def _build_start_vm_xml(self, cmd, bash_roe=None):
+    def _build_start_vm_xml(self, cmd, bash_roe=None, mmio_mib=256):
         vm_plugin.ovs.OvsDpdkSupportVnic = []
         vm_plugin.pci.need_config_pcimmio = MagicMock(return_value=True)
-        vm_plugin.pci.get_bars_max_addressable_memory = MagicMock(return_value=256)
+        vm_plugin.pci.get_bars_max_addressable_memory = MagicMock(
+            return_value=mmio_mib
+        )
         vm_plugin.linux.get_cpu_model = MagicMock(return_value=('GenuineIntel', 'Intel'))
         vm_plugin.is_hv_freq_supported = MagicMock(return_value=True)
         vm_plugin.is_hv_synic_supported = MagicMock(return_value=True)
@@ -4078,6 +4080,125 @@ class TestVmStartCmdXmlBuild:
             assert maximum is None
             assert root.find('memory').text == str(cmd.memory // 1024)
         assert root.find('currentMemory').text == str(cmd.memory // 1024)
+
+    @pytest.mark.parametrize('version,boot_mib,window_mib,limit_mib', [
+        ('6.2.0', 1024, None, 925 * 1024),
+        ('6.2.0', 512, None, 924 * 1024 + 512),
+        ('6.2.0', 698 * 1024, None, 925 * 1024),
+        # Cold boot after hotplug to the limit.
+        ('6.2.0', 925 * 1024, None, 925 * 1024 + 1),
+        ('6.2.0', 1024, 64 * 1024, 893 * 1024),
+        ('6.2.0', 1024, 64 * 1024 + 2, 829 * 1024),
+        ('6.2.0', 1024, 128 * 1024, 829 * 1024),
+        ('6.2.0', 1024, 256 * 1024 + 2, 445 * 1024),
+        ('8.2.0', 1024, None, 893 * 1024),
+        ('8.2.0', 1024, 116 * 1024, 829 * 1024),
+        ('8.2.0', 1024, 116 * 1024 + 2, 701 * 1024),
+    ])
+    def test_ovmf_hotplug_layout(
+            self, monkeypatch, version, boot_mib, window_mib, limit_mib):
+        cmd = self._build_start_cmd(use_numa=True)
+        cmd.modernOvmf = True
+        cmd.nestedVirtualization = 'none'
+        cmd.memory = boot_mib * 1024 ** 2
+        cmd.qemu64BitPciMmioSetup = window_mib is not None
+        monkeypatch.setattr(vm_plugin, 'QEMU_VERSION', version)
+        with patch('os.path.getsize', return_value=540672):
+            xml = self._build_start_vm_xml(cmd, mmio_mib=window_mib)
+        root = ET.fromstring(xml)
+        boot_kib = str(boot_mib * 1024)
+        assert root.findtext('currentMemory') == boot_kib
+        assert root.find('cpu/numa/cell').get('memory') == boot_kib
+        assert root.find('maxMemory').attrib == {'unit': 'KiB', 'slots': '64'}
+        assert root.findtext('maxMemory') == str(limit_mib * 1024)
+        if window_mib:
+            assert 'opt/ovmf/X-PciMmio64Mb,string=%s' % window_mib in xml
+            vm_plugin.pci.get_bars_max_addressable_memory.assert_called_once()
+
+    @pytest.fixture
+    def ovmf_conn(self, monkeypatch):
+        conn = MagicMock()
+        monkeypatch.setattr(
+            vm_plugin, 'LibvirtAutoReconnect', lambda fn: lambda: fn(conn)
+        )
+        libvirt = MagicMock(libvirtError=RuntimeError,
+                            VIR_CPU_COMPARE_INCOMPATIBLE=0)
+        monkeypatch.setattr(vm_plugin, 'libvirt', libvirt)
+        return conn
+
+    @pytest.mark.parametrize('memory,window', [
+        (925 * 1024 + 1, 32768),
+        (1024, 512 * 1024 + 2),
+    ])
+    def test_ovmf_capacity_checked_before_undefine(
+            self, monkeypatch, ovmf_conn, memory, window):
+        cmd = self._build_start_cmd(use_numa=True)
+        cmd.secureBoot = True
+        cmd.nestedVirtualization = 'none'
+        cmd.memory = memory * 1024 ** 2
+        monkeypatch.setattr(vm_plugin, 'QEMU_VERSION', '6.2.0')
+        monkeypatch.setattr(vm_plugin.linux, 'get_vm_pid', lambda uuid: None)
+        monkeypatch.setattr(vm_plugin.pci, 'need_config_pcimmio', lambda: True)
+        monkeypatch.setattr(
+            vm_plugin.pci, 'get_bars_max_addressable_memory', lambda: window
+        )
+        monkeypatch.setattr('os.path.exists', lambda path: True)
+        with pytest.raises(vm_plugin.kvmagent.KvmError, match='OVMF'):
+            _make_vm_plugin()._start_vm(cmd)
+        ovmf_conn.lookupByName.assert_not_called()
+
+    @pytest.mark.parametrize('changes,limited', [
+        ({'secureBoot': True}, True),
+        ({'tpm': object()}, True),
+        ({'modernOvmf': True, 'useNuma': False}, False),
+        ({'modernOvmf': True, 'memorySnapshotPath': '/snapshot'}, False),
+        ({'modernOvmf': True, 'bootMode': 'UEFI_WITH_CSM'}, False),
+        ({'modernOvmf': True, 'bootMode': 'Legacy'}, False),
+        ({}, False),
+    ])
+    def test_ovmf_only_limits_modern_uefi_numa_boot(self, changes, limited):
+        cmd = self._build_start_cmd(use_numa=True)
+        cmd.nestedVirtualization = 'none'
+        cmd.qemu64BitPciMmioSetup = False
+        for key, value in changes.items():
+            setattr(cmd, key, value)
+        maximum, _ = vm_plugin.Vm._start_memory_config(cmd)
+        assert (maximum < vm_plugin.MAX_MEMORY) is limited
+
+    @pytest.mark.parametrize('mode,feature,limited', [
+        ('custom', '', True),
+        ('custom', "<feature name='pdpe1gb' policy='disable'/>", True),
+        ('custom', "<feature name='pdpe1gb' policy='require'/>", False),
+        ('custom', None, False),
+        ('host-model', False, True),
+        ('host-passthrough', True, False),
+        ('host-model', None, False),
+    ])
+    def test_ovmf_guest_cpu(self, ovmf_conn, mode, feature, limited):
+        cmd = self._build_start_cmd(use_numa=True)
+        cmd.nestedVirtualization = mode
+        if mode == 'custom':
+            probe = ovmf_conn.baselineHypervisorCPU
+            model = f"<model>{cmd.vmCpuModel}</model>"
+            probe.return_value = f"<cpu>{model}{feature}</cpu>"
+        else:
+            probe = ovmf_conn.compareHypervisorCPU
+            probe.return_value = int(bool(feature))
+        if feature is None:
+            probe.side_effect = RuntimeError('unsupported')
+
+        assert vm_plugin.Vm._guest_lacks_1g_pages(cmd) is limited
+        request, flags = probe.call_args.args[4:]
+        if mode == 'custom':
+            cpu = ET.fromstring(request[0])
+            assert cpu.findtext('model') == cmd.vmCpuModel
+            expand = vm_plugin.libvirt.VIR_CONNECT_BASELINE_CPU_EXPAND_FEATURES
+            assert flags == expand
+        else:
+            cpu = ET.fromstring(request)
+            assert cpu.find('feature').attrib == {
+                'name': 'pdpe1gb', 'policy': 'require'
+            }
 
     def test_zstac_88044_cpu_vendor_probe_excludes_hostdev_only_from_probe_xml(self):
         cmd = self._build_start_cmd(use_numa=False)

@@ -19,6 +19,7 @@ import shlex
 import platform
 from os.path import isfile
 from time import sleep
+from xml.sax.saxutils import escape
 
 import netaddr
 import uuid
@@ -154,6 +155,7 @@ SYSTEM_VIRTIO_DRIVER_PATHS = {
 }
 QMP_SOCKET_PATH = "/var/lib/libvirt/qemu/zstack"
 PCI_ROM_PATH = "/var/lib/zstack/pcirom"
+MEMORY_SLOTS = 64
 MAX_MEMORY = 34359738368 if (HOST_ARCH != "aarch64") else linux.get_max_vm_ipa_size() // 1024 // 16
 
 MIPS64EL_CPU_MODEL = "Loongson-3A4000-COMP"
@@ -4119,7 +4121,17 @@ class Vm(object):
         queues_changed = nics and self._patch_vhost_user_queues(current_tree, saved_tree, nics, cmd.nics)
         backing_changed = x86_numa and self._patch_numa_memory_backing_from_saved_image(current_tree, saved_tree)
         pmu_changed = self._patch_pmu_from_saved_image(current_tree, saved_tree)
-        if queues_changed or backing_changed or pmu_changed:
+        # libvirt checks maxMemory and slots even without DIMMs.
+        loader = current_tree.findtext('os/loader', '')
+        restore_max = x86_numa and loader.startswith('/usr/share/edk2/ovmf/')
+        if restore_max:
+            current_max = current_tree.find('maxMemory')
+            saved_max = saved_tree.find('maxMemory')
+            if current_max is not None:
+                current_tree.remove(current_max)
+            if saved_max is not None:
+                current_tree.insert(0, saved_max)
+        if queues_changed or backing_changed or pmu_changed or restore_max:
             self.domain_xml = etree.tostring(current_tree, encoding='unicode')
 
         try:
@@ -7539,8 +7551,95 @@ class Vm(object):
         return vm
 
     @staticmethod
-    def from_StartVmCmd(cmd):
-        # type: (StartVmCmd) -> None
+    def _ovmf_flags(cmd):
+        modern_ovmf = (kvmagent.host_arch == 'x86_64'
+                       and cmd.bootMode == 'UEFI'
+                       and getattr(cmd, 'modernOvmf', False) is True)
+        return modern_ovmf, cmd.secureBoot or cmd.tpm is not None
+
+    @staticmethod
+    def _start_memory_config(cmd):
+        mmio = None
+        if (cmd.additionalQmp and cmd.qemu64BitPciMmioSetup
+                and pci.need_config_pcimmio()):
+            mmio = pci.get_bars_max_addressable_memory()
+
+        # A restore uses the saved layout even if the CPU changed.
+        if (not cmd.useNuma or cmd.memorySnapshotPath
+                or kvmagent.host_arch != 'x86_64' or cmd.bootMode != 'UEFI'):
+            return MAX_MEMORY, mmio
+        if not any(Vm._ovmf_flags(cmd)) or not Vm._guest_lacks_1g_pages(cmd):
+            return MAX_MEMORY, mmio
+
+        window_gib = (mmio + 1023) // 1024 if mmio else 32
+        boot_mib = (cmd.memory // 1024 + 1023) // 1024
+        pci_base_mib = Vm._ovmf_pci_base_gib(window_gib) * 1024
+        # QEMU reserves 1 GiB per slot for DIMM alignment.
+        slot_reserve_mib = MEMORY_SLOTS * 1024
+        # Count only the first GiB of low RAM to allow for rounding.
+        low_memory_reserve_mib = 4 * 1024 - min(boot_mib, 1024)
+        limit_mib = pci_base_mib - slot_reserve_mib - low_memory_reserve_mib
+        if boot_mib > limit_mib:
+            raise kvmagent.KvmError(
+                f'VM[{cmd.vmInstanceUuid}] cannot fit {boot_mib} MiB RAM, '
+                f'{MEMORY_SLOTS} slots and a {window_gib} GiB PCI window '
+                'in the OVMF 40-bit address space'
+            )
+
+        # With slots, QEMU requires maxmem > RAM even at cold boot.
+        return max(limit_mib, boot_mib + 1) * 1024, mmio
+
+    @staticmethod
+    def _ovmf_pci_base_gib(window_gib):
+        # OVMF has 40 address bits. AMD may reserve the top 12 GiB.
+        reserved_gib = 12 if NumericVersion(QEMU_VERSION) >= '7.1.0' else 0
+        # OVMF can move its dynamic 128 GiB window below that range.
+        if 128 - reserved_gib < window_gib < 128:
+            window_gib = 128
+        alignment = 1 << (window_gib.bit_length() - 1)
+        return (1024 - reserved_gib - window_gib) // alignment * alignment
+
+    @staticmethod
+    def _guest_lacks_1g_pages(cmd):
+        mode = cmd.nestedVirtualization
+        if mode == 'none':
+            return True  # The default qemu64 model lacks pdpe1gb.
+
+        @LibvirtAutoReconnect
+        def probe(conn):
+            machine = get_machineType(cmd.machineType)
+            if mode in ('host-model', 'host-passthrough'):
+                cpu = (f"<cpu mode='{mode}'>"
+                       "<feature policy='require' name='pdpe1gb'/></cpu>")
+                result = conn.compareHypervisorCPU(
+                    None, 'x86_64', machine, 'kvm', cpu, 0
+                )
+                return result == libvirt.VIR_CPU_COMPARE_INCOMPATIBLE
+
+            # A custom model can omit pdpe1gb even when KVM provides it.
+            if mode != 'custom' or not cmd.vmCpuModel:
+                raise ValueError('missing or unknown CPU model')
+            model = f'<cpu><model>{escape(cmd.vmCpuModel)}</model></cpu>'
+            xml = conn.baselineHypervisorCPU(
+                None, 'x86_64', machine, 'kvm', [model],
+                libvirt.VIR_CONNECT_BASELINE_CPU_EXPAND_FEATURES
+            )
+            return etree.fromstring(xml).find(
+                "feature[@name='pdpe1gb'][@policy='require']"
+            ) is None
+
+        try:
+            return probe()
+        except (libvirt.libvirtError, AttributeError, ValueError,
+                etree.ParseError) as ex:
+            logger.warn(
+                f'cannot determine pdpe1gb for VM[{cmd.vmInstanceUuid}], '
+                f'keeping maxMemory unchanged: {ex}'
+            )
+            return False
+
+    @staticmethod
+    def from_StartVmCmd(cmd, memory_config=None):
         use_numa = cmd.useNuma
         numa_nodes = cmd.addons.numaNodes
         machine_type = get_machineType(cmd.machineType)
@@ -7810,19 +7909,13 @@ class Vm(object):
             root = elements['root']
             mem = cmd.memory // 1024
             if use_numa:
-                e(root, 'maxMemory', str(MAX_MEMORY), {'slots': '64', 'unit': 'KiB'})
-                # e(root,'memory',str(mem),{'unit':'k'})
-                e(root, 'currentMemory', str(mem), {'unit': 'k'})
+                e(root, 'maxMemory', str(max_memory),
+                  {'slots': str(MEMORY_SLOTS), 'unit': 'KiB'})
             else:
                 e(root, 'memory', str(mem), {'unit': 'k'})
-                e(root, 'currentMemory', str(mem), {'unit': 'k'})
+            e(root, 'currentMemory', str(mem), {'unit': 'k'})
 
-        modern_ovmf = (
-            kvmagent.host_arch == 'x86_64'
-            and cmd.bootMode == 'UEFI'
-            and getattr(cmd, 'modernOvmf', False) is True
-        )
-        need_register_nvram = cmd.secureBoot or cmd.tpm is not None
+        modern_ovmf, need_register_nvram = Vm._ovmf_flags(cmd)
         use_modern_firmware = modern_ovmf or need_register_nvram
 
         def make_os():
@@ -8044,16 +8137,14 @@ class Vm(object):
                 e(qcmd, "qemu:arg", attrib={"value": '-L'})
                 e(qcmd, "qemu:arg", attrib={"value": '/usr/share/qemu-kvm/'})
 
-            if cmd.qemu64BitPciMmioSetup:
-                if pci.need_config_pcimmio():
-                    if HOST_ARCH == "aarch64" and is_high_mmio_size_supported():
-                        e(qcmd, "qemu:arg", attrib={"value": '-machine'})
-                        e(qcmd, "qemu:arg", attrib={"value": 'highmem-mmio-size=%s'
-                                                             % pci.get_bars_max_addressable_memory()})
-                    else:
-                        e(qcmd, "qemu:arg", attrib={"value": '-fw_cfg'})
-                        e(qcmd, "qemu:arg", attrib={"value": 'opt/ovmf/X-PciMmio64Mb,string=%s'
-                                                             % pci.get_bars_max_addressable_memory()})
+            if pci_mmio is not None:
+                if HOST_ARCH == "aarch64" and is_high_mmio_size_supported():
+                    e(qcmd, "qemu:arg", attrib={"value": '-machine'})
+                    mmio_arg = f'highmem-mmio-size={pci_mmio}'
+                else:
+                    e(qcmd, "qemu:arg", attrib={"value": '-fw_cfg'})
+                    mmio_arg = f'opt/ovmf/X-PciMmio64Mb,string={pci_mmio}'
+                e(qcmd, "qemu:arg", attrib={"value": mmio_arg})
 
             if cmd.coloPrimary:
                 e(qcmd, "qemu:arg", attrib={"value": '-L'})
@@ -9260,6 +9351,7 @@ class Vm(object):
             extension.nvram_volume = cmd.nvRam
             extension.prepare()
 
+        max_memory, pci_mmio = memory_config or Vm._start_memory_config(cmd)
         prepare_nvram()
         make_root()
         make_meta()
@@ -9840,9 +9932,13 @@ class VmPlugin(kvmagent.KvmAgent):
                 linux.rm_dir_force(mount_path)
 
     def _start_vm(self, cmd):
+        memory_config = None
         try:
             if os.path.exists(os.path.join(LIBVIRT_DEFINED_XML_DIR, cmd.vmInstanceUuid + ".xml")) \
                     and not linux.get_vm_pid(cmd.vmInstanceUuid):
+                # Validate before removing the previous definition.
+                memory_config = Vm._start_memory_config(cmd)
+
                 @LibvirtAutoReconnect
                 def undefine_previous_domain(conn):
                     flags = Vm._get_undefine_flags(keep_nvram=True)
@@ -9868,7 +9964,7 @@ class VmPlugin(kvmagent.KvmAgent):
                     # We should keep TPM state file before start VM
                     vm.stop(strategy='cold', undefine=False)
 
-            vm = Vm.from_StartVmCmd(cmd)
+            vm = Vm.from_StartVmCmd(cmd, memory_config)
             if getattr(cmd, 'HostMinimumFreeMemorySize', None):
                 memSize = linux.get_free_memory()
                 minSize = cmd.HostMinimumFreeMemorySize

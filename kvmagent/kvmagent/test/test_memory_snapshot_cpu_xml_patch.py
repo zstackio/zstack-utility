@@ -336,6 +336,45 @@ class TestMemorySnapshotCpuXmlPatch(MemorySnapshotXmlFixture):
         self.assertEqual(original, vm.domain_xml)
         self.conn.defineXML.assert_not_called()
 
+    def test_restore_ovmf_hotplug_capacity_with_or_without_dimms(self):
+        numa = (
+            "<os><loader>/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"
+            "</loader></os><cpu><numa><cell id='0' cpus='0' "
+            "memory='1048576' unit='KiB'/></numa></cpu>"
+        )
+        old = "<maxMemory slots='64' unit='KiB'>34359738368</maxMemory>"
+        new = "<maxMemory slots='64' unit='GiB'>925</maxMemory>"
+        dimm = (
+            "<memory model='dimm'><target><size unit='KiB'>1048576</size>"
+            "<node>0</node></target><address type='dimm' slot='0'/></memory>"
+        )
+        cases = [
+            (old, new, ''), (new, old, ''), (old, new, dimm), (old, '', '')
+        ]
+        for current, saved, device in cases:
+            with self.subTest(saved=saved, dimm=bool(device)):
+                self.conn.reset_mock(side_effect=True)
+                vm = self.vm()
+                vm.domain_xml = self.xml(current + numa)
+                vm._patch_disk_xml_order_from_saved_image = Mock()
+                source = self.xml(saved + numa).replace(
+                    '</devices>', device + '</devices>'
+                )
+                self.conn.saveImageGetXMLDesc.return_value = source
+                vm.restore('/snapshot')
+                xml = self.conn.restoreFlags.call_args[0][1]
+                restored = etree.fromstring(xml)
+                maximum = restored.find('maxMemory')
+                if saved:
+                    expected = etree.fromstring(saved)
+                    self.assertEqual(maximum.text, expected.text)
+                    self.assertEqual(maximum.attrib, expected.attrib)
+                else:
+                    self.assertIsNone(maximum)
+                devices = restored.findall('devices/memory')
+                self.assertEqual(len(devices), 1 if device else 0)
+                self.conn.defineXML.assert_called_once_with(vm.domain_xml)
+
     def test_restore_hotplug_layout_in_all_cpu_modes(self):
         vcpus = ("<vcpus><vcpu id='0' enabled='yes' order='2'/>"
                  "<vcpu id='1' enabled='yes' order='1'/></vcpus>")
