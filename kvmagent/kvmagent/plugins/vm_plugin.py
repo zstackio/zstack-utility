@@ -11,6 +11,7 @@ import datetime
 import traceback
 import xml.etree.ElementTree as etree
 import re
+import pipes
 import platform
 import netaddr
 import uuid
@@ -1360,6 +1361,12 @@ def is_hv_freq_supported():
 
 def is_hv_synic_supported():
     return compare_version(QEMU_VERSION, '2.12.0') >= 0 and LooseVersion(KERNEL_VERSION) > LooseVersion('3.10.0-1160')
+
+def is_memory_backing_supported(qemu_version=None):
+    # New machine types since QEMU 5.1 require memdev instead of -numa node,mem=.
+    version = qemu.get_version() if qemu_version is None else qemu_version
+    return compare_version(version, '5.1.0') >= 0
+
 
 @linux.with_arch(todo_list=['x86_64'])
 def is_ioapic_supported():
@@ -2966,15 +2973,30 @@ class Vm(object):
         return True
 
     def _patch_xml_from_saved_image(self, path):
-        """Restore the saved CPU ABI and hotplug layout."""
+        """Restore the saved CPU ABI, hotplug layout and NUMA memory backing."""
+        x86_numa = False
         try:
             @LibvirtAutoReconnect
             def get_saved_xml(conn):
                 return conn.saveImageGetXMLDesc(path, 0)
 
-            saved_tree = etree.fromstring(get_saved_xml())
             current_tree = etree.fromstring(self.domain_xml)
+            x86_numa = (
+                current_tree.find('./cpu/numa/cell') is not None
+                and HOST_ARCH == 'x86_64'
+            )
+            saved_tree = etree.fromstring(get_saved_xml())
+        except Exception as ex:
+            if x86_numa:
+                raise
+            logger.warn('failed to patch xml from saved image, '
+                        'falling back to original xml: %s' % str(ex))
+            return
 
+        if x86_numa and self._patch_numa_memory_backing_from_saved_image(current_tree, saved_tree):
+            self.domain_xml = etree.tostring(current_tree, encoding='utf-8').decode('utf-8')
+
+        try:
             patched = []
             if self._reorder_disk_xml_by_saved_image(current_tree, saved_tree):
                 patched.append('disk order')
@@ -2993,6 +3015,33 @@ class Vm(object):
         except Exception as ex:
             logger.warn('failed to patch xml from saved image, '
                         'falling back to original xml: %s' % str(ex))
+
+    @staticmethod
+    def _patch_numa_memory_backing_from_saved_image(current, saved):
+        # libvirt checks the source type; QEMU also needs the saved RAM block names.
+        if current.find('./cpu/numa/cell[@memAccess]') is not None:
+            return False
+        backing = current.find('memoryBacking')
+        if backing is not None and (backing.find('source') is not None or backing.find('hugepages') is not None):
+            return False
+
+        source = saved.find('./memoryBacking/source')
+        access = saved.find('./memoryBacking/access')
+        if (saved.find('./memoryBacking/hugepages') is not None or
+                (source is not None and source.get('type') != 'anonymous') or
+                (access is not None and access.get('mode') != 'private')):
+            return False
+        if backing is not None and backing.find('access') is not None:
+            if access is None and backing.find("access[@mode='private']") is not None:
+                raise kvmagent.KvmError('memory snapshot is incompatible with explicitly configured private memory backing')
+            return False
+
+        if source is None and access is None:
+            return False
+        if backing is None:
+            backing = e(current, 'memoryBacking')
+        backing.extend(node for node in (source, access) if node is not None)
+        return True
 
     @staticmethod
     def _patch_cpu_from_saved_image(current_tree, saved_tree):
@@ -3090,6 +3139,27 @@ class Vm(object):
             current_tree.insert(index, saved_current_memory)
         return True
 
+    def _ensure_x86_numa_memory_backing(self):
+        # libvirt 6.4+ selects memdev per machine. Forcing private can select a file backend.
+        if HOST_ARCH != 'x86_64' or compare_version(LIBVIRT_VERSION, '6.4.0') >= 0:
+            return
+        root = etree.fromstring(self.domain_xml)
+        cells = root.findall('./cpu/numa/cell')
+        if not cells or any(cell.get('memAccess') for cell in cells):
+            return
+        backing = root.find('memoryBacking')
+        if backing is not None and any(backing.find(tag) is not None
+                                       for tag in ('hugepages', 'source', 'access')):
+            return
+        emulator = root.findtext('./devices/emulator')
+        version = qemu.get_version_from_exe_file2(pipes.quote(emulator), error_out=True) if emulator else None
+        if not is_memory_backing_supported(qemu_version=version):
+            return
+        if backing is None:
+            backing = e(root, 'memoryBacking')
+        e(backing, 'access', attrib={'mode': 'private'})
+        self.domain_xml = etree.tostring(root, encoding='utf-8').decode('utf-8')
+
     def start(self, timeout=60, create_paused=False, wait_console=True):
         # TODO: 1. enable hair_pin mode
         logger.debug('creating vm:\n%s' % self.domain_xml)
@@ -3099,6 +3169,7 @@ class Vm(object):
             xml_hook_script_from_user = self.get_user_defined_xml_hook()
             if xml_hook_script_from_user is not None:
                 self.domain_xml = xmlhook.get_modified_xml_from_hook(xml_hook_script_from_user, self.domain_xml)
+            self._ensure_x86_numa_memory_backing()
             return conn.defineXML(self.domain_xml)
 
         flag = (0, libvirt.VIR_DOMAIN_START_PAUSED)[create_paused]

@@ -1,10 +1,12 @@
 import ast
 import copy
 import os
+import re
+import shlex
 import types
 import unittest
 from xml.etree import ElementTree as etree
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
@@ -13,9 +15,10 @@ class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
         source_path = os.environ.get('VM_PLUGIN_SOURCE') or os.path.join(
             os.path.dirname(__file__), '..', 'plugins', 'vm_plugin.py')
         with open(source_path) as source:
-            restore_header = '    def restore(self, path):\n'
-            restore = source.read().split(restore_header, 1)[1]
-        methods_source = restore.split('    def start(self, timeout=', 1)[0]
+            plugin_source = source.read()
+        restore_header = '    def restore(self, path):\n'
+        restore = plugin_source.split(restore_header, 1)[1]
+        methods_source = restore.split('    @staticmethod\n    def _get_undefine_flags', 1)[0]
         tree = ast.parse('class Vm:\n' + restore_header + methods_source)
         methods = []
         for node in ast.walk(tree):
@@ -25,22 +28,35 @@ class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
                            ('restore', '_patch_cpu_xml_from_saved_image', '_patch_xml_from_saved_image',
                             '_disk_matches', '_reorder_disk_xml_by_saved_image',
                             '_patch_cpu_from_saved_image', '_patch_vcpus_from_saved_image',
-                            '_patch_memory_devices_from_saved_image')]
+                            '_patch_memory_devices_from_saved_image',
+                            '_patch_numa_memory_backing_from_saved_image',
+                            '_ensure_x86_numa_memory_backing', 'start')]
                 break
         cls.conn = Mock()
         cls.logger = Mock()
         namespace = {
             'etree': etree,
+            'HOST_ARCH': 'x86_64',
+            'libvirt': types.SimpleNamespace(VIR_DOMAIN_START_PAUSED=1),
+            'pipes': types.SimpleNamespace(quote=shlex.quote),
+            're': re,
+            'cmp': lambda left, right: (left > right) - (left < right),
             'logger': cls.logger,
             'kvmagent': types.SimpleNamespace(KvmError=RuntimeError),
             'LibvirtAutoReconnect': lambda fn: lambda *args: fn(cls.conn, *args),
         }
         vm_class = ast.ClassDef(name='Vm', bases=[], keywords=[],
                                 body=methods, decorator_list=[])
-        module = ast.Module(body=[vm_class], type_ignores=[])
+        helpers = []
+        for name in ('e', 'compare_version', 'is_memory_backing_supported'):
+            header = '\ndef %s(' % name
+            helper = plugin_source.split(header, 1)[1].split('\n\n', 1)[0]
+            helpers.extend(ast.parse(header + helper).body)
+        module = ast.Module(body=helpers + [vm_class], type_ignores=[])
         ast.fix_missing_locations(module)
         exec(compile(module, '<vm_plugin_cpu_xml_patch>', 'exec'), namespace)
         cls.vm = namespace['Vm']
+        cls.namespace = namespace
 
     def setUp(self):
         self.conn.reset_mock(side_effect=True)
@@ -56,6 +72,74 @@ class TestMemorySnapshotCpuXmlPatch(unittest.TestCase):
     def saved_cpu():
         return ("<cpu mode='custom' check='full'><model>Broadwell</model>"
                 "<feature policy='require' name='ssse3'/></cpu>")
+
+    def test_start_uses_final_emulator_only_for_legacy_libvirt(self):
+        cpu = "<cpu><numa><cell id='0' cpus='0'/></numa></cpu>"
+        emulator = '/opt/qemu builds/qemu-kvm'
+        hooked = self.xml(cpu).replace('<devices>', '<devices><emulator>%s</emulator>' % emulator)
+        for libvirt, qemu, private in [('6.3.0', '4.2.0', False), ('6.3.0', '5.1.0', True),
+                                       ('6.4.0', '5.1.0', False), ('8.0.0', '6.2.0', False)]:
+            with self.subTest(libvirt=libvirt, qemu=qemu):
+                self.conn.reset_mock()
+                version = Mock(return_value=qemu)
+                hook = Mock(return_value=hooked)
+                vm = self.vm()
+                vm.domain_xml = self.xml('<cpu/>')
+                vm.get_user_defined_xml_hook = Mock(return_value='hook')
+                vm._wait_for_vm_running = Mock()
+                with patch.dict(self.namespace, LIBVIRT_VERSION=libvirt,
+                                qemu=types.SimpleNamespace(get_version_from_exe_file2=version),
+                                xmlhook=types.SimpleNamespace(get_modified_xml_from_hook=hook)):
+                    vm.start()
+                if libvirt == '6.3.0':
+                    version.assert_called_once_with(shlex.quote(emulator), error_out=True)
+                else:
+                    version.assert_not_called()
+                root = etree.fromstring(self.conn.defineXML.call_args[0][0])
+                self.assertEqual(private, root.find("memoryBacking/access[@mode='private']") is not None)
+
+    def test_restore_keeps_saved_numa_backing_when_cpu_patch_fails(self):
+        cpu = "<cpu><numa><cell id='0' cpus='0'/></numa></cpu>"
+        for backing in ('', "<source type='anonymous'/>", "<access mode='private'/>"):
+            with self.subTest(backing=backing):
+                self.conn.reset_mock()
+                vm = self.vm()
+                vm.domain_xml = self.xml(cpu)
+                saved = '<memoryBacking>%s</memoryBacking>' % backing if backing else ''
+                self.conn.saveImageGetXMLDesc.return_value = self.xml(cpu + saved)
+                vm._patch_cpu_from_saved_image = Mock(side_effect=RuntimeError('CPU patch failed'))
+                vm.restore('/snapshot')
+                vm._patch_cpu_from_saved_image.assert_called_once()
+                self.conn.saveImageGetXMLDesc.assert_called_once_with('/snapshot', 0)
+                root = etree.fromstring(vm.domain_xml)
+                self.assertEqual(bool(saved), root.find('memoryBacking') is not None)
+                if saved:
+                    self.assertEqual(etree.fromstring(saved)[0].attrib, root.find('memoryBacking')[0].attrib)
+                self.conn.defineXML.assert_called_once_with(vm.domain_xml)
+                self.conn.restoreFlags.assert_called_once_with('/snapshot', vm.domain_xml)
+
+    def test_restore_rejects_incompatible_private_numa_backing(self):
+        cpu = "<cpu><numa><cell id='0' cpus='0'/></numa></cpu>"
+        vm = self.vm()
+        vm.domain_xml = self.xml(cpu + "<memoryBacking><access mode='private'/></memoryBacking>")
+        self.conn.saveImageGetXMLDesc.return_value = self.xml(cpu)
+
+        with self.assertRaisesRegex(RuntimeError, 'explicitly configured private memory backing'):
+            vm.restore('/snapshot')
+
+        self.conn.defineXML.assert_not_called()
+        self.conn.restoreFlags.assert_not_called()
+
+    def test_restore_fails_before_define_when_numa_snapshot_xml_cannot_be_read(self):
+        vm = self.vm()
+        vm.domain_xml = self.xml("<cpu><numa><cell id='0' cpus='0'/></numa></cpu>")
+        self.conn.saveImageGetXMLDesc.side_effect = RuntimeError('read failed')
+
+        with self.assertRaisesRegex(RuntimeError, 'read failed'):
+            vm.restore('/snapshot')
+
+        self.conn.defineXML.assert_not_called()
+        self.conn.restoreFlags.assert_not_called()
 
     def restore(self, current_cpu, saved_cpu):
         current_xml = self.xml(current_cpu)
