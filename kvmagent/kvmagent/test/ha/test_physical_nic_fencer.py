@@ -93,7 +93,7 @@ class TestVmMayUseFaultedNicByXml(unittest.TestCase):
         mock_read_file.return_value = SAMPLE_XML_WITH_BRIDGE
         result = self.fencer._vm_may_use_faulted_nic_by_xml(self.vm_uuid, self.falut_nic)
         self.assertTrue(result)
-        mock_read_file.assert_called_once_with(LIVE_LIBVIRT_XML_DIR + "/%s.xml" % self.vm_uuid)
+        mock_read_file.assert_called_once_with(LIVE_LIBVIRT_XML_DIR + "/%s.xml" % self.vm_uuid, encoding='utf-8')
 
     @mock.patch('kvmagent.plugins.ha_plugin.linux.read_file')
     def test_xml_shows_no_matching_bridge_returns_false(self, mock_read_file):
@@ -141,7 +141,8 @@ class TestFindVmUseFaultNicWithVirsh(unittest.TestCase):
         vm3 = "vm-uuid-3333"
         mock_virsh_list.return_value = [vm1, vm2, vm3]
 
-        def read_xml(path):
+        def read_xml(path, encoding):
+            self.assertEqual(encoding, 'utf-8')
             if vm1 in path:
                 return SAMPLE_XML_NO_MATCH_BRIDGE  # eth1 only
             if vm2 in path:
