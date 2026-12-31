@@ -447,7 +447,7 @@ def install_kvm_pkg():
                 'aarch64': 'key-manager',
             },
             'alinux4': {
-                'x86_64': 'edk2-ovmf',
+                'x86_64': 'key-manager edk2-ovmf %s' % tpm_stack_update_rpms,
             },
         }
 
